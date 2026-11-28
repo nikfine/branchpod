@@ -17,6 +17,10 @@
   file that matters in a rule of its own. A linked one *is* the
   directory of the main checkout: what is written there shows up in every worktree. On Windows a copied directory or
   file that is in use cannot be removed: `down` leaves it, exits with `3` and can be run again.
+- **Windows: a link to nothing put into a directory while `up` copies it is followed.** The files of a copied
+  directory are copied by Windows, which then creates the target of such a link; `down` does not remove it. A link
+  to an existing file, a file or a junction in the way fails `up`, as on other systems. See the
+  [design decisions](design/initial-decisions.md#git-ignored-files).
 - **Only what `destroy` can undo is undone.** If it fails, or needs output that was never captured, `down` keeps
   exiting with `3`, and `up` refuses at that path: for now the way out is a worktree at another path. There is no
   command yet that cleans up or forgets such a resource. Messages that mention `bp gc` refer to one that does not
