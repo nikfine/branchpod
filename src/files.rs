@@ -344,7 +344,8 @@ struct Copied {
 /// `dest` is always created exclusively, so a file or link that appeared there since `plan` is
 /// never overwritten or written through (`fs::copy` would do both).
 ///
-/// On Windows a file without a fingerprint is copied by the system ([`system_copy`]).
+/// On Windows a file without a fingerprint is copied by the system ([`system_copy`]), which follows a
+/// link to nothing at `dest`: see [`system_copy::copy`].
 fn copy_file(source: &Path, dest: &Path, reflink: bool, fingerprint: bool) -> Result<Copied> {
     if reflink {
         let from = File::open(source)?;
@@ -409,12 +410,14 @@ mod system_copy {
     /// Copies `source` into a new `dest`. A file, a link to a file or a junction at `dest` fails the
     /// copy and is neither overwritten nor written through.
     ///
-    /// Not caught: a link to nothing at `dest`. `CopyFile2` follows it and creates its target, also
-    /// with `COPY_FILE_COPY_SYMLINK`, which its documentation says would prevent it (tried on Windows
-    /// 10.0.26100). It would have to appear in the directory `bp` has just created, in the moment
-    /// before the file is copied, made by a process with the right to create symbolic links; and it
-    /// overwrites nothing. Copying under another name and renaming catches it, but the antivirus then
-    /// scans every file again: 13 s instead of 7 for the `node_modules` above.
+    /// Not caught: a link to nothing at `dest`. `CopyFile2` follows it and creates its target, as the
+    /// remarks of `CopyFileExW` document for `COPY_FILE_FAIL_IF_EXISTS`, and also with
+    /// `COPY_FILE_COPY_SYMLINK`, against what they say (tried on Windows 10.0.26100). It would have to
+    /// appear in a directory `bp` has created, between that and the copy of the file, made by a process
+    /// allowed to create symbolic links (any process of the user with Developer Mode on); it overwrites
+    /// nothing, and teardown leaves the target it created. Copying under another name and renaming
+    /// catches it, but the antivirus then scans every file again: 13 s instead of 7 for the
+    /// `node_modules` above.
     pub(super) fn copy(source: &Path, dest: &Path) -> io::Result<()> {
         let (from, to) = (system_path(source)?, system_path(dest)?);
         let params = COPYFILE2_EXTENDED_PARAMETERS {
@@ -1327,17 +1330,47 @@ mod tests {
                 .is_symlink()
         );
 
-        // A link to nothing is not followed to create its target, either. On Windows it is: see
-        // `system_copy::copy`.
-        if cfg!(windows) {
-            return;
-        }
+        // A link to nothing is not followed to create its target, either; except on Windows, the one
+        // exception written down in the design decisions (see `system_copy::copy`). If Windows stops
+        // following it, this fails and the exception can go.
         fs::remove_file(dest.join("a.txt")).unwrap();
         let nowhere = t.main.join("nowhere.txt");
         make_link(&nowhere, &dest.join("a.txt"), false).unwrap();
-        let err = format!("{:#}", copy_tree_in_time(&source, &dest).unwrap_err());
-        assert!(err.contains("cannot copy"), "{err}");
-        assert!(!nowhere.exists(), "created through the link");
+        let result = copy_tree_in_time(&source, &dest);
+        if cfg!(windows) {
+            result.unwrap();
+            assert_eq!(fs::read_to_string(&nowhere).unwrap(), "from main");
+        } else {
+            let err = format!("{:#}", result.unwrap_err());
+            assert!(err.contains("cannot copy"), "{err}");
+            assert!(!nowhere.exists(), "created through the link");
+        }
+    }
+
+    /// What keeps the exception of `system_copy::copy` narrow: a junction, which needs no rights,
+    /// fails the copy whether it leads somewhere or nowhere.
+    #[cfg(windows)]
+    #[test]
+    fn a_junction_in_the_way_of_a_file_of_a_tree_fails_the_copy() {
+        let t = tree();
+        let source = t.main.join("vendor");
+        write(&source.join("a.txt"), "from main");
+        let dest = t.wt.join("vendor");
+        fs::create_dir(&dest).unwrap();
+        let target = t.main.join("elsewhere");
+        fs::create_dir(&target).unwrap();
+        make_link(&target, &dest.join("a.txt"), true).unwrap();
+        for nowhere in [false, true] {
+            if nowhere {
+                fs::remove_dir(&target).unwrap();
+            }
+            let err = format!("{:#}", copy_tree_in_time(&source, &dest).unwrap_err());
+            assert!(err.contains("cannot copy"), "{err}");
+            assert_eq!(target.exists(), !nowhere, "nowhere: {nowhere}");
+            if !nowhere {
+                assert_eq!(fs::read_dir(&target).unwrap().count(), 0, "written into");
+            }
+        }
     }
 
     /// `node_modules` easily goes past `MAX_PATH` on Windows.
