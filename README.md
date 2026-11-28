@@ -16,7 +16,7 @@ worktree is already gone. Any tool can create the worktree and call them. For Wi
 elsewhere). Either way it needs `git` 2.31 or newer on `PATH` at run time.
 
 ```
-cargo install --locked --git https://github.com/nikfine/branchpod --tag v0.2.0
+cargo install --locked --git https://github.com/nikfine/branchpod --tag v0.2.1
 ```
 
 ## Usage
