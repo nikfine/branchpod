@@ -660,7 +660,45 @@ pub(crate) fn remove(record: &Record, on_moved: impl FnOnce(&Record) -> Result<(
         .with_context(|| format!("cannot remove {}", record.path.display()))
 }
 
-fn remove_inner(record: &Record, on_moved: impl FnOnce(&Record) -> Result<()>) -> Result<()> {
+/// Like [`remove`], for a worktree that is another one than `record` was made in: that file or directory
+/// is gone with the old one, and what is at its path now is not ours. Only a link is still removed, as one
+/// into the main checkout is dangerous to leave, and a trash directory, which is ours by its name. Returns
+/// whether there was a link to remove.
+pub(crate) fn remove_from_another(record: &Record) -> Result<bool> {
+    remove_from_another_inner(record)
+        .with_context(|| format!("cannot remove {}", record.path.display()))
+}
+
+fn remove_from_another_inner(record: &Record) -> Result<bool> {
+    check_inside(record)?;
+    let path = &record.path;
+    for dir in parents_below(&record.root, path) {
+        match fs::symlink_metadata(&dir) {
+            Ok(meta) if meta.is_dir() => {}
+            Ok(_) => return Ok(false),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
+            Err(e) => return Err(e.into()),
+        }
+    }
+    if let Some(trash) = &record.trash {
+        remove_trash(trash)?;
+    }
+    if record.entry != EntryType::Link {
+        return Ok(false);
+    }
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.is_symlink() => {
+            fsutil::retry(|| remove_link(path, &meta)).map_err(|e| inuse::error(path, e))?;
+            Ok(true)
+        }
+        Ok(_) => Ok(false),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e.into()),
+    }
+}
+
+/// Fails if `record` names a path that is not inside its worktree.
+fn check_inside(record: &Record) -> Result<()> {
     let path = &record.path;
     let inside = |p: &Path| p.starts_with(&record.root) && p != record.root;
     let trash_inside = record
@@ -670,7 +708,12 @@ fn remove_inner(record: &Record, on_moved: impl FnOnce(&Record) -> Result<()>) -
     if !inside(path) || !trash_inside || !record.created_dirs.iter().all(|d| inside(d)) {
         bail!("refusing to touch a path outside {}", record.root.display());
     }
+    Ok(())
+}
 
+fn remove_inner(record: &Record, on_moved: impl FnOnce(&Record) -> Result<()>) -> Result<()> {
+    check_inside(record)?;
+    let path = &record.path;
     if parents_are_real_dirs(&record.root, path)? {
         // A delete interrupted after the move; the trash shares the parents of `path`.
         if let Some(trash) = &record.trash {
@@ -1768,8 +1811,8 @@ mod tests {
         assert!(!t.wt.join("modcache").exists());
     }
 
-    /// Something appearing at the destination between `plan` and `create` is never overwritten,
-    /// written through, or later removed as ours.
+    /// Something appearing at the destination between `plan` and `create` is never overwritten or
+    /// written through. (It is removed by `bp down`, though: the failed creation stays recorded.)
     #[test]
     fn create_never_overwrites_what_appeared_after_plan() {
         let t = tree();

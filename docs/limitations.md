@@ -3,8 +3,10 @@
 ## Tearing down
 
 - **Run `down` before a path is used again**, also for a worktree that was removed without it. Otherwise `up` of the
-  new worktree refuses with `already has resources recorded`, and the `down` it asks for takes what is at the
-  recorded paths for its own, even if it is yours: it deletes files and directories. Move them away first.
+  new worktree refuses with `already has resources recorded` and asks for `down`. That leaves the files and directories
+  of a new worktree alone and removes only links at the recorded paths, not what they lead to. It cannot tell a new
+  worktree if version 0.1.0 created the pod, or if git does not find a worktree there (no `.git`, or a broken one):
+  then it deletes what is at the recorded paths, even if it is yours. Move it away first.
 - **Run `down` before `git worktree move`.** A pod is found by the recorded path: at the new path there is `no pod`,
   and files that moved along are not removed.
 - **Only `clean` shows that a pod was torn down.** `down` also exits with `0` when it finds no pod, see

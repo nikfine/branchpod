@@ -27,7 +27,8 @@ pub(crate) const DYING_WAIT: Duration = Duration::from_secs(1);
 pub(crate) struct Step {
     pub(crate) kind: Kind,
     pub(crate) name: String,
-    /// Commands only: there is no `destroy`, so nothing was run.
+    /// Nothing was done, and the resource does not count as left: a command without `destroy`, or a file
+    /// that went with its worktree, with another worktree at the path now.
     pub(crate) nothing_to_undo: bool,
     /// `None` when the resource is gone.
     pub(crate) error: Option<String>,
@@ -68,13 +69,19 @@ pub(crate) fn teardown(store: &Store, meta: &PodMeta) -> Result<Report> {
         let mut ledger = Ledger::open(&store.ledger_path(&meta.id))?;
         // For `bp status` only: failing to say so is no reason not to tear down.
         let _ = store.write_meta(&meta.with(Some(Unfinished::Down)));
+        // The mark is removed last, so a `bp down` that is repeated finds the same.
+        let replaced = meta
+            .mark
+            .as_ref()
+            .is_some_and(|mark| mark.is_replaced_at(&meta.worktree));
         for i in todo {
             let r = &resources[i];
             let supervisor = supervisor.as_ref();
-            let (undone, mut error) = match destroy(store, meta, r, supervisor, &mut ledger) {
-                Ok(undone) => (undone, None),
-                Err(e) => (true, Some(format!("{e:#}"))),
-            };
+            let (undone, mut error) =
+                match destroy(store, meta, r, supervisor, replaced, &mut ledger) {
+                    Ok(undone) => (undone, None),
+                    Err(e) => (true, Some(format!("{e:#}"))),
+                };
             let event = match &error {
                 None => Event::Destroyed,
                 Some(e) => Event::Failed { error: e.clone() },
@@ -130,12 +137,14 @@ fn phase(r: &ResourceState) -> u8 {
     }
 }
 
-/// Returns whether there was something to undo: `false` for a command without `destroy`.
+/// Returns whether there was something to undo, see [`Step::nothing_to_undo`]. `replaced`: the worktree is
+/// another one than the pod was made in.
 fn destroy(
     store: &Store,
     meta: &PodMeta,
     r: &ResourceState,
     supervisor: Option<&supervisor::Record>,
+    replaced: bool,
     ledger: &mut Ledger,
 ) -> Result<bool> {
     match r.kind {
@@ -147,6 +156,9 @@ fn destroy(
         Kind::Supervisor => stop_supervisor(&data(r)?)?,
         Kind::File => {
             let record: files::Record = data(r)?;
+            if replaced {
+                return files::remove_from_another(&record);
+            }
             files::remove(&record, |moved| {
                 let data = serde_json::to_value(moved)?;
                 ledger.record(r.kind, &r.name, Event::Moved { data })

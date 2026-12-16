@@ -94,8 +94,8 @@ git worktree remove ../branchpod-worktrees/123-short-slug
   message says what and why. Fix the cause and run `down` again. `no pod for ...` also exits with 0, but
   nothing was torn down: the path is wrong, `BRANCHPOD_HOME` points elsewhere, or the pod is already gone.
 - **Run `down` before a path is used again**, also for a worktree that was removed without it. Otherwise `up`
-  of the new worktree refuses with `already has resources recorded`, and `down` would take what is at the
-  recorded paths for its own: it would delete them.
+  of the new worktree refuses with `already has resources recorded` until `down` was run. That leaves the files
+  of the new worktree alone, with [exceptions](docs/limitations.md#tearing-down).
 - **`git worktree remove` deletes ignored files without asking**, and refuses if there are uncommitted changes
   or untracked files. Look at those before reaching for `--force`.
 - The local branch stays. After a squash merge git does not see it as merged: delete it with `git branch -D`.

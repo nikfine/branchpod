@@ -43,6 +43,16 @@ impl Mark {
         self.is_in(&wt.git_dir()?.join(NAME))
     }
 
+    /// Whether `root`, where the marked worktree was, is the root of another one now. `false` if that
+    /// is not certain, as for what a `git worktree remove` that failed halfway left.
+    pub(crate) fn is_replaced_at(&self, root: &Path) -> bool {
+        let wt = Worktree {
+            root: root.to_path_buf(),
+            main_checkout: None,
+        };
+        wt.is_there() && self.is_on(&wt).is_ok_and(|on| !on)
+    }
+
     /// Removes the mark; nothing to do if it is gone, or another one is in its place.
     pub(crate) fn remove(&self) -> Result<()> {
         // Of a write that was interrupted, maybe halfway.
@@ -74,6 +84,37 @@ impl Mark {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::git_ok;
+
+    #[test]
+    fn only_a_whole_worktree_without_the_mark_is_another_one() {
+        let tmp = tempfile::tempdir().unwrap();
+        let outer = crate::worktree::canonical(tmp.path()).unwrap();
+        let root = outer.join("wt-\u{e9}");
+        fs::create_dir(&root).unwrap();
+        git_ok(&root, &["init", "-q"]);
+        let wt = Worktree {
+            root: root.clone(),
+            main_checkout: None,
+        };
+        let (mark, other) = (Mark::new("a", &wt).unwrap(), Mark::new("b", &wt).unwrap());
+        assert!(mark.is_replaced_at(&root), "no mark");
+        mark.write().unwrap();
+        assert!(!mark.is_replaced_at(&root));
+        assert!(other.is_replaced_at(&root), "another mark");
+
+        // Without a git directory of its own it is not told, whatever is around it.
+        git_ok(&outer, &["init", "-q"]);
+        let git = root.join(".git");
+        fs::remove_dir_all(&git).unwrap();
+        assert!(!mark.is_replaced_at(&root), "no .git");
+        fs::create_dir(&git).unwrap();
+        assert!(!mark.is_replaced_at(&root), "an empty .git");
+        fs::remove_dir(&git).unwrap();
+        fs::write(&git, "gitdir: nowhere\n").unwrap();
+        assert!(!mark.is_replaced_at(&root), ".git leads nowhere");
+        assert!(!mark.is_replaced_at(&outer.join("gone")));
+    }
 
     #[test]
     fn only_the_own_mark_is_removed() {

@@ -627,6 +627,8 @@ mod tests {
         assert_eq!((ledger(&r), starts(&r)), (before, 0));
         assert_eq!(process(&r, "supervisor"), sup);
         down(&r);
+        assert_eq!(fs::read_to_string(r.linked.join(".env")).unwrap(), "mine");
+        assert!(r.store.meta(&id(&r)).unwrap().is_none());
     }
 
     #[test]

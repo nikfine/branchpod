@@ -62,13 +62,26 @@ impl Worktree {
     /// linked worktree, `.git` for the main checkout itself. Found from the root: a git hook sets
     /// variables that would lead to the repository it runs for.
     pub(crate) fn git_dir(&self) -> Result<PathBuf> {
+        self.rev_parse("--absolute-git-dir")
+    }
+
+    /// Whether there is a worktree with this root, by its own `.git`. Git passes over one that is broken
+    /// (an empty directory, for example) and answers for the repository around it.
+    pub(crate) fn is_there(&self) -> bool {
+        self.root.join(".git").symlink_metadata().is_ok()
+            && self
+                .rev_parse("--show-toplevel")
+                .is_ok_and(|top| canonical(&self.root).is_ok_and(|root| root == top))
+    }
+
+    /// The path that `git rev-parse` prints for `what`, asked from the root only.
+    fn rev_parse(&self, what: &str) -> Result<PathBuf> {
         let mut command = Command::new("git");
         for name in ["GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR"] {
             command.env_remove(name);
         }
-        let out = run_git(command, &self.root, &["rev-parse", "--absolute-git-dir"])?;
-        let dir = out.trim_end_matches(['\r', '\n']);
-        canonical(Path::new(dir))
+        let out = run_git(command, &self.root, &["rev-parse", what])?;
+        canonical(Path::new(out.trim_end_matches(['\r', '\n'])))
     }
 
     /// The checked-out branch name (`feature/x`); `None` on a detached HEAD. A branch without

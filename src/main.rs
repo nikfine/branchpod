@@ -48,7 +48,8 @@ enum Cmd {
     },
     /// Tear down everything recorded for a worktree's pod, in reverse order.
     ///
-    /// Copied files are deleted, also those that were edited since `bp up`.
+    /// Copied files are deleted, also those that were edited since `bp up`. If the worktree
+    /// is a new one at the same path, its files are left alone.
     ///
     /// Works when the worktree is already gone. Exits with 0 when nothing is left, 3 when some
     /// resources are left behind (run it again once their cause is fixed), 1 when teardown could

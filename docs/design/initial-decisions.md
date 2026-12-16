@@ -326,7 +326,8 @@ Rules for file resources:
 ### Edited copies
 
 `bp down` removes a file that `copy`, `reflink` or `template` made like any other resource, whatever its content is
-now, as long as it is still a file (not a link, not a directory) at the recorded path.
+now, as long as it is still a file (not a link, not a directory) at the recorded path, and the worktree is not another
+one (see "The mark").
 
 Version 0.2 compared the content with a fingerprint taken at `up`, moved an edited file to `saved` in the `bp` home
 and printed where. That was dropped:
@@ -519,6 +520,14 @@ So `up` writes a file with a random id, `.branchpod`, into the git directory of 
 - The id and the path are recorded before the file is written, and an earlier mark of the pod is removed before
   that, so no mark is left that its pod does not know. `down` removes it last but for the state, at the recorded
   path as the worktree may be gone, and only with its own id.
+- `down` leaves the files and directories of another worktree alone: what `bp` made went with the old one, and what
+  is there now `bp` did not create. They count as gone (`nothing to undo`), not as left: otherwise somebody would have
+  to delete their own file to get rid of the old pod. A link at the path of a recorded link is still removed, as
+  leaving one into the main checkout is the dangerous side; anything else there is left alone. So are the parent
+  directories. The rest of the pod is torn down as ever.
+- That takes certainty: the directory has a `.git` of its own, git names the directory as the root of a worktree, and
+  the mark there is missing or another one. Otherwise (no mark recorded, what a failed `git worktree remove` left)
+  the files are removed as usual.
 - A name with a leading dot cannot be a ref, which git looks for in this directory too. `GIT_DIR`, `GIT_WORK_TREE`
   and `GIT_COMMON_DIR`, which git sets for hooks, are not passed on when the directory is looked up.
 - Rejected: looking whether the recorded files exist (there may be none, and deleting one is no reason to refuse);

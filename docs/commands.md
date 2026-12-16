@@ -19,7 +19,8 @@ the pod is already gone.
 
 **What `down` says about each resource** is `destroyed`, `left` (with the reason on stderr) or `nothing to undo`. The
 last is a command without [`destroy`](config.md#command): nothing was run for it. If it did create something, that is
-still there, although `down` prints `clean`.
+still there, although `down` prints `clean`. It is also a file or directory that went with its worktree when there is a
+new worktree at the same path: what is there now is left alone.
 
 **`down` deletes edited files.** A copied or rendered file goes whatever its content is now.
 
@@ -105,5 +106,5 @@ commands and services, command output (not that of `output = "file"`), error mes
 stderr, paths, and, if version 0.2 wrote it, hashes of copied files, which give short secrets away: look through it
 before you pass it on.
 
-Version 0.2 kept edited files in `saved/<pod id>/<time>/`. Nothing uses or removes them any more: delete them yourself
-once you do not need them, and mind that they may hold secrets.
+Version 0.2 kept edited files in `saved/<pod id>/<time>/`, and may have left a partial copy next to them. Nothing uses or
+removes them any more: delete the whole `saved` directory once you do not need it, and mind that it may hold secrets.

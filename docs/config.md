@@ -162,8 +162,9 @@ there.
 to. Created parent directories are removed if they are empty.
 
 What was changed in the meantime goes with it: an edited file is deleted like any other, and a directory with all that
-was put into it. Keep lasting changes in the main checkout. Teardown takes what **you** put at a recorded path, in a new
-worktree at the same place, for its own and deletes it. Run `down` before a path is used again.
+was put into it. Keep lasting changes in the main checkout. In a **new worktree** at the path of an old one, teardown
+leaves files and directories alone and removes only links, see [limitations](limitations.md#tearing-down). Run `down`
+before a path is used again.
 
 ### `[[command]]`
 
@@ -334,7 +335,7 @@ does not stop the others.
 | `output is not valid UTF-8` | Output of a command without `output = "file"`. |
 | `no free port` | Every port of the range is taken. |
 | `program not found` | Not on `PATH`; on Windows, as an `.exe`, `.com`, `.bat` or `.cmd`. |
-| `already has resources recorded` | The pod is there and cannot be [brought up again](commands.md#up-again); the message says why: run `down` first. If the worktree is a new one at a path used before, `down` takes what is at the recorded paths for its own, even if it is yours: it deletes files and directories. Move them away first. |
+| `already has resources recorded` | The pod is there and cannot be [brought up again](commands.md#up-again); the message says why: run `down` first. If the worktree is a new one at a path used before, `down` leaves its files and directories alone, with [exceptions](limitations.md#tearing-down). |
 | `looks like an unexpanded variable` | The caller passed `%NAME%` or `$NAME` as the path. |
 
 All of them exit with code 1. The other codes are in the [command reference](commands.md).
