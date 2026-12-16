@@ -38,9 +38,9 @@ pub fn config(path: Option<&OsStr>, json: bool) -> Result<ExitCode> {
     let wt = worktree::Worktree::resolve(path)?;
     let config = config::Config::load(&wt.root, wt.main_checkout.as_deref())?;
     if json {
-        document(&json!({ "schema": SCHEMA, "config": config }));
+        print_document(&json!({ "schema": SCHEMA, "config": config }))?;
     } else {
-        print!("{}", toml::to_string(&config)?);
+        print_out(toml::to_string(&config)?.trim_end())?;
     }
     Ok(ExitCode::SUCCESS)
 }
@@ -152,9 +152,14 @@ fn say(json: bool, text: std::fmt::Arguments) {
     };
 }
 
-/// Prints the document of `--json`. That it cannot be written does not undo what the command did.
+/// Prints the document of `--json`, for a command that only looks: without it there is no result.
+fn print_document(document: &Value) -> io::Result<()> {
+    print_out(&format!("{document:#}"))
+}
+
+/// The same for what has been done, or has failed, already: that it cannot be written changes nothing.
 fn document(document: &Value) {
-    let _ = print_out(&format!("{document:#}"));
+    let _ = print_document(document);
 }
 
 /// `bp status`.
@@ -172,9 +177,9 @@ pub fn status(path: Option<&OsStr>, json: bool) -> Result<ExitCode> {
     let path = target.to_string_lossy();
     let Some(report) = report else {
         if json {
-            document(&json!({
+            print_document(&json!({
                 "schema": SCHEMA, "path": path, "pod": null, "resources": [], "health": null,
-            }));
+            }))?;
         } else {
             print_out(&format!("no pod for {path}"))?;
         }
@@ -185,13 +190,13 @@ pub fn status(path: Option<&OsStr>, json: bool) -> Result<ExitCode> {
             unfinished: report.pod.unfinished,
             ..Pod::new(&report.pod)
         };
-        document(&json!({
+        print_document(&json!({
             "schema": SCHEMA,
             "path": path,
             "pod": pod,
             "resources": report.resources,
             "health": report.health,
-        }));
+        }))?;
     } else {
         print_out(report.text(ledger::now_ms()).trim_end())?;
     }
@@ -288,7 +293,11 @@ pub fn down(path: Option<&OsStr>, json: bool) -> Result<ExitCode> {
             notice(format_args!("{left} resource(s) left behind"));
         }
         let path = up::quote(&meta.worktree);
-        let hint = format!("fix the cause and run it again: branchpod down {path}");
+        let hint = if left > 0 && report.leftovers().all(|s| s.stuck) {
+            "remove by hand what still exists, and use a worktree at another path".to_owned()
+        } else {
+            format!("fix the cause and run it again: branchpod down {path}")
+        };
         notice(format_args!("{hint}"));
         out["outcome"] = json!("left");
         out["hint"] = json!(hint);

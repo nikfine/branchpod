@@ -349,6 +349,11 @@ fn is_blank(bytes: &[u8]) -> bool {
     std::str::from_utf8(bytes).is_ok_and(|text| trim(text).is_empty())
 }
 
+message_error!(
+    /// `destroy` cannot ever be run, however often `bp down` is.
+    NeverCaptured
+);
+
 /// Runs the recorded `destroy` in `cwd`: the worktree root while it exists, otherwise any
 /// directory of `bp`'s own. Returns `false` for a resource without a `destroy` command: as far as `bp`
 /// knows, there is nothing to undo.
@@ -358,10 +363,12 @@ fn is_blank(bytes: &[u8]) -> bool {
 pub(crate) fn destroy(record: &Record, cwd: &Path) -> Result<bool> {
     let Some(argv) = &record.destroy else {
         if let Some(argv) = &record.destroy_unresolved {
-            bail!(
+            return Err(NeverCaptured(format!(
                 "cannot run destroy {argv:?}: the output it needs was never captured or could \
-                 not be used; the resource may still exist: look for it and remove it by hand"
-            );
+                 not be used; if the resource exists, remove it by hand; `branchpod down` cannot \
+                 finish this pod, so use a worktree at another path"
+            ))
+            .into());
         }
         return Ok(false);
     };
@@ -1077,7 +1084,9 @@ mod tests {
         };
         let err = format!("{:#}", destroy(&unresolved, dir.path()).unwrap_err());
         assert!(
-            err.contains("never captured") && err.contains("by hand"),
+            err.contains("never captured")
+                && err.contains("by hand")
+                && err.ends_with("use a worktree at another path"),
             "{err}"
         );
     }

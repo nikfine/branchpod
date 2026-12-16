@@ -9,6 +9,7 @@
 //!
 //! Interrupted or failed at any point, what is recorded can be torn down, and resumed again.
 
+use std::fmt;
 use std::path::Path;
 use std::time::Instant;
 
@@ -23,13 +24,34 @@ use crate::vars::Vars;
 use crate::worktree::Worktree;
 use crate::{commands, control, down, ports, proc, services, status};
 
-message_error!(
-    /// Why a pod cannot be resumed and has to be taken down first.
-    DownFirst
-);
+/// Why a pod cannot be resumed and has to be taken down first.
+#[derive(Debug, Default)]
+pub(crate) struct DownFirst {
+    pub(crate) reason: String,
+    /// The resources that are recorded, for the text.
+    pub(crate) listing: Option<String>,
+    /// What to do before that, as `down` would not end otherwise.
+    pub(crate) before: Option<String>,
+}
+
+impl fmt::Display for DownFirst {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.reason)?;
+        match &self.listing {
+            Some(listing) => write!(f, ":\n{listing}"),
+            None => Ok(()),
+        }
+    }
+}
+
+impl std::error::Error for DownFirst {}
 
 pub(crate) fn down_first(reason: impl Into<String>) -> anyhow::Error {
-    DownFirst(reason.into()).into()
+    DownFirst {
+        reason: reason.into(),
+        ..DownFirst::default()
+    }
+    .into()
 }
 
 /// What to do about a command of the pod.
@@ -73,14 +95,18 @@ pub(crate) fn resume(
     let vars = up::builtin_vars(&meta.id, wt);
     let plan = match plan(config, wt, vars, &store.pod_dir(&meta.id), &meta, resources) {
         Ok(plan) => plan,
-        Err(e) if e.is::<DownFirst>() => {
-            return Err(down_first(format!(
-                "pod {} already has resources recorded, and {e}:\n{}",
-                meta.id,
-                up::listing(resources).trim_end()
-            )));
+        Err(e) => {
+            let refusal: DownFirst = e.downcast()?;
+            return Err(DownFirst {
+                reason: format!(
+                    "pod {} already has resources recorded, and {}",
+                    meta.id, refusal.reason
+                ),
+                listing: Some(up::listing(resources).trim_end().to_owned()),
+                ..refusal
+            }
+            .into());
         }
-        Err(e) => return Err(e),
     };
 
     // Before anything is started; looked at again once the commands have been.
@@ -221,12 +247,13 @@ impl Supervision {
                 alive,
             }),
             _ => {
-                let hang = status::hang(&observed, process);
-                Err(down_first(format!(
-                    "the supervisor of pod {} cannot be used as it is{}",
-                    meta.id,
-                    hang.map(|hang| format!(": {hang}")).unwrap_or_default()
-                )))
+                let reason = format!("the supervisor of pod {} cannot be used as it is", meta.id);
+                Err(DownFirst {
+                    reason,
+                    listing: None,
+                    before: status::hang(&observed, process),
+                }
+                .into())
             }
         }
     }
@@ -340,7 +367,7 @@ mod tests {
     use crate::ledger::{Event, Ledger};
     use crate::pod;
     use crate::proc::ProcId;
-    use crate::report::Code;
+    use crate::report::{Code, Failure};
     use crate::test_support::{Reaper, git_ok, long_running, reap_pod, wait_for_log};
     use crate::up::tests::{Ran, Repo, echo, repo, resources, run};
 
@@ -774,11 +801,18 @@ mod tests {
             .record(Kind::Supervisor, "supervisor", created)
             .unwrap();
         let before = ledger(&r);
-        let err = format!("{:#}", run(&r, &config).unwrap_err());
-        assert!(
-            err.contains("cannot be used") && err.contains("end process"),
-            "{err}"
+        let failure = Failure::of_up(&run(&r, &config).unwrap_err(), &r.linked);
+        assert_eq!(failure.code, Code::DownFirst);
+        assert!(failure.message.contains("cannot be used"), "{failure:?}");
+        // `down` would wait for the supervisor, so its end comes first.
+        let path = up::quote(&r.linked);
+        let hint = format!(
+            "the supervisor does not answer; if that does not change, end process {}\n\
+             then take the pod down: branchpod down {path}\n\
+             and then run it again: branchpod up {path}",
+            std::process::id()
         );
+        assert_eq!(failure.hint.unwrap(), hint);
         assert_eq!((ledger(&r), starts(&r)), (before, 0));
         drop(server);
     }

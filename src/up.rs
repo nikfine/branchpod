@@ -36,7 +36,7 @@ use crate::ports::{self, Registry};
 use crate::proc::ProcId;
 use crate::supervisor::{self, Launcher, Request};
 use crate::vars::Vars;
-use crate::worktree::Worktree;
+use crate::worktree::{NotAWorktree, Worktree};
 use crate::{commands, control, files, resume, services};
 
 /// A provisioned pod.
@@ -143,11 +143,14 @@ pub(crate) fn up(
             None => {
                 bail!("file resources are copied from the main checkout, but {NO_MAIN_CHECKOUT}")
             }
-            Some(main) if pod::same_path(main, &wt.root) => bail!(
-                "{} is the main checkout: file resources are carried over from it into linked \
-                 worktrees, so there is nothing to carry over here; run `branchpod up` in a linked worktree",
-                wt.root.display()
-            ),
+            Some(main) if pod::same_path(main, &wt.root) => {
+                return Err(NotAWorktree(format!(
+                    "{} is the main checkout: file resources are carried over from it into linked \
+                     worktrees, so there is nothing to carry over here",
+                    wt.root.display()
+                ))
+                .into());
+            }
             Some(_) => {}
         }
     }

@@ -76,6 +76,16 @@ impl Setup {
         self.json_of(command, &self.worktree)
     }
 
+    fn exit_code_into(&self, args: &[&str], stdout: std::process::Stdio) -> i32 {
+        let status = Command::new(env!("CARGO_BIN_EXE_branchpod"))
+            .args(args)
+            .arg(&self.worktree)
+            .env("BRANCHPOD_HOME", self.home())
+            .stdout(stdout)
+            .status();
+        status.unwrap().code().unwrap()
+    }
+
     fn path(&self) -> &str {
         self.worktree.to_str().unwrap()
     }
@@ -211,6 +221,11 @@ fn up_that_stops_midway_is_incomplete_and_then_refused() {
     let (code, refused, _) = s.json("up");
     assert_eq!((code, &refused["error"]["code"]), (1, &json!("down_first")));
     assert_eq!(refused["resources"], up["resources"]);
+    let message = refused["error"]["message"].as_str().unwrap();
+    assert!(
+        message.contains("already has resources recorded") && !message.contains('\n'),
+        "{message}"
+    );
     assert_eq!(
         refused["error"]["hint"],
         format!("take the pod down first: {down}\nand then run it again: {again}")
@@ -281,12 +296,73 @@ fn a_wrong_path_is_not_a_worktree() {
 }
 
 #[test]
+fn the_main_checkout_is_the_wrong_path_for_file_rules() {
+    let s = Setup::new(Some("[[file]]\npath = '.env'\nmode = 'copy'\n"));
+    let (code, up, stderr) = s.json("up");
+    assert_eq!((code, &up["error"]["code"]), (1, &json!("not_a_worktree")));
+    let hint = "pass the path of a linked worktree instead";
+    assert_eq!(up["error"]["hint"], hint);
+    assert!(
+        stderr.ends_with(&format!("\nbranchpod: {hint}\n")),
+        "{stderr}"
+    );
+}
+
+/// `down` does not send the caller round in circles.
+#[test]
+fn what_can_never_be_destroyed_has_another_way_out() {
+    let fail = script("exit 3", "exit 3");
+    let s = Setup::new(Some(&format!(
+        "[[command]]\nname = 'app'\ncreate = {fail}\ndestroy = ['x', '{{{{command.app.stdout}}}}']\n"
+    )));
+    assert_eq!(s.json("up").1["error"]["code"], "incomplete");
+    for _ in 0..2 {
+        let (code, down, stderr) = s.json("down");
+        assert_eq!((code, &down["outcome"]), (3, &json!("left")), "{stderr}");
+        let error = down["resources"][0]["error"].as_str().unwrap();
+        assert!(
+            error.contains("remove it by hand") && error.contains("a worktree at another path"),
+            "{error}"
+        );
+        let hint = "remove by hand what still exists, and use a worktree at another path";
+        assert_eq!(down["hint"], hint);
+    }
+}
+
+#[test]
+fn nobody_reading_is_fine_for_commands_that_only_look() {
+    let s = Setup::new(Some(PORT));
+    for args in [
+        &["config"][..],
+        &["config", "--json"],
+        &["status", "--json"],
+    ] {
+        let (reader, writer) = std::io::pipe().unwrap();
+        drop(reader);
+        assert_eq!(s.exit_code_into(args, writer.into()), 0, "{args:?}");
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_document_that_cannot_be_written_is_an_error_for_commands_that_only_look() {
+    let s = Setup::new(Some(PORT));
+    for (command, expected) in [("config", 1), ("status", 1), ("up", 0), ("down", 0)] {
+        let full = fs::File::options().write(true).open("/dev/full").unwrap();
+        let code = s.exit_code_into(&[command, "--json"], full.into());
+        assert_eq!(code, expected, "{command}");
+    }
+}
+
+#[test]
 fn a_missing_configuration_is_told_from_an_invalid_one() {
     let s = Setup::new(None);
     assert_error(s.json("config"), "no_config", "config");
     let (code, up, _) = s.json("up");
     assert_eq!((code, &up["error"]["code"]), (1, &json!("no_config")));
     assert_eq!(up["resources"], json!([]));
+    let hint = "nothing to do, unless this project should use branchpod";
+    assert_eq!(up["error"]["hint"], hint);
 
     let utf16: Vec<u8> = [0xff, 0xfe, b'v', 0].into();
     let file = s.worktree.join("branchpod.toml");

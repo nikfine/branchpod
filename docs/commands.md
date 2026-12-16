@@ -29,8 +29,8 @@ new worktree at the same path: what is there now is left alone.
 `up`, `up again` or `already up`.
 
 When `up` fails before creating anything, there is nothing to clean up. When it fails midway, what was created
-stays, and the message lists it. Either way the message ends with what to run once the cause is fixed: `up`, or `down`
-and then `up` if something was left.
+stays, and the message lists it. Either way the message ends with what to do next: mostly to run `up` once the cause is
+fixed, or `down` and then `up` if something was left.
 
 One `up` or `down` runs at a time for a pod. A second one says whom it waits for, and waits without a limit. So do both
 when the supervisor of the pod has not answered for 10 seconds, which it may need to stop a service.
@@ -149,6 +149,10 @@ stderr: errors and notices as without `--json`, and for `up` and `down` also the
 | `no_pod` | `0` | There was none for `path`: `pod` is `null`, `resources` is empty. Is the path right? |
 | `left` | `3` | Something is left; `hint` says what to run. If `state_error` is there, the pod's own records could not be removed, and there may be no resource that is `left`. |
 
+A command whose [`destroy`](config.md#command) needs the output of a `create` that failed stays `left`, however often
+`down` is run, and `up` stays refused. The `error` of the resource says so: remove by hand what exists, and use a
+worktree at another path.
+
 ### Errors
 
 A command that could not do its work (exit code `1`) has an `error`, and no `outcome`:
@@ -179,15 +183,16 @@ now: they exist, or may exist partially. `null` means that the records cannot be
 }
 ```
 
-`hint` is for reading: what to do, with the command to run at the end of each line. `code` says what to do next:
+`hint` is for reading: what to do, one step per line, with the command at the end if there is one to run. `code` says
+what to do next:
 
 | `code` | What to do |
 |---|---|
-| `not_a_worktree` | Pass another path: this one is not in a git worktree, not the root of one where that is needed, or holds a variable that was not expanded. |
+| `not_a_worktree` | Pass another path: this one is not in a git worktree, not the root of one where that is needed, holds a variable that was not expanded, or is the main checkout, where `up` has no use for file rules. |
 | `no_config` | Nothing: the project does not use `branchpod`. |
 | `config_invalid` | Correct the configuration. The message names the file. |
-| `down_first` | `up` refused, and created and destroyed nothing. Run `down`, then `up`. `down` deletes edited copies: look at them first. |
-| `incomplete` | `up` stopped midway. Fix the cause, then run `down`, then `up`. |
+| `down_first` | `up` refused, and created and destroyed nothing. Run `down`, then `up`. `down` deletes edited copies: look at them first. If the supervisor hangs, `down` would wait for it: `hint` then starts with the process to end. |
+| `incomplete` | `up` stopped midway. Fix the cause, then run `down`, then `up`. If `down` says that it cannot finish the pod, see [`left`](#json). |
 | `failed` | Anything else: read the message. Nothing has to be taken down first. |
 
 A busy pod is no error: `up` and `down` wait, and `status` says `busy`.
@@ -195,7 +200,8 @@ A busy pod is no error: `up` and `down` wait, and `status` says `busy`.
 ### Resources
 
 `status` of a resource is what is recorded: `pending` (begun, and not known to have been finished), `live`, `failed` or
-`destroyed`. `data` has what a caller can use of the record, and is missing if the record has nothing or cannot be read:
+`destroyed`. `data` has what a caller can use of the record. It can be empty, as for a command that failed, and is missing if there
+is no record or it cannot be read:
 
 | `kind` | `data` |
 |---|---|

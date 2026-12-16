@@ -107,7 +107,8 @@ Rules:
   resource, `start` of commands. It is also much more to build, and the ledger has the times already.
 - Known limitation until `gc` exists: a resource that cannot be undone from the ledger (a command whose
   `destroy` needs output never captured, kinds without teardown yet) keeps `bp down` at exit code `3`;
-  there is no way to forget it.
+  there is no way to forget it. For the command `down` says so, and advises a worktree at another path instead of
+  another `down`.
 
 ### Files that are in use
 
@@ -477,9 +478,12 @@ destroy = ["docker", "rm", "-f", "-v", "bp-{{pod.id}}"]
 - The text output is printed while `up` works: the pod and its worktree before the config is even read, a line
   per resource as soon as it is done, the outcome (`up`, `up again`, `already up`) last. The line tells how long
   the resource took: planning, creating and recording it. The output of commands is not streamed.
-- Whatever fails once the worktree is known, stderr ends with the `branchpod up <path>` to run again: a hook that
-  calls `up` often does not show the path. If `up` would be refused until `down` has run, `branchpod down <path>`
-  comes on a line before it. These lines and the error code of `--json` are decided in one place, so they agree.
+- Whatever fails once the worktree is known, stderr ends with what to do next. That is the `branchpod up <path>` to
+  run again, as a hook that calls `up` often does not show the path. If `up` would be refused until `down` has run,
+  `branchpod down <path>` comes on a line before it, and before that the process to end if `down` would wait for a
+  supervisor that hangs. No command is given where repeating it is no use: without a configuration there is nothing to
+  do (a hook may call `up` in every worktree, and an agent must not make a configuration up for that), and in the main
+  checkout with file rules another path is needed. These lines and the error code of `--json` are decided in one place, so they agree.
 - Output that nobody reads any more (a closed pipe) does not stop `up`.
 
 ### A pod that is there already
@@ -658,7 +662,7 @@ The documents are in [commands.md](../commands.md#json). The rules behind them:
 
   | Code | Next step |
   |---|---|
-  | `not_a_worktree` | pass another path |
+  | `not_a_worktree` | pass another path; also for the main checkout, if there are file rules |
   | `no_config` | none, the project does not use `bp` |
   | `config_invalid` | correct the configuration |
   | `down_first` | `down`, then `up`: refused, nothing was created |

@@ -32,6 +32,8 @@ pub(crate) struct Step {
     pub(crate) nothing_to_undo: bool,
     /// `None` when the resource is gone.
     pub(crate) error: Option<String>,
+    /// Left for good: another `bp down` cannot do better.
+    pub(crate) stuck: bool,
 }
 
 impl Step {
@@ -88,10 +90,14 @@ pub(crate) fn teardown(store: &Store, meta: &PodMeta) -> Result<Report> {
         for i in todo {
             let r = &resources[i];
             let supervisor = supervisor.as_ref();
-            let (undone, mut error) =
+            let (undone, mut error, stuck) =
                 match destroy(store, meta, r, supervisor, replaced, &mut ledger) {
-                    Ok(undone) => (undone, None),
-                    Err(e) => (true, Some(format!("{e:#}"))),
+                    Ok(undone) => (undone, None, false),
+                    Err(e) => (
+                        true,
+                        Some(format!("{e:#}")),
+                        e.is::<commands::NeverCaptured>(),
+                    ),
                 };
             let event = match &error {
                 None => Event::Destroyed,
@@ -110,6 +116,7 @@ pub(crate) fn teardown(store: &Store, meta: &PodMeta) -> Result<Report> {
                 name: r.name.clone(),
                 nothing_to_undo: !undone,
                 error,
+                stuck,
             });
         }
     }

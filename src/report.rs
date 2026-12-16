@@ -24,7 +24,7 @@ pub(crate) const SCHEMA: u32 = 1;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum Code {
-    /// Pass another path.
+    /// Pass another path: also where the main checkout will not do.
     NotAWorktree,
     /// The project does not use `bp`.
     NoConfig,
@@ -60,7 +60,7 @@ impl Code {
 pub(crate) struct Failure {
     pub(crate) code: Code,
     pub(crate) message: String,
-    /// What to run next, one command per line, in the words of stderr.
+    /// What to do next, one step per line, in the words of stderr.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) hint: Option<String>,
 }
@@ -70,9 +70,17 @@ impl Failure {
         Failure {
             code: Code::of(error),
             // Without the resources that the text lists: the document has them.
-            message: match error.downcast_ref::<up::Failed>() {
-                Some(failed) => format!("{:#}", failed.error),
-                None => format!("{error:#}"),
+            message: if let Some(failed) = error.downcast_ref::<up::Failed>() {
+                format!("{:#}", failed.error)
+            } else if let Some(resume::DownFirst {
+                reason,
+                listing: Some(_),
+                ..
+            }) = error.downcast_ref()
+            {
+                reason.clone()
+            } else {
+                format!("{error:#}")
             },
             hint: None,
         }
@@ -86,12 +94,21 @@ impl Failure {
         let again = format!("and then run it again: branchpod up {path}");
         let hint = match failure.code {
             Code::DownFirst => {
-                format!("take the pod down first: branchpod down {path}\n{again}")
+                let refusal = error.downcast_ref::<resume::DownFirst>();
+                match refusal.and_then(|refusal| refusal.before.as_ref()) {
+                    Some(before) => {
+                        format!("{before}\nthen take the pod down: branchpod down {path}\n{again}")
+                    }
+                    None => format!("take the pod down first: branchpod down {path}\n{again}"),
+                }
             }
             Code::Incomplete => {
                 format!("fix the cause and take the pod down: branchpod down {path}\n{again}")
             }
-            Code::NotAWorktree | Code::NoConfig | Code::ConfigInvalid | Code::Failed => {
+            // Running it again here would change nothing in these two cases.
+            Code::NotAWorktree => "pass the path of a linked worktree instead".to_owned(),
+            Code::NoConfig => "nothing to do, unless this project should use branchpod".to_owned(),
+            Code::ConfigInvalid | Code::Failed => {
                 format!("fix the cause and run it again: branchpod up {path}")
             }
         };
