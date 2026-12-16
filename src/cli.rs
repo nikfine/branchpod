@@ -244,7 +244,7 @@ impl FromStr for Lines {
 
 /// `bp logs`.
 pub fn logs(
-    service: &str,
+    service: Option<&str>,
     path: Option<&OsStr>,
     follow: bool,
     lines: Option<Lines>,
@@ -263,7 +263,7 @@ pub fn logs(
 }
 
 fn print_logs(
-    service: &str,
+    name: Option<&str>,
     path: Option<&OsStr>,
     follow: bool,
     lines: Option<Lines>,
@@ -276,22 +276,32 @@ fn print_logs(
     let read = || read_resources(&store, &meta);
     let up_runs = || up_runs(&store, &meta.id);
     let resources = if follow {
-        await_record(service, read, up_runs)?
+        await_record(name, read, up_runs)?
+    } else if name.is_none() {
+        let (resources, up_runs) = read_settled(|r| service_names(r).len() == 1, read, up_runs)?;
+        if up_runs {
+            notice(format_args!(
+                "service {} is the only one so far, and `bp up` is running",
+                service_names(&resources).join(", ")
+            ));
+        }
+        resources
     } else {
         read()?
     };
+    let known = service_names(&resources);
+    let service = match (name, &known[..]) {
+        (_, []) if !is_there(&store, &meta) => bail!("no pod for {}", target.display()),
+        (_, []) => bail!("pod {} has no services", meta.id),
+        (Some(name), _) => name,
+        (None, [only]) => only,
+        (None, _) => bail!(
+            "pod {} has several services, name one of them: {}",
+            meta.id,
+            known.join(", ")
+        ),
+    };
     let Some(resource) = find_service(&resources, service) else {
-        let known: Vec<&str> = resources
-            .iter()
-            .filter(|r| r.kind == Kind::Service)
-            .map(|r| r.name.as_str())
-            .collect();
-        if known.is_empty() {
-            if !is_there(&store, &meta) {
-                bail!("no pod for {}", target.display());
-            }
-            bail!("pod {} has no services", meta.id);
-        }
         bail!(
             "pod {} has no service {service:?}; it has: {}",
             meta.id,
@@ -368,6 +378,14 @@ fn find_service<'a>(resources: &'a [ResourceState], name: &str) -> Option<&'a Re
         .find(|r| r.kind == Kind::Service && r.name == name)
 }
 
+fn service_names(resources: &[ResourceState]) -> Vec<&str> {
+    resources
+        .iter()
+        .filter(|r| r.kind == Kind::Service)
+        .map(|r| r.name.as_str())
+        .collect()
+}
+
 fn record_of(resource: &ResourceState) -> Option<services::Record> {
     serde_json::from_value(resource.data.clone()).ok()
 }
@@ -411,23 +429,33 @@ fn read_settled(
 }
 
 /// The ledger once it has a record of `service`, or once no `bp up` runs that could write one: `up`
-/// records a service only when its turn comes, after the commands.
+/// records a service only when its turn comes, after the commands. Without a name, the ledger once it
+/// tells whether the pod has one service or several: a single record does not while `bp up` runs.
 fn await_record(
-    service: &str,
+    service: Option<&str>,
     read: impl Fn() -> Result<Vec<ResourceState>>,
     up_runs: impl Fn() -> bool,
 ) -> Result<Vec<ResourceState>> {
     let mut told = false;
     loop {
-        let unknown = |r: &[ResourceState]| find_service(r, service).is_none();
-        let (resources, wait) = read_settled(unknown, &read, &up_runs)?;
+        let open = |r: &[ResourceState]| match service {
+            Some(name) => find_service(r, name).is_none(),
+            None => service_names(r).len() < 2,
+        };
+        let (resources, wait) = read_settled(open, &read, &up_runs)?;
         if !wait {
             return Ok(resources);
         }
         if !told {
-            notice(format_args!(
-                "no service {service} yet, and `bp up` is running; waiting"
-            ));
+            match service {
+                Some(name) => notice(format_args!(
+                    "no service {name} yet, and `bp up` is running; waiting"
+                )),
+                None => notice(format_args!(
+                    "`bp up` is running and may start more services; waiting for it to end \
+                     (name a service to follow it at once)"
+                )),
+            }
             told = true;
         }
         std::thread::sleep(read::POLL);
@@ -573,9 +601,11 @@ mod tests {
             let state = service_state("web", None, read, up_runs, &mut None).unwrap();
             assert_eq!(state, expected);
         }
-        let found = await_record("web", reads(vec![service(Status::Pending, None)]), || {
-            panic!("asked about the lock")
-        });
+        let found = await_record(
+            Some("web"),
+            reads(vec![service(Status::Pending, None)]),
+            || panic!("asked about the lock"),
+        );
         assert_eq!(found.unwrap().len(), 1);
     }
 
@@ -591,9 +621,25 @@ mod tests {
 
         let answers = vec![Vec::new(), service(Status::Live, Some(me()))];
         assert_eq!(
-            await_record("web", reads(answers), || false).unwrap().len(),
+            await_record(Some("web"), reads(answers), || false)
+                .unwrap()
+                .len(),
             1
         );
+    }
+
+    #[test]
+    fn a_second_service_recorded_just_before_up_ended_is_seen() {
+        let web = || service(Status::Live, Some(me()));
+        let mut both = web();
+        both.extend(web());
+        both[1].name = "worker".into();
+        let found = await_record(None, reads(vec![web(), both.clone()]), || false).unwrap();
+        assert_eq!(service_names(&found), ["web", "worker"]);
+
+        // Two are enough to know.
+        let found = await_record(None, reads(vec![both]), || panic!("asked about the lock"));
+        assert_eq!(found.unwrap().len(), 2);
     }
 
     #[test]

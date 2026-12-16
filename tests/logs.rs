@@ -138,11 +138,15 @@ impl Pod {
     }
 
     fn ledger(&self, events: &[(&str, Value)]) {
+        self.ledger_of("web", events);
+    }
+
+    fn ledger_of(&self, service: &str, events: &[(&str, Value)]) {
         let lines: String = events
             .iter()
             .map(|(op, data)| {
                 let entry = json!({
-                    "v": 1, "ts_ms": 1, "kind": "service", "name": "web", "op": op,
+                    "v": 1, "ts_ms": 1, "kind": "service", "name": service, "op": op,
                     "data": data, "error": "boom",
                 });
                 format!("{entry}\n")
@@ -172,6 +176,13 @@ impl Pod {
     fn logs_command(&self, args: &[&str]) -> Command {
         let mut cmd = self.command(&["logs".as_ref()]);
         cmd.args(args).arg("web").arg(&self.worktree);
+        cmd
+    }
+
+    /// `bp logs` without a path, in the worktree.
+    fn logs_here(&self, args: &[&str]) -> Command {
+        let mut cmd = self.command(&["logs".as_ref()]);
+        cmd.args(args).current_dir(&self.worktree);
         cmd
     }
 
@@ -406,6 +417,93 @@ fn a_service_not_recorded_yet_is_waited_for_only_while_up_runs() {
     let holder = json!({ "v": 1, "pid": 1, "command": "down", "since": 1 });
     fs::write(locks.join("wt-00000000.holder"), holder.to_string()).unwrap();
     assert_eq!(exit_code(&mut follower()), Some(1));
+}
+
+#[test]
+fn without_a_name_the_only_service_is_meant() {
+    let pod = Pod::recorded();
+    fs::write(pod.log(), "one\ntwo\n").unwrap();
+    for (args, expected) in [
+        (&[][..], "one\ntwo\n"),
+        (&["-n", "1"], "two\n"),
+        (&["-f"], "one\ntwo\n"),
+        (&["-f", "-n", "1"], "two\n"),
+    ] {
+        let out = pod.logs_here(args).output().unwrap();
+        assert!(out.status.success(), "{args:?}: {}", text(&out.stderr));
+        assert_eq!(text(&out.stdout), expected, "{args:?}");
+    }
+
+    // A single argument is a name, even if it looks like a path.
+    let out = pod.logs_here(&["."]).output().unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    let err = text(&out.stderr);
+    assert!(err.contains("no service \".\""), "{err}");
+
+    pod.ledger_of("worker", &[("intent", json!({}))]);
+    for args in [&[][..], &["-f"]] {
+        let out = pod.logs_here(args).output().unwrap();
+        assert_eq!(out.status.code(), Some(1), "{args:?}");
+        assert_eq!(text(&out.stdout), "", "{args:?}");
+        let err = text(&out.stderr);
+        assert!(
+            err.contains("several") && err.contains("web, worker"),
+            "{err}"
+        );
+    }
+
+    fs::remove_file(pod.dir().join("ledger.jsonl")).unwrap();
+    for args in [&[][..], &["-f"]] {
+        let out = pod.logs_here(args).output().unwrap();
+        assert_eq!(out.status.code(), Some(1), "{args:?}");
+        let err = text(&out.stderr);
+        assert!(err.contains("has no services"), "{err}");
+    }
+}
+
+/// While `bp up` runs, one recorded service may be the first of several.
+#[test]
+fn without_a_name_the_first_service_of_a_running_up_is_not_taken_for_the_only_one() {
+    let pod = Pod::recorded();
+    fs::write(pod.log(), "last words\n").unwrap();
+    fs::create_dir_all(pod.home.join("locks")).unwrap();
+    let lock = fs::File::create(pod.home.join("locks").join("wt-00000000.lock")).unwrap();
+    lock.lock().unwrap();
+    let follower = || {
+        let mut child = pod
+            .logs_here(&["-f"])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        std::thread::sleep(Duration::from_secs(1));
+        assert!(child.try_wait().unwrap().is_none());
+        child
+    };
+
+    // Without `-f` it is printed, but not silently.
+    let out = pod.logs_here(&[]).output().unwrap();
+    assert!(out.status.success());
+    assert_eq!(text(&out.stdout), "last words\n");
+    let err = text(&out.stderr);
+    assert!(err.contains("web is the only one so far"), "{err}");
+
+    // `up` ends, and it was the only one.
+    let mut only = follower();
+    lock.unlock().unwrap();
+    assert_eq!(exit_code(&mut only), Some(0));
+    let out = only.wait_with_output().unwrap();
+    assert_eq!(text(&out.stdout), "last words\n");
+    assert!(text(&out.stderr).contains("waiting"));
+
+    // A second one is recorded; the end of `up` is not waited for.
+    lock.lock().unwrap();
+    let mut first = follower();
+    pod.ledger_of("worker", &[("intent", json!({}))]);
+    assert_eq!(exit_code(&mut first), Some(1));
+    let out = first.wait_with_output().unwrap();
+    assert_eq!(text(&out.stdout), "");
+    assert!(text(&out.stderr).contains("web, worker"));
 }
 
 #[test]

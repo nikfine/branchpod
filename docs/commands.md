@@ -8,7 +8,7 @@ and `logs` refuse a directory inside a worktree that has a pod, with code `1`.
 | `branchpod up [PATH]` | Creates what the config describes. A pod that is there already is brought up again, see [Up again](#up-again). | `0` the pod is up, `1` failed or refused |
 | `branchpod status [PATH] [--json]` | Shows what is recorded for the pod and whether it still runs, see [Status](#status). Only looks. | `0` healthy, or there is no pod; `4` degraded; `5` busy; `1` failed, for example without a path outside a git worktree |
 | `branchpod down [PATH]` | Tears down everything recorded, in reverse order. | `0` nothing is left, or there is no pod (see below); `3` something is left: fix the cause and run it again; `1` could not run |
-| `branchpod logs SERVICE [PATH] [-f] [-n N]` | Prints the output of a service: the last 200 lines, `-n N` or `-n all`. `-f` follows it until the service is gone. | `0`; `1` no such pod, service or log, or failed |
+| `branchpod logs [SERVICE [PATH]] [-f] [-n N]` | Prints the output of a service: the last 200 lines, `-n N` or `-n all`. `-f` follows it until the service is gone. The name may be left out, see [Logs without a name](#logs-without-a-name). | `0`; `1` no such pod, service or log, several services and no name, or failed |
 | `branchpod config [PATH] [--json]` | Prints the effective configuration. Does not render or check variables. Creates nothing. | `0`; `1` no configuration, or it is invalid |
 
 A usage error exits with `2`.
@@ -24,6 +24,15 @@ When `up` fails before creating anything, there is nothing to clean up. When it 
 stays, and the message lists it with the `down` command to run.
 
 One `up` or `down` runs at a time for a pod. A second one says whom it waits for, and waits without a limit.
+
+## Logs without a name
+
+`branchpod logs` prints the only service of the pod around the current directory. If the pod has several, it fails
+and lists them. A single argument is always the name of a service, never a path: for another worktree, give both.
+
+While `up` runs, more services may follow the first one. `logs -f` without a name then waits until `up` has ended,
+or until a second service makes it an error; `logs -f SERVICE` follows as soon as that service is there. Without
+`-f` nothing is waited for: the only service so far is printed, and a line on stderr says that `up` is running.
 
 ## Up again
 
