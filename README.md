@@ -38,6 +38,12 @@ service = [{ name = "web", run = ["your-dev-server", "--port", "{{port.web}}"] }
 - `branchpod logs web ../feature` prints the output of a service.
 - `branchpod down ../feature` removes everything that was created.
 
+## Coding agents
+
+An [agent skill](integrations/agent-skill/README.md) teaches Claude Code, Codex and others to use `branchpod`: copy its
+directory into `.claude/skills/` or `.agents/skills/` of your project. For agents without skills there is a snippet for
+`AGENTS.md`.
+
 ## Before you rely on it
 
 - This is an early version (0.x): the config format, the state on disk and the output may still change.
