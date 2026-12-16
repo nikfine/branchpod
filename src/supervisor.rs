@@ -319,7 +319,8 @@ pub(crate) fn request(endpoint: &str, request: &Request) -> Result<Value> {
 }
 
 /// [`request`] to the supervisor of `pod`. There is no time limit, as slow work cannot be told from a
-/// hang, but after [`SILENCE`] the user is told whom this waits for.
+/// hang, but after [`SILENCE`] the user is told whom this waits for. Fails with [`Denied`] when we are
+/// not let through.
 pub(crate) fn ask(pod: &str, supervisor: &Record, what: &Request) -> Result<Value> {
     let process = supervisor.process.map(|p| format!(" (pid {})", p.pid));
     let process = process.unwrap_or_default();
@@ -327,6 +328,10 @@ pub(crate) fn ask(pod: &str, supervisor: &Record, what: &Request) -> Result<Valu
     ask_telling(&supervisor.endpoint, what, SILENCE, move || {
         // Not `eprintln!`, which panics if nobody reads it any more.
         let _ = writeln!(io::stderr(), "branchpod: {text}");
+    })
+    .map_err(|e| match is_denied(&e) {
+        true => e.context(Denied::to(pod)),
+        false => e,
     })
 }
 
@@ -401,6 +406,43 @@ impl std::error::Error for Refused {}
 /// Whether `error` is an answer of a running supervisor, not a failure to get one.
 pub(crate) fn is_answer(error: &anyhow::Error) -> bool {
     error.downcast_ref::<Refused>().is_some()
+}
+
+/// What can be said when access to the supervisor was denied. Nothing about the pod: whether there is
+/// anything to do for it can only be told from [`ELSEWHERE`].
+pub(crate) const DENIED: &str =
+    "was denied, probably by a sandbox or because it runs as another user";
+pub(crate) const ELSEWHERE: &str = "outside of the sandbox, or as that user";
+
+/// Access to the supervisor of a pod was denied. On top of the error of [`control::connect`].
+#[derive(Debug)]
+pub(crate) struct Denied {
+    pod: String,
+}
+
+impl Denied {
+    pub(crate) fn to(pod: &str) -> Denied {
+        Denied {
+            pod: pod.to_owned(),
+        }
+    }
+}
+
+impl std::fmt::Display for Denied {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let pod = &self.pod;
+        write!(
+            f,
+            "access to the supervisor of pod {pod} {DENIED} (run branchpod {ELSEWHERE})"
+        )
+    }
+}
+
+impl std::error::Error for Denied {}
+
+/// Whether `error` means that we were not let through to the supervisor.
+pub(crate) fn is_denied(error: &anyhow::Error) -> bool {
+    error.is::<control::Denied>()
 }
 
 /// Whether `error` means that nothing listens on the supervisor's endpoint.

@@ -9,7 +9,7 @@ use std::sync::mpsc;
 use std::thread::JoinHandle;
 use std::time::Duration;
 
-use anyhow::{Context, Result};
+use anyhow::Result;
 use windows_sys::Win32::Foundation::{
     CloseHandle, ERROR_FILE_NOT_FOUND, ERROR_NO_DATA, ERROR_PIPE_BUSY, ERROR_PIPE_CONNECTED,
     GENERIC_READ, GENERIC_WRITE, HANDLE, INVALID_HANDLE_VALUE, LocalFree,
@@ -33,7 +33,7 @@ use windows_sys::Win32::System::Pipes::{
 };
 use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 
-use super::Unreachable;
+use super::{Unreachable, cannot_connect};
 
 const BUFFER: u32 = 64 * 1024;
 
@@ -125,7 +125,11 @@ struct Security(PSECURITY_DESCRIPTOR);
 impl Security {
     fn current_user_only() -> io::Result<Security> {
         let sid = current_user_sid()?;
-        let sddl = wide(&format!("D:P(A;;GA;;;{sid})(A;;GA;;;SY)"));
+        Security::new(&format!("D:P(A;;GA;;;{sid})(A;;GA;;;SY)"))
+    }
+
+    fn new(sddl: &str) -> io::Result<Security> {
+        let sddl = wide(sddl);
         let mut descriptor: PSECURITY_DESCRIPTOR = ptr::null_mut();
         // SAFETY: `sddl` is NUL-terminated; the descriptor is freed with LocalFree on drop.
         let ok = unsafe {
@@ -213,8 +217,17 @@ pub(crate) struct Server {
 
 impl Server {
     pub(crate) fn bind(endpoint: &str) -> io::Result<Server> {
+        Server::bind_with(endpoint, Security::current_user_only()?)
+    }
+
+    /// Lets only SYSTEM through.
+    #[cfg(test)]
+    pub(crate) fn bind_denied(endpoint: &str) -> io::Result<Server> {
+        Server::bind_with(endpoint, Security::new("D:P(A;;GA;;;SY)")?)
+    }
+
+    fn bind_with(endpoint: &str, security: Security) -> io::Result<Server> {
         let name = wide(endpoint);
-        let security = Security::current_user_only()?;
         let next = create_instance(&name, &security, true)?;
         Ok(Server {
             name,
@@ -326,7 +339,7 @@ pub(crate) fn connect(endpoint: &str) -> Result<Stream> {
                     }
                 }
             }
-            _ => return Err(e).with_context(|| format!("cannot connect to {endpoint}")),
+            _ => return Err(cannot_connect(endpoint, e)),
         }
     }
 }

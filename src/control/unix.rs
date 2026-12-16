@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
 
-use super::Unreachable;
+use super::{Unreachable, cannot_connect};
 
 pub(crate) struct Stream(UnixStream);
 
@@ -116,7 +116,7 @@ pub(crate) fn connect(endpoint: &str) -> Result<Stream> {
         {
             Err(Unreachable(endpoint.to_owned()).into())
         }
-        Err(e) => Err(e).with_context(|| format!("cannot connect to {endpoint}")),
+        Err(e) => Err(cannot_connect(endpoint, e)),
     }
 }
 

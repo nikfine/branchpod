@@ -14,7 +14,7 @@
 //! Endpoints carry a random part, so a stale endpoint of an earlier supervisor is never reused.
 
 use std::fmt;
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{self, BufRead, BufReader, Read, Write};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -45,6 +45,29 @@ impl fmt::Display for Unreachable {
 
 impl std::error::Error for Unreachable {}
 
+/// We are not let through to the endpoint. Says nothing about the supervisor, not even whether it runs.
+#[derive(Debug)]
+pub(crate) struct Denied(String);
+
+impl fmt::Display for Denied {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "cannot connect to {}", self.0)
+    }
+}
+
+impl std::error::Error for Denied {}
+
+/// Any other error of connecting than [`Unreachable`].
+fn cannot_connect(endpoint: &str, error: io::Error) -> anyhow::Error {
+    let denied = error.kind() == io::ErrorKind::PermissionDenied;
+    let error = anyhow::Error::new(error);
+    if denied {
+        error.context(Denied(endpoint.to_owned()))
+    } else {
+        error.context(format!("cannot connect to {endpoint}"))
+    }
+}
+
 /// A fresh endpoint for a supervisor of pod `pod`.
 pub(crate) fn new_endpoint(pod: &str) -> Result<String> {
     sys::new_endpoint(pod, &nonce(pod))
@@ -70,6 +93,12 @@ impl Server {
         sys::Server::bind(endpoint)
             .map(Server)
             .with_context(|| format!("cannot listen on {endpoint}"))
+    }
+
+    /// One that does not let us through.
+    #[cfg(all(test, windows))]
+    pub(crate) fn bind_denied(endpoint: &str) -> Result<Server> {
+        Ok(Server(sys::Server::bind_denied(endpoint)?))
     }
 
     /// Waits for the next client.
@@ -114,7 +143,8 @@ impl Conn {
     }
 }
 
-/// Connects to `endpoint`. Fails with [`Unreachable`] when nothing listens there.
+/// Connects to `endpoint`. Fails with [`Unreachable`] when nothing listens there, with [`Denied`] when
+/// we may not.
 pub(crate) fn connect(endpoint: &str) -> Result<Conn> {
     sys::connect(endpoint).map(Conn)
 }
