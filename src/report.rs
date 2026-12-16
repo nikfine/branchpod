@@ -94,13 +94,13 @@ impl Failure {
         let again = format!("and then run it again: branchpod up {path}");
         let hint = match failure.code {
             Code::DownFirst => {
-                let refusal = error.downcast_ref::<resume::DownFirst>();
-                match refusal.and_then(|refusal| refusal.before.as_ref()) {
-                    Some(before) => {
-                        format!("{before}\nthen take the pod down: branchpod down {path}\n{again}")
+                let cost = match error.downcast_ref::<resume::DownFirst>() {
+                    Some(refusal) if refusal.config_changed => {
+                        " (this deletes edited copies and whatever its commands created)"
                     }
-                    None => format!("take the pod down first: branchpod down {path}\n{again}"),
-                }
+                    _ => "",
+                };
+                format!("take the pod down first{cost}: branchpod down {path}\n{again}")
             }
             Code::Incomplete => {
                 format!("fix the cause and take the pod down: branchpod down {path}\n{again}")
@@ -108,9 +108,10 @@ impl Failure {
             // Running it again here would change nothing in these two cases.
             Code::NotAWorktree => "pass the path of a linked worktree instead".to_owned(),
             Code::NoConfig => "nothing to do, unless this project should use branchpod".to_owned(),
-            Code::ConfigInvalid | Code::Failed => {
-                format!("fix the cause and run it again: branchpod up {path}")
-            }
+            Code::ConfigInvalid | Code::Failed => match error.downcast_ref::<resume::Hangs>() {
+                Some(hangs) => format!("{}\n{again}", hangs.way_out),
+                None => format!("fix the cause and run it again: branchpod up {path}"),
+            },
         };
         Failure {
             hint: Some(hint),
@@ -269,6 +270,9 @@ pub(crate) struct Undone<'a> {
     /// Why it is left.
     #[serde(skip_serializing_if = "Option::is_none")]
     error: Option<&'a str>,
+    /// What to look at, although it is not left.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    notice: Option<&'a str>,
 }
 
 impl<'a> Undone<'a> {
@@ -278,6 +282,7 @@ impl<'a> Undone<'a> {
             name: &step.name,
             outcome: step.outcome(),
             error: step.error.as_deref(),
+            notice: step.notice,
         }
     }
 }

@@ -20,8 +20,9 @@ the pod is already gone.
 
 **What `down` says about each resource** is `destroyed`, `left` (with the reason on stderr) or `nothing to undo`. The
 last is a command without [`destroy`](config.md#command): nothing was run for it. If it did create something, that is
-still there, although `down` prints `clean`. It is also a file or directory that went with its worktree when there is a
-new worktree at the same path: what is there now is left alone.
+still there, although `down` prints `clean`. So it is for a command whose `destroy` needs the output of `create`, if that
+failed and printed nothing; a notice on stderr says so. It is also a file or directory that went with its worktree when
+there is a new worktree at the same path: what is there now is left alone.
 
 **`down` deletes edited files.** A copied or rendered file goes whatever its content is now.
 
@@ -55,12 +56,16 @@ started.
   `left as it is`.
 - Ports stay as they are and are not checked. Files stay as they are, and deleted ones are not brought back.
 
-It refuses, with `already has resources recorded` and the reason, if the config has changed since (other than in
-comments), if an earlier `up` or `down` did not finish, if version 0.1.0 created the pod, or if this is not the
-worktree the pod was created for but a new one at the same path. Then run `down` first.
+It refuses with `the config has changed since pod ... was created` if that is so (other than in comments): the new
+config takes effect after `down` and `up`, and `down` deletes edited copies and whatever the commands created.
+
+It refuses, with `already has resources recorded` and the reason, if an earlier `up` or `down` did not finish, if
+version 0.1.0 created the pod, or if this is not the worktree the pod was created for but a new one at the same path.
+Then run `down` first.
 
 It also refuses, with `cannot be used as it is`, if the pod has services and their supervisor runs but does not answer.
-The message says what to do.
+The message says what to do: if the supervisor hangs, end its process (on macOS and Linux with `kill -9`, as
+a mere `kill` may not reach it) and run `up` again, which starts another one. Files are not touched by that.
 
 ## Status
 
@@ -69,7 +74,7 @@ The message says what to do.
 | | Exit code | Meaning |
 |---|---|---|
 | `healthy` | `0` | Everything is as `up` left it. Not that a service is ready: that is not checked. |
-| `degraded` | `4` | A process does not run as it should, something failed, or `up` or `down` did not finish. The hint says what to do: `up`, or `down` and then `up`. |
+| `degraded` | `4` | A process does not run as it should, something failed, or `up` or `down` did not finish. The hint says what to do: `up`, or `down` and then `up`; before that, the process to end if the supervisor hangs. |
 | `busy` | `5` | `up` or `down` is at work. Wait: do not take the pod down. |
 
 For a service that does not run, the last 10 lines of its log are shown (at most 4 KB), whatever they are: a service
@@ -149,9 +154,14 @@ stderr: errors and notices as without `--json`, and for `up` and `down` also the
 | `no_pod` | `0` | There was none for `path`: `pod` is `null`, `resources` is empty. Is the path right? |
 | `left` | `3` | Something is left; `hint` says what to run. If `state_error` is there, the pod's own records could not be removed, and there may be no resource that is `left`. |
 
-A command whose [`destroy`](config.md#command) needs the output of a `create` that failed stays `left`, however often
-`down` is run, and `up` stays refused. The `error` of the resource says so: remove by hand what exists, and use a
-worktree at another path.
+A resource may have a `notice`, although it is not left: its `create` had failed. Either that printed nothing, so nothing
+is known that could be undone (`nothing_to_undo`), or `destroy` was run with what it had printed (`destroyed`), which
+need not have been the id of what it made. Whoever wrote the command may want to look. The notice is given once, by the
+`down` that is done with the resource.
+
+A command whose [`destroy`](config.md#command) needs the output of `create` stays `left`, however often `down` is run, if
+that output is not known or cannot be used: `up` was killed while `create` ran, or it printed several lines, say. `up`
+stays refused, too. The `error` of the resource says so: remove by hand what exists, and use a worktree at another path.
 
 ### Errors
 
@@ -191,9 +201,9 @@ what to do next:
 | `not_a_worktree` | Pass another path: this one is not in a git worktree, not the root of one where that is needed, holds a variable that was not expanded, or is the main checkout, where `up` has no use for file rules. |
 | `no_config` | Nothing: the project does not use `branchpod`. |
 | `config_invalid` | Correct the configuration. The message names the file. |
-| `down_first` | `up` refused, and created and destroyed nothing. Run `down`, then `up`. `down` deletes edited copies: look at them first. If the supervisor hangs, `down` would wait for it: `hint` then starts with the process to end. |
+| `down_first` | `up` refused, and created and destroyed nothing. Run `down`, then `up`. `down` deletes edited copies: look at them first. If the supervisor of the pod hangs, `down` waits for it. |
 | `incomplete` | `up` stopped midway. Fix the cause, then run `down`, then `up`. If `down` says that it cannot finish the pod, see [`left`](#json). |
-| `failed` | Anything else: read the message. Nothing has to be taken down first. |
+| `failed` | Anything else: read the message. Nothing has to be taken down first. If the supervisor of the pod hangs, `hint` names the process to end before `up` is run again. |
 
 A busy pod is no error: `up` and `down` wait, and `status` says `busy`.
 

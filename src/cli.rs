@@ -270,6 +270,11 @@ pub fn down(path: Option<&OsStr>, json: bool) -> Result<ExitCode> {
             format_args!("  {outcome:<15} {:<10} {}", s.kind, s.name),
         );
     }
+    for s in &report.steps {
+        if let Some(text) = s.notice {
+            notice(format_args!("{} {}: {text}", s.kind, s.name));
+        }
+    }
     for s in report.leftovers() {
         let error = s.error.as_deref().unwrap_or_default();
         notice(format_args!("{} {}: {error}", s.kind, s.name));

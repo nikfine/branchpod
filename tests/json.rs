@@ -233,6 +233,52 @@ fn up_that_stops_midway_is_incomplete_and_then_refused() {
     assert_eq!(s.json("down").0, 0);
 }
 
+/// Complete on its own: the cause, the pod and what to run, also if `up` was called without a path.
+#[test]
+fn up_with_a_changed_config_says_so_and_what_it_takes() {
+    let s = Setup::new(Some(PORT));
+    let (_, up, _) = s.json("up");
+    let id = up["pod"]["id"].as_str().unwrap();
+    s.configure(&PORT.replace("41999", "41998"));
+    let message = format!(
+        "the config has changed since pod {id} was created; the new one takes effect after `down` \
+         and `up`"
+    );
+    let hint = format!(
+        "take the pod down first (this deletes edited copies and whatever its commands created): {}\n\
+         and then run it again: {}",
+        s.command("down"),
+        s.command("up")
+    );
+    let lines: Vec<String> = format!("{message}\n{hint}")
+        .lines()
+        .map(|l| format!("branchpod: {l}\n"))
+        .collect();
+    let inside = s.worktree.join("sub");
+    fs::create_dir(&inside).unwrap();
+    for json in [false, true] {
+        let out = Command::new(env!("CARGO_BIN_EXE_branchpod"))
+            .arg("up")
+            .args(json.then_some("--json"))
+            .current_dir(&inside)
+            .env("BRANCHPOD_HOME", s.home())
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(1));
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        if !json {
+            assert_eq!(stderr, lines.concat());
+            continue;
+        }
+        assert!(stderr.ends_with(&lines.concat()), "{stderr}");
+        let refused: Value = serde_json::from_slice(&out.stdout).unwrap();
+        let error = json!({ "code": "down_first", "message": message, "hint": hint });
+        assert_eq!(refused["error"], error);
+        assert_eq!(refused["resources"], up["resources"]);
+    }
+    assert_eq!(s.json("down").0, 0);
+}
+
 /// Nothing has to be taken down for that.
 #[test]
 fn up_again_that_fails_can_simply_be_repeated() {
@@ -308,24 +354,148 @@ fn the_main_checkout_is_the_wrong_path_for_file_rules() {
     );
 }
 
+/// A command `app` whose `destroy`, a script, needs the output of `create`.
+fn needs_its_output(create: &str, destroy: &str) -> String {
+    format!("[[command]]\nname = 'app'\ncreate = {create}\ndestroy = {destroy}\n")
+}
+
 /// `down` does not send the caller round in circles.
-#[test]
-fn what_can_never_be_destroyed_has_another_way_out() {
-    let fail = script("exit 3", "exit 3");
-    let s = Setup::new(Some(&format!(
-        "[[command]]\nname = 'app'\ncreate = {fail}\ndestroy = ['x', '{{{{command.app.stdout}}}}']\n"
-    )));
-    assert_eq!(s.json("up").1["error"]["code"], "incomplete");
+fn assert_left_for_good(s: &Setup) {
     for _ in 0..2 {
         let (code, down, stderr) = s.json("down");
         assert_eq!((code, &down["outcome"]), (3, &json!("left")), "{stderr}");
-        let error = down["resources"][0]["error"].as_str().unwrap();
+        let app = &down["resources"][0];
+        assert_eq!(keys(app), ["error", "kind", "name", "outcome"]);
+        let error = app["error"].as_str().unwrap();
         assert!(
             error.contains("remove it by hand") && error.contains("a worktree at another path"),
             "{error}"
         );
         let hint = "remove by hand what still exists, and use a worktree at another path";
         assert_eq!(down["hint"], hint);
+    }
+}
+
+const TOUCH: [&str; 2] = [
+    "echo {{command.app.stdout}}>destroyed",
+    "echo {{command.app.stdout}} > destroyed",
+];
+
+#[test]
+fn what_can_never_be_destroyed_has_another_way_out() {
+    let destroy = script(TOUCH[0], TOUCH[1]);
+    for create in [
+        // Several lines, and whatever succeeds without an output that can be used.
+        script("echo a& echo b& exit 3", "echo a; echo b; exit 3"),
+        script("exit 0", "exit 0"),
+    ] {
+        let s = Setup::new(Some(&needs_its_output(&create, &destroy)));
+        assert_eq!(s.json("up").1["error"]["code"], "incomplete");
+        assert_left_for_good(&s);
+        assert!(!s.worktree.join("destroyed").exists());
+    }
+}
+
+/// Nobody knows how far it came, or what it would have printed.
+#[test]
+fn a_command_that_was_at_work_when_up_was_killed_is_left() {
+    let create = script(
+        "echo x>started& ping -n 3 127.0.0.1 >nul& echo x>ended",
+        "echo x > started; sleep 2; echo x > ended",
+    );
+    let destroy = script(TOUCH[0], TOUCH[1]);
+    let s = Setup::new(Some(&needs_its_output(&create, &destroy)));
+    let wait_for = |name: &str| {
+        let file = s.worktree.join(name);
+        for _ in 0..400 {
+            if file.exists() {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        panic!("{name} never appeared");
+    };
+    let mut up = Command::new(env!("CARGO_BIN_EXE_branchpod"))
+        .arg("up")
+        .arg(&s.worktree)
+        .env("BRANCHPOD_HOME", s.home())
+        .stdout(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    wait_for("started");
+    up.kill().unwrap();
+    up.wait().unwrap();
+    assert_eq!(s.json("status").1["resources"][0]["status"], "pending");
+    assert_left_for_good(&s);
+    // It is still at work in the worktree.
+    wait_for("ended");
+    assert!(!s.worktree.join("destroyed").exists());
+}
+
+/// `docker run -d` does so when the container cannot be started.
+#[test]
+fn what_a_failed_command_printed_is_used_to_destroy_what_it_left() {
+    let create = script(
+        "mkdir made& echo x>made\\file& echo made& exit 3",
+        "mkdir made; echo x > made/file; echo made; exit 3",
+    );
+    // `rmdir` of `cmd` alone does not set the exit code.
+    let destroy = script(
+        "rmdir {{command.app.stdout}} || exit 3",
+        "rmdir {{command.app.stdout}}",
+    );
+    let s = Setup::new(Some(&needs_its_output(&create, &destroy)));
+    let (code, up, _) = s.json("up");
+    assert_eq!((code, &up["error"]["code"]), (1, &json!("incomplete")));
+    let app = &up["resources"][0];
+    assert_eq!(
+        (&app["status"], &app["data"]),
+        (&json!("failed"), &json!({}))
+    );
+
+    // Left like any other at first: the directory is not empty.
+    let (code, down, stderr) = s.json("down");
+    assert_eq!((code, &down["outcome"]), (3, &json!("left")), "{stderr}");
+    let hint = format!("fix the cause and run it again: {}", s.command("down"));
+    assert_eq!(down["hint"], hint);
+    let app = &down["resources"][0];
+    assert_eq!(keys(app), ["error", "kind", "name", "outcome"]);
+    fs::remove_file(s.worktree.join("made").join("file")).unwrap();
+    let (code, down, stderr) = s.json("down");
+    assert_eq!((code, &down["outcome"]), (0, &json!("clean")), "{stderr}");
+    // It need not have been an id. What it was is not shown.
+    let app = &down["resources"][0];
+    assert_eq!(keys(app), ["kind", "name", "notice", "outcome"]);
+    assert_eq!(app["outcome"], "destroyed");
+    let notice = app["notice"].as_str().unwrap();
+    assert!(
+        notice.contains("run with what it had printed") && !notice.contains("made"),
+        "{notice}"
+    );
+    let line = format!("\nbranchpod: command app: {notice}\n");
+    assert!(stderr.contains(&line), "{stderr}");
+    assert!(!s.worktree.join("made").exists());
+}
+
+#[test]
+fn a_failed_command_that_printed_nothing_is_nothing_to_undo_but_said_so() {
+    let destroy = script(TOUCH[0], TOUCH[1]);
+    let silent = script("echo boom 1>&2& exit 3", "echo boom >&2; exit 3");
+    let missing = json!(["bp-no-such-program-7f3a"]).to_string();
+    for create in [silent, missing] {
+        let s = Setup::new(Some(&needs_its_output(&create, &destroy)));
+        assert_eq!(s.json("up").1["error"]["code"], "incomplete");
+        let (code, down, stderr) = s.json("down");
+        assert_eq!((code, &down["outcome"]), (0, &json!("clean")), "{stderr}");
+        let app = &down["resources"][0];
+        assert_eq!(keys(app), ["kind", "name", "notice", "outcome"]);
+        assert_eq!(app["outcome"], "nothing_to_undo");
+        let notice = app["notice"].as_str().unwrap();
+        assert!(notice.contains("printed nothing on stdout"), "{notice}");
+        let line = format!("\nbranchpod: command app: {notice}\n");
+        assert!(stderr.contains(&line), "{stderr}");
+        assert!(!s.worktree.join("destroyed").exists());
+        assert_eq!(s.json("down").1["outcome"], "no_pod");
     }
 }
 
