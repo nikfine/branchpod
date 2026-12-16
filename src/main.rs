@@ -63,9 +63,13 @@ enum Cmd {
     /// The bytes are printed as the service wrote them, stdout and stderr together. Reading never
     /// affects the service. With --follow, ends with 0 once the service has exited or its pod is
     /// torn down.
+    ///
+    /// Without a name, prints the only service of the pod; if there are several, fails and lists them.
+    /// With --follow and no name, a running `bp up` is waited for first, as it may start more services.
     Logs {
-        /// Name of the service.
-        service: String,
+        /// Name of the service; may be left out if the pod has only one. A single argument is always a
+        /// name, never a path.
+        service: Option<String>,
         /// Root of the worktree; by default the one the current directory is in.
         path: Option<OsString>,
         /// Keep printing what the service writes.
@@ -104,7 +108,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
             path,
             follow,
             lines,
-        } => cli::logs(&service, path.as_deref(), follow, lines),
+        } => cli::logs(service.as_deref(), path.as_deref(), follow, lines),
         Cmd::Supervise { endpoint } => cli::supervise(&endpoint),
     }
 }

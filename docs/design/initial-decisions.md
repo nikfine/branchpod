@@ -229,6 +229,9 @@ One supervisor process per worktree, no global daemon; control over a local sock
   by the pod lock (and its holder not being `down`), and only for such a service: a busy lock is not
   touched, a free one is held for a moment (shared), in which a starting `up` / `down` reports that it
   waits, and goes on.
+- **Without a name** `bp logs` means the only service; several are an error that lists them. One record proves
+  nothing while `bp up` runs, so `-f` waits for the end of `up` or for a second record, and without `-f` a line
+  on stderr says that `up` is running. For this the pod lock is looked at even if the service has started.
 
 ### Services on Windows
 
