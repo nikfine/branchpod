@@ -66,9 +66,8 @@ pub(crate) enum Event {
         data: Value,
     },
     /// Teardown is about to move the resource (a directory renamed to a trash name before it is
-    /// deleted, an edited file to where it is kept): `data` replaces the recorded data and names the
-    /// new location, so an interruption at any point is finished from the ledger. Status and order
-    /// are unchanged.
+    /// deleted): `data` replaces the recorded data and names the new location, so an interruption at
+    /// any point is finished from the ledger. Status and order are unchanged.
     Moved { data: Value },
     /// Released by teardown or gc.
     Destroyed,
@@ -131,7 +130,8 @@ pub(crate) struct ResourceState {
 }
 
 /// Fields of a resource's data that stay in the ledger. The state is printed by `bp status --json`,
-/// and the hash of a short secret (`fingerprint`) gives it away; `boot` tells nobody else anything.
+/// and the hash of a short secret gives it away (`fingerprint`, in ledgers of `bp` 0.2); `boot` tells
+/// nobody else anything.
 pub(crate) const PRIVATE_DATA: [&str; 2] = ["fingerprint", "boot"];
 
 fn without_private_data<S: Serializer>(data: &Value, serializer: S) -> Result<S::Ok, S::Error> {
@@ -165,7 +165,7 @@ impl Ledger {
         }
         let mut options = OpenOptions::new();
         options.create(true).append(true);
-        // It holds the output of commands and the fingerprints of files that may be secrets.
+        // It holds the output of commands, which may be secret.
         fsutil::owner_only(&mut options);
         let file = options
             .open(path)

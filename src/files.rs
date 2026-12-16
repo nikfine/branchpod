@@ -9,23 +9,20 @@
 //! was created: a link is removed as a link and never followed, a path that has changed type is
 //! left in place and reported, and nothing is reached through a link. `bp down` removes every
 //! link before any directory, so no recursive delete can reach into the main checkout through one.
-//! A single file whose content is not what was created any more is kept: see [`crate::saved`].
+//! What was changed in a file or a directory since does not matter: the changes go with it.
 
 use std::fs::{self, File, Metadata};
-use std::io::{self, Read, Write};
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::UNIX_EPOCH;
 
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 
 use crate::config::{FileMode, FileSpec};
-use crate::saved::{self, Saved, Stamp};
 use crate::vars::Vars;
 use crate::{fsutil, inuse};
 
@@ -40,6 +37,9 @@ pub(crate) enum EntryType {
 }
 
 /// Ledger data of a file resource: everything teardown needs.
+///
+/// Records of `bp` 0.2 may also have a `fingerprint` of the content and, in `saved`, where an edited
+/// file was to be kept. Both are ignored: the file is removed if it is still at `path`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Record {
     /// Worktree root. Nothing outside it is ever created or removed.
@@ -58,98 +58,6 @@ pub(crate) struct Record {
     /// recorded before the move, so an interruption at any point is finished from the ledger.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) trash: Option<PathBuf>,
-    /// Single files only: what tells an edited one. Without it (an interrupted copy, a record of an
-    /// older `bp`) the file is removed whatever its content. Not shown by `bp status --json`, see
-    /// [`crate::ledger::PRIVATE_DATA`].
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) fingerprint: Option<Fingerprint>,
-    /// Where teardown keeps the edited file, recorded before it is moved there; an attempt that was
-    /// interrupted or failed may have left a path unused.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub(crate) saved: Vec<PathBuf>,
-}
-
-/// What a file's content was when it was created.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub(crate) struct Fingerprint {
-    size: u64,
-    #[serde(flatten)]
-    content: Content,
-}
-
-/// Permissions, attributes and, with a hash, the modification time are not content.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-enum Content {
-    Sha256(String),
-    /// Of a copy-on-write clone, as nanoseconds since the epoch: reading all of it would cost what
-    /// cloning saved.
-    Modified(i64),
-}
-
-impl Fingerprint {
-    fn of_bytes(bytes: &[u8]) -> Fingerprint {
-        Fingerprint::hashed(bytes.len() as u64, &Sha256::digest(bytes))
-    }
-
-    fn hashed(size: u64, digest: &[u8]) -> Fingerprint {
-        let hex = digest.iter().map(|b| format!("{b:02x}")).collect();
-        Fingerprint {
-            size,
-            content: Content::Sha256(hex),
-        }
-    }
-
-    /// Of a fresh clone; read after all if its modification time cannot be told.
-    fn of_clone(path: &Path) -> io::Result<Fingerprint> {
-        let meta = fs::symlink_metadata(path)?;
-        match modified(&meta) {
-            Some(modified) => Ok(Fingerprint {
-                size: meta.len(),
-                content: Content::Modified(modified),
-            }),
-            None => hash_file(path),
-        }
-    }
-
-    /// Whether the file `path` still has this content.
-    fn matches(&self, path: &Path, meta: &Metadata) -> io::Result<bool> {
-        if meta.len() != self.size {
-            return Ok(false);
-        }
-        match &self.content {
-            Content::Modified(recorded) => Ok(modified(meta) == Some(*recorded)),
-            Content::Sha256(_) => Ok(hash_file(path)? == *self),
-        }
-    }
-}
-
-fn modified(meta: &Metadata) -> Option<i64> {
-    let since = meta.modified().ok()?.duration_since(UNIX_EPOCH).ok()?;
-    since.as_nanos().try_into().ok()
-}
-
-fn hash_file(path: &Path) -> io::Result<Fingerprint> {
-    copy_hashed(&mut File::open(path)?, &mut io::sink())
-}
-
-/// Copies everything and tells what it was.
-fn copy_hashed(from: &mut impl Read, to: &mut impl Write) -> io::Result<Fingerprint> {
-    let mut hasher = Sha256::new();
-    let mut size = 0;
-    let mut buffer = vec![0; 64 * 1024];
-    loop {
-        let n = match from.read(&mut buffer) {
-            Ok(0) => break,
-            Ok(n) => n,
-            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-            Err(e) => return Err(e),
-        };
-        hasher.update(&buffer[..n]);
-        to.write_all(&buffer[..n])?;
-        size += n as u64;
-    }
-    Ok(Fingerprint::hashed(size, &hasher.finalize()))
 }
 
 /// A checked file resource, ready to be created.
@@ -247,10 +155,6 @@ fn plan_inner(spec: &FileSpec, main: &Path, root: &Path, vars: &Vars) -> Result<
         FileMode::Ignore => unreachable!("handled above"),
     };
 
-    let fingerprint = match &action {
-        Action::Write { bytes, .. } => Some(Fingerprint::of_bytes(bytes)),
-        _ => None,
-    };
     Ok(Some(Plan {
         record: Record {
             root: root.to_path_buf(),
@@ -259,8 +163,6 @@ fn plan_inner(spec: &FileSpec, main: &Path, root: &Path, vars: &Vars) -> Result<
             created_dirs,
             cloned: None,
             trash: None,
-            fingerprint,
-            saved: Vec::new(),
         },
         action,
     }))
@@ -315,9 +217,7 @@ fn create_inner(plan: &Plan, record: &mut Record) -> Result<()> {
                 fs::create_dir(path)?;
                 copy_tree(source, path, *reflink)?
             } else {
-                let copied = copy_file(source, path, *reflink, true)?;
-                record.fingerprint = copied.fingerprint;
-                Some(copied.cloned)
+                Some(copy_file(source, path, *reflink, plain_copy)?)
             };
             // `None` for a reflink of a tree without files: nothing was cloned or copied.
             record.cloned = if *reflink { cloned } else { None };
@@ -333,60 +233,45 @@ fn create_inner(plan: &Plan, record: &mut Record) -> Result<()> {
     Ok(())
 }
 
-struct Copied {
-    /// Copy-on-write.
-    cloned: bool,
-    fingerprint: Option<Fingerprint>,
-}
-
-/// Copies one file into a new `dest`, with its fingerprint if asked for.
+/// Copies one file into a new `dest`: clones it if `reflink` is set and that works here, otherwise
+/// with `copy`. Returns whether it was cloned (copy-on-write).
 ///
 /// `dest` is always created exclusively, so a file or link that appeared there since `plan` is
-/// never overwritten or written through (`fs::copy` would do both).
-///
-/// On Windows a file without a fingerprint is copied by the system ([`system_copy`]), which follows a
-/// link to nothing at `dest`: see [`system_copy::copy`].
-fn copy_file(source: &Path, dest: &Path, reflink: bool, fingerprint: bool) -> Result<Copied> {
+/// never overwritten or written through (`fs::copy` would do both). `copy` has to see to that as well.
+fn copy_file(
+    source: &Path,
+    dest: &Path,
+    reflink: bool,
+    copy: fn(&Path, &Path) -> io::Result<()>,
+) -> Result<bool> {
     if reflink {
         let from = File::open(source)?;
         match reflink_copy::reflink_file_to_path(&from, dest) {
-            Ok(()) => {
-                let fingerprint = match fingerprint {
-                    true => Some(Fingerprint::of_clone(dest)?),
-                    false => None,
-                };
-                return Ok(Copied {
-                    cloned: true,
-                    fingerprint,
-                });
-            }
+            Ok(()) => return Ok(true),
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => return Err(e.into()),
             // Not supported here (file system, platform): fall back to a plain copy.
             Err(_) => {}
         }
     }
-    #[cfg(windows)]
-    if !fingerprint {
-        system_copy::copy(source, dest)?;
-        return Ok(Copied {
-            cloned: false,
-            fingerprint: None,
-        });
-    }
+    copy(source, dest)?;
+    Ok(false)
+}
+
+/// Copies the content and the permissions of `source` into a new `dest`.
+fn plain_copy(source: &Path, dest: &Path) -> io::Result<()> {
     let mut from = File::open(source)?;
     let mut to = File::create_new(dest)?;
-    let fingerprint = if fingerprint {
-        Some(copy_hashed(&mut from, &mut to)?)
-    } else {
-        io::copy(&mut from, &mut to)?;
-        None
-    };
-    to.set_permissions(from.metadata()?.permissions())?;
-    Ok(Copied {
-        cloned: false,
-        fingerprint,
-    })
+    io::copy(&mut from, &mut to)?;
+    to.set_permissions(from.metadata()?.permissions())
 }
+
+// How the files of a tree are copied. On Windows the system does it, which follows a link to nothing at
+// the destination (see `system_copy::copy`). So only there, in directories `bp` has created: a single file
+// goes into one that may be anybody's.
+#[cfg(not(windows))]
+use self::plain_copy as copy_in_tree;
+#[cfg(windows)]
+use self::system_copy::copy as copy_in_tree;
 
 /// A file copied by Windows itself, with `CopyFile2`.
 ///
@@ -663,13 +548,13 @@ fn copy_queued(
             return Ok(cloned);
         }
         let reflink = clone.load(Ordering::Relaxed);
-        match copy_file(&from, &to, reflink, false) {
+        match copy_file(&from, &to, reflink, copy_in_tree) {
             Ok(this) => {
-                if reflink && !this.cloned {
+                if reflink && !this {
                     clone.store(false, Ordering::Relaxed);
                 }
                 // Copied without trying counts as not cloned: once one file was not, the tree is not.
-                cloned = both(cloned, Some(this.cloned));
+                cloned = both(cloned, Some(this));
             }
             Err(e) => {
                 stop.store(true, Ordering::Relaxed);
@@ -770,33 +655,50 @@ fn symlink_error(e: io::Error) -> anyhow::Error {
 /// record finishes the job: it deletes a leftover trash and moves a remaining directory. Single
 /// files and links are removed in one operation. Transient locks are retried; a lasting one is
 /// reported with the processes holding the path, when the OS can tell.
-///
-/// A single file that was edited is moved to `saved`, its new path recorded through `on_moved` in the
-/// same way; if it cannot be moved it stays, which is an error. `kept` becomes the paths where this or
-/// an earlier attempt kept the file, also when there is an error.
-pub(crate) fn remove(
-    record: &Record,
-    saved: &Saved,
-    kept: &mut Vec<PathBuf>,
-    on_moved: impl FnOnce(&Record) -> Result<()>,
-) -> Result<()> {
-    remove_inner(record, saved, kept, on_moved)
+pub(crate) fn remove(record: &Record, on_moved: impl FnOnce(&Record) -> Result<()>) -> Result<()> {
+    remove_inner(record, on_moved)
         .with_context(|| format!("cannot remove {}", record.path.display()))
 }
 
-/// Where earlier attempts kept the file of `record`.
-pub(crate) fn kept_files(record: &Record, saved: &Saved) -> Vec<PathBuf> {
-    let exists = |target: &&PathBuf| fs::symlink_metadata(target).is_ok();
-    let recorded = record.saved.iter().filter(|t| saved.contains(t));
-    recorded.filter(exists).cloned().collect()
+/// Like [`remove`], for a worktree that is another one than `record` was made in: that file or directory
+/// is gone with the old one, and what is at its path now is not ours. Only a link is still removed, as one
+/// into the main checkout is dangerous to leave, and a trash directory, which is ours by its name. Returns
+/// whether there was a link to remove.
+pub(crate) fn remove_from_another(record: &Record) -> Result<bool> {
+    remove_from_another_inner(record)
+        .with_context(|| format!("cannot remove {}", record.path.display()))
 }
 
-fn remove_inner(
-    record: &Record,
-    saved: &Saved,
-    kept: &mut Vec<PathBuf>,
-    on_moved: impl FnOnce(&Record) -> Result<()>,
-) -> Result<()> {
+fn remove_from_another_inner(record: &Record) -> Result<bool> {
+    check_inside(record)?;
+    let path = &record.path;
+    for dir in parents_below(&record.root, path) {
+        match fs::symlink_metadata(&dir) {
+            Ok(meta) if meta.is_dir() => {}
+            Ok(_) => return Ok(false),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
+            Err(e) => return Err(e.into()),
+        }
+    }
+    if let Some(trash) = &record.trash {
+        remove_trash(trash)?;
+    }
+    if record.entry != EntryType::Link {
+        return Ok(false);
+    }
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.is_symlink() => {
+            fsutil::retry(|| remove_link(path, &meta)).map_err(|e| inuse::error(path, e))?;
+            Ok(true)
+        }
+        Ok(_) => Ok(false),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e.into()),
+    }
+}
+
+/// Fails if `record` names a path that is not inside its worktree.
+fn check_inside(record: &Record) -> Result<()> {
     let path = &record.path;
     let inside = |p: &Path| p.starts_with(&record.root) && p != record.root;
     let trash_inside = record
@@ -806,15 +708,19 @@ fn remove_inner(
     if !inside(path) || !trash_inside || !record.created_dirs.iter().all(|d| inside(d)) {
         bail!("refusing to touch a path outside {}", record.root.display());
     }
+    Ok(())
+}
 
-    *kept = kept_files(record, saved);
+fn remove_inner(record: &Record, on_moved: impl FnOnce(&Record) -> Result<()>) -> Result<()> {
+    check_inside(record)?;
+    let path = &record.path;
     if parents_are_real_dirs(&record.root, path)? {
         // A delete interrupted after the move; the trash shares the parents of `path`.
         if let Some(trash) = &record.trash {
             remove_trash(trash)?;
         }
         match fs::symlink_metadata(path) {
-            Ok(meta) => remove_entry(record, &meta, saved, kept, on_moved)?,
+            Ok(meta) => remove_entry(record, &meta, on_moved)?,
             Err(e) if e.kind() == io::ErrorKind::NotFound => {}
             Err(e) => return Err(e.into()),
         }
@@ -843,8 +749,6 @@ fn remove_inner(
 fn remove_entry(
     record: &Record,
     meta: &Metadata,
-    saved: &Saved,
-    kept: &mut Vec<PathBuf>,
     on_moved: impl FnOnce(&Record) -> Result<()>,
 ) -> Result<()> {
     let (path, expected) = (&record.path, record.entry);
@@ -875,79 +779,9 @@ fn remove_entry(
         EntryType::Link => {
             fsutil::retry(|| remove_link(path, meta)).map_err(|e| inuse::error(path, e))
         }
-        EntryType::File => remove_file(record, meta, saved, kept, on_moved),
+        EntryType::File => fsutil::remove_file_if_exists(path).map_err(|e| inuse::error(path, e)),
         EntryType::Dir => remove_tree(record, on_moved),
     }
-}
-
-/// Deletes a file that still is what was created, and moves one that was edited to `saved`.
-fn remove_file(
-    record: &Record,
-    meta: &Metadata,
-    saved: &Saved,
-    kept: &mut Vec<PathBuf>,
-    on_moved: impl FnOnce(&Record) -> Result<()>,
-) -> Result<()> {
-    let path = &record.path;
-    let expendable = match is_expendable(record, meta, kept) {
-        Ok(expendable) => expendable,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
-        Err(e) => {
-            return Err(inuse::error(path, e))
-                .context("left in place: cannot tell whether it was edited");
-        }
-    };
-    if expendable {
-        match saved::remove_unchanged(path, &Stamp::of(meta)) {
-            Ok(true) => return Ok(()),
-            // Written to since it was looked at.
-            Ok(false) if fs::symlink_metadata(path).is_ok_and(|m| m.is_file()) => {}
-            Ok(false) => bail!("left in place: it is no longer the file bp created"),
-            Err(e) => return Err(inuse::error(path, e)),
-        }
-    }
-
-    // Recorded by an earlier attempt that did not get to use it.
-    let absent = |t: &&PathBuf| fs::symlink_metadata(t).is_err_and(|e| saved::is_absent(&e));
-    let mut recorded = record.saved.iter().filter(|t| saved.contains(t));
-    let target = match recorded.find(absent) {
-        Some(target) => target.clone(),
-        None => {
-            let target = saved.choose(path.strip_prefix(&record.root)?)?;
-            let mut moved = record.clone();
-            moved.saved.push(target.clone());
-            on_moved(&moved)
-                .context("cannot record where the edited file goes; nothing was moved")?;
-            target
-        }
-    };
-    saved
-        .take(path, &target)
-        .context("it was edited and cannot be kept")?;
-    kept.push(target);
-    Ok(())
-}
-
-/// Whether nothing is lost with the file: it is what was created, or an earlier attempt kept the
-/// same content but could not remove the file.
-fn is_expendable(record: &Record, meta: &Metadata, kept: &[PathBuf]) -> io::Result<bool> {
-    let path = &record.path;
-    let Some(fingerprint) = &record.fingerprint else {
-        return Ok(true);
-    };
-    if fsutil::retry(|| fingerprint.matches(path, meta))? {
-        return Ok(true);
-    }
-    for copy in kept {
-        // Anything unexpected about the copy: keep the file once more.
-        if fs::symlink_metadata(copy).is_ok_and(|m| m.is_file() && m.len() == meta.len())
-            && let Ok(copy) = hash_file(copy)
-            && fsutil::retry(|| hash_file(path))? == copy
-        {
-            return Ok(true);
-        }
-    }
-    Ok(false)
 }
 
 /// Infix of trash names: `<name>.bp-trash-<unique>` next to the directory being removed.
@@ -1143,12 +977,7 @@ mod tests {
 
     /// Removes without a ledger: the trash location is not recorded anywhere.
     fn rm(record: &Record) -> Result<()> {
-        remove(record, &saved(record), &mut Vec::new(), |_| Ok(()))
-    }
-
-    /// Edited files go next to the worktree.
-    fn saved(record: &Record) -> Saved {
-        Saved::new(&record.root.with_file_name("home"), "wt-00000000")
+        remove(record, |_| Ok(()))
     }
 
     /// Removes links first, then the rest, each in reverse order, as `bp down` does.
@@ -1604,7 +1433,7 @@ mod tests {
         write(&t.main.join("vendor/pkg/a.txt"), "a");
         let record = up(&t, &spec("vendor", FileMode::Copy));
         let mut recorded = None;
-        remove(&record, &saved(&record), &mut Vec::new(), |moved| {
+        remove(&record, |moved| {
             // Recorded before anything is moved.
             assert!(record.path.join("pkg/a.txt").exists());
             let trash = moved.trash.as_deref().expect("trash name");
@@ -1648,7 +1477,7 @@ mod tests {
     }
 
     fn rm_with(record: &Record, on_moved: impl FnOnce(&Record) -> Result<()>) {
-        remove(record, &saved(record), &mut Vec::new(), on_moved).unwrap();
+        remove(record, on_moved).unwrap();
     }
 
     #[test]
@@ -1657,7 +1486,7 @@ mod tests {
         write(&t.main.join("vendor/a.txt"), "a");
         let record = up(&t, &spec("vendor", FileMode::Copy));
         let full = |_: &Record| bail!("disk full");
-        let err = remove(&record, &saved(&record), &mut Vec::new(), full).unwrap_err();
+        let err = remove(&record, full).unwrap_err();
         assert!(format!("{err:#}").contains("disk full"), "{err:#}");
         assert!(t.wt.join("vendor/a.txt").exists());
         assert_eq!(fs::read_dir(&t.wt).unwrap().count(), 1);
@@ -1722,16 +1551,6 @@ mod tests {
         assert!(!t.wt.join(".env").exists());
     }
 
-    /// The only file kept for the pod of `record`.
-    fn kept_text(record: &Record, kept: &[PathBuf]) -> String {
-        assert_eq!(kept.len(), 1, "{kept:?}");
-        let home = record.root.with_file_name("home");
-        assert!(kept[0].starts_with(home.join("saved").join("wt-00000000")));
-        let relative = record.path.strip_prefix(&record.root).unwrap();
-        assert!(kept[0].ends_with(relative), "{}", kept[0].display());
-        fs::read_to_string(&kept[0]).unwrap()
-    }
-
     fn files_in(dir: &Path) -> usize {
         fs::read_dir(dir).map_or(0, |entries| {
             entries
@@ -1741,310 +1560,50 @@ mod tests {
         })
     }
 
-    /// Moves go into the record, as `bp down` does with the ledger.
-    fn rm_recorded(record: &mut Record) -> Result<Vec<PathBuf>> {
-        let mut recorded = None;
-        let mut kept = Vec::new();
-        let result = remove(record, &saved(record), &mut kept, |moved| {
-            recorded = Some(moved.clone());
-            Ok(())
-        });
-        if let Some(moved) = recorded {
-            *record = moved;
-        }
-        result.map(|()| kept)
-    }
-
     #[test]
-    fn an_edited_file_is_kept() {
-        for mode in [FileMode::Copy, FileMode::Reflink, FileMode::Template] {
-            let mut edits = vec!["A=1\nB=2\n", "", "A={{port.web}}\n"];
-            // The same size and, for a clone, possibly the same modification time.
-            if mode != FileMode::Reflink {
-                edits.push(if mode == FileMode::Copy {
-                    "A=2\n"
-                } else {
-                    "A=9003\n"
-                });
-            }
-            for edit in edits {
-                let t = tree();
-                let source = match mode {
-                    FileMode::Template => "A={{port.web}}\n",
-                    _ => "A=1\n",
-                };
-                write(&t.main.join("conf/.env"), source);
-                let mut record = up(&t, &spec("conf/.env", mode));
-                fs::write(t.wt.join("conf/.env"), edit).unwrap();
-
-                let kept = rm_recorded(&mut record).unwrap();
-                assert_eq!(kept_text(&record, &kept), edit, "{mode:?}");
-                assert!(!t.wt.join("conf").exists());
-                assert_eq!(
-                    fs::read_to_string(t.main.join("conf/.env")).unwrap(),
-                    source
-                );
-                // Again, as after an interruption before the step was recorded.
-                assert_eq!(rm_recorded(&mut record).unwrap(), kept);
-                assert_eq!(kept_text(&record, &kept), edit);
-            }
-        }
-    }
-
-    #[test]
-    fn a_file_replaced_by_rename_is_kept() {
-        let t = tree();
-        write(&t.main.join(".env"), "A=1\n");
-        let mut record = up(&t, &spec(".env", FileMode::Copy));
-        write(&t.wt.join("new"), "A=2\n");
-        fs::rename(t.wt.join("new"), t.wt.join(".env")).unwrap();
-        let kept = rm_recorded(&mut record).unwrap();
-        assert_eq!(kept_text(&record, &kept), "A=2\n");
-    }
-
-    #[test]
-    fn an_unchanged_file_is_not_kept() {
+    fn an_edited_file_is_removed() {
         for mode in [FileMode::Copy, FileMode::Reflink, FileMode::Template] {
             let t = tree();
-            write(&t.main.join(".env"), "A=1\r\nB=\u{e9}\n");
-            let mut record = up(&t, &spec(".env", mode));
-            let path = t.wt.join(".env");
-            // Only a clone is told by its modification time.
-            if record.cloned != Some(true) {
-                let file = fs::OpenOptions::new().write(true).open(&path).unwrap();
-                file.set_modified(UNIX_EPOCH).unwrap();
-                drop(file);
-                fs::write(&path, fs::read(&path).unwrap()).unwrap();
-            }
-            let mut permissions = fs::metadata(&path).unwrap().permissions();
-            permissions.set_readonly(true);
-            fs::set_permissions(&path, permissions).unwrap();
-            // The source changing is not an edit of the copy.
-            write(&t.main.join(".env"), "A=2\n");
-
-            assert!(rm_recorded(&mut record).unwrap().is_empty(), "{mode:?}");
-            assert!(!path.exists());
-            assert_eq!(files_in(&t.wt.with_file_name("home")), 0);
-        }
-    }
-
-    #[test]
-    fn an_edited_file_that_was_deleted_is_gone() {
-        let t = tree();
-        write(&t.main.join(".env"), "A=1\n");
-        let mut record = up(&t, &spec(".env", FileMode::Copy));
-        fs::write(t.wt.join(".env"), "A=2\n").unwrap();
-        fs::remove_file(t.wt.join(".env")).unwrap();
-        assert!(rm_recorded(&mut record).unwrap().is_empty());
-        assert_eq!(files_in(&t.wt.with_file_name("home")), 0);
-    }
-
-    #[test]
-    fn a_record_without_a_fingerprint_is_removed_as_before() {
-        let t = tree();
-        write(&t.main.join(".env"), "A=1\n");
-        let record = up(&t, &spec(".env", FileMode::Copy));
-        fs::write(t.wt.join(".env"), "A=2\n").unwrap();
-        let mut old = serde_json::to_value(&record).unwrap();
-        assert!(old.as_object_mut().unwrap().remove("fingerprint").is_some());
-        let mut old: Record = serde_json::from_value(old).unwrap();
-        assert!(rm_recorded(&mut old).unwrap().is_empty());
-        assert!(!t.wt.join(".env").exists());
-    }
-
-    #[test]
-    fn only_single_files_have_a_fingerprint() {
-        let t = tree();
-        write(&t.main.join("dir/a.txt"), "a");
-        for mode in [FileMode::Copy, FileMode::Reflink] {
-            let record = up(&t, &spec("dir", mode));
-            assert_eq!(record.fingerprint, None);
+            write(&t.main.join("conf/.env"), "A=1\n");
+            let record = up(&t, &spec("conf/.env", mode));
+            let path = t.wt.join("conf/.env");
+            fs::write(&path, "A=2\nB=2\n").unwrap();
             rm(&record).unwrap();
-        }
-        let link = up(&t, &spec("dir", FileMode::Link));
-        assert_eq!(link.fingerprint, None);
-        rm(&link).unwrap();
-        // A template's is in the plan already; a copy's comes with its content.
-        write(&t.main.join("f"), "f");
-        for (mode, planned) in [(FileMode::Copy, false), (FileMode::Template, true)] {
-            let plan = plan(&spec("f", mode), &t.main, &t.wt, &vars()).unwrap();
-            let plan = plan.unwrap();
-            assert_eq!(plan.record.fingerprint.is_some(), planned, "{mode:?}");
+            assert!(!t.wt.join("conf").exists(), "{mode:?}");
+
+            // Replaced by another file, as many editors save.
+            let record = up(&t, &spec("conf/.env", mode));
+            write(&t.wt.join("new"), "A=3\n");
+            fs::rename(t.wt.join("new"), &path).unwrap();
+            rm(&record).unwrap();
+            assert!(!t.wt.join("conf").exists(), "{mode:?}");
+            let source = fs::read_to_string(t.main.join("conf/.env")).unwrap();
+            assert_eq!(source, "A=1\n");
         }
     }
 
-    /// A clone is not read: it goes by its size and modification time.
+    /// Only a file is removed as one: neither a link in its place nor what the link leads to.
     #[test]
-    fn a_clone_is_told_by_its_modification_time() {
-        let t = tree();
-        write(&t.main.join("big.bin"), "data");
-        let mut record = up(&t, &spec("big.bin", FileMode::Reflink));
-        if record.cloned != Some(true) {
-            eprintln!("skipped: no copy-on-write clones here");
-            return;
-        }
-        let path = t.wt.join("big.bin");
-        let file = fs::OpenOptions::new().write(true).open(&path).unwrap();
-        file.set_modified(UNIX_EPOCH).unwrap();
-        drop(file);
-        let kept = rm_recorded(&mut record).unwrap();
-        assert_eq!(kept_text(&record, &kept), "data");
-    }
-
-    #[test]
-    fn every_interruption_of_keeping_a_file_is_finished_from_the_record() {
+    fn a_link_in_place_of_a_file_is_left() {
         let t = tree();
         write(&t.main.join(".env"), "A=1\n");
-        let edited = || {
-            let mut record = up(&t, &spec(".env", FileMode::Copy));
-            fs::write(t.wt.join(".env"), "A=2\n").unwrap();
-            let target = saved(&record).choose(Path::new(".env")).unwrap();
-            record.saved = vec![target.clone()];
-            (record, target)
-        };
-
-        // Crashed after recording, before the move.
-        let (mut record, _) = edited();
-        let kept = rm_recorded(&mut record).unwrap();
-        assert_eq!(kept_text(&record, &kept), "A=2\n");
-
-        // Crashed after the move: the other tests call `remove` again. After a copy to another
-        // volume, before the removal: the copy is enough.
-        let (mut record, target) = edited();
-        write(&target, "A=2\n");
-        let kept = rm_recorded(&mut record).unwrap();
-        assert_eq!(kept, [target]);
-        assert_eq!(kept_text(&record, &kept), "A=2\n");
-        assert!(!t.wt.join(".env").exists());
-
-        // The same, but edited once more since: neither is lost.
-        let (mut record, target) = edited();
-        write(&target, "A=2\n");
-        fs::write(t.wt.join(".env"), "A=3\n").unwrap();
-        let kept = rm_recorded(&mut record).unwrap();
-        let texts: Vec<_> = kept
-            .iter()
-            .map(|p| fs::read_to_string(p).unwrap())
-            .collect();
-        assert_eq!(texts, ["A=2\n", "A=3\n"]);
-
-        // Crashed while copying, and then the user deleted the file.
-        let (mut record, _) = edited();
-        fs::remove_file(t.wt.join(".env")).unwrap();
-        assert!(rm_recorded(&mut record).unwrap().is_empty());
-    }
-
-    /// The look right before the removal compares with the one the decision was made on.
-    #[test]
-    fn a_file_touched_since_the_decision_is_kept() {
-        let t = tree();
-        write(&t.main.join(".env"), "A=1\n");
+        write(&t.main.join("shared/sentinel.txt"), "keep me");
         let record = up(&t, &spec(".env", FileMode::Copy));
         let path = t.wt.join(".env");
-        let seen = fs::symlink_metadata(&path).unwrap();
-        let file = fs::OpenOptions::new().write(true).open(&path).unwrap();
-        file.set_modified(UNIX_EPOCH).unwrap();
-        drop(file);
-        let mut kept = Vec::new();
-        remove_file(&record, &seen, &saved(&record), &mut kept, |_| Ok(())).unwrap();
-        assert_eq!(kept_text(&record, &kept), "A=1\n");
-    }
-
-    /// A damaged record: nothing is taken for kept, or put, outside the place for it.
-    #[test]
-    fn recorded_places_of_others_are_ignored() {
-        let t = tree();
-        write(&t.main.join(".env"), "A=1\n");
-        let path = t.wt.join(".env");
-        let home = t.wt.with_file_name("home");
-        let foreign = [
-            path.clone(),
-            t.wt.join("elsewhere"),
-            home.join("saved").join("other-pod").join("1").join(".env"),
-            home.join("pods").join("x"),
-        ];
-        for place in foreign {
-            let mut record = up(&t, &spec(".env", FileMode::Copy));
-            fs::write(&path, "A=2\n").unwrap();
-            record.saved = vec![place.clone()];
-            let kept = rm_recorded(&mut record).unwrap();
-            assert_eq!(kept_text(&record, &kept), "A=2\n");
-            assert!(!place.exists(), "{}", place.display());
+        let assert_left = || {
+            let err = rm(&record).unwrap_err();
+            assert!(format!("{err:#}").contains("left in place"), "{err:#}");
+            assert!(fs::symlink_metadata(&path).unwrap().is_symlink());
+            assert!(t.main.join("shared/sentinel.txt").exists());
+        };
+        fs::remove_file(&path).unwrap();
+        dir_link(&t.main.join("shared"), &path);
+        assert_left();
+        if file_symlinks_allowed(&t) {
+            remove_link(&path, &fs::symlink_metadata(&path).unwrap()).unwrap();
+            make_link(&t.main.join("shared/sentinel.txt"), &path, false).unwrap();
+            assert_left();
         }
-    }
-
-    /// The error is about something else: where the file went must not get lost with it.
-    #[cfg(windows)]
-    #[test]
-    fn a_kept_file_is_told_also_when_its_directory_cannot_be_removed() {
-        use std::os::windows::fs::OpenOptionsExt;
-        const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
-        let t = tree();
-        write(&t.main.join("conf/.env"), "A=1\n");
-        let record = up(&t, &spec("conf/.env", FileMode::Copy));
-        fs::write(t.wt.join("conf/.env"), "A=2\n").unwrap();
-        let open = fs::OpenOptions::new()
-            .read(true)
-            .share_mode(3)
-            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
-            .open(t.wt.join("conf"))
-            .unwrap();
-        let mut kept = Vec::new();
-        remove(&record, &saved(&record), &mut kept, |_| Ok(())).unwrap_err();
-        drop(open);
-        assert_eq!(kept_text(&record, &kept), "A=2\n");
-    }
-
-    #[test]
-    fn an_edited_file_that_cannot_be_kept_stays() {
-        let t = tree();
-        write(&t.main.join(".env"), "A=1\n");
-        let mut record = up(&t, &spec(".env", FileMode::Copy));
-        fs::write(t.wt.join(".env"), "A=2\n").unwrap();
-
-        let full = |_: &Record| bail!("disk full");
-        let err = remove(&record, &saved(&record), &mut Vec::new(), full).unwrap_err();
-        assert!(format!("{err:#}").contains("disk full"), "{err:#}");
-        assert_eq!(files_in(&t.wt.with_file_name("home")), 0);
-
-        // No directory can be made there.
-        let home = t.wt.with_file_name("home");
-        write(&home.join("saved"), "in the way");
-        for _ in 0..2 {
-            rm_recorded(&mut record).unwrap_err();
-            assert_eq!(record.saved.len(), 1, "one place is enough");
-            assert_eq!(fs::read_to_string(t.wt.join(".env")).unwrap(), "A=2\n");
-        }
-        fs::remove_file(home.join("saved")).unwrap();
-        let kept = rm_recorded(&mut record).unwrap();
-        assert_eq!(kept_text(&record, &kept), "A=2\n");
-        assert!(!t.wt.join(".env").exists());
-    }
-
-    /// Opened without sharing deletion, as many editors do, it can be read but not moved.
-    #[cfg(windows)]
-    #[test]
-    fn an_edited_file_in_use_stays() {
-        use std::os::windows::fs::OpenOptionsExt;
-        const FILE_SHARE_READ: u32 = 1;
-        let t = tree();
-        write(&t.main.join(".env"), "A=1\n");
-        let mut record = up(&t, &spec(".env", FileMode::Copy));
-        fs::write(t.wt.join(".env"), "A=2\n").unwrap();
-        let mut options = fs::OpenOptions::new();
-        for share in [FILE_SHARE_READ, 0] {
-            let open = options
-                .read(true)
-                .share_mode(share)
-                .open(t.wt.join(".env"))
-                .unwrap();
-            let err = rm_recorded(&mut record).unwrap_err();
-            assert!(format!("{err:#}").contains("in use by"), "{err:#}");
-            drop(open);
-            assert_eq!(fs::read_to_string(t.wt.join(".env")).unwrap(), "A=2\n");
-        }
-        let kept = rm_recorded(&mut record).unwrap();
-        assert_eq!(kept_text(&record, &kept), "A=2\n");
     }
 
     #[test]
@@ -2252,8 +1811,8 @@ mod tests {
         assert!(!t.wt.join("modcache").exists());
     }
 
-    /// Something appearing at the destination between `plan` and `create` is never overwritten,
-    /// written through, or later removed as ours.
+    /// Something appearing at the destination between `plan` and `create` is never overwritten or
+    /// written through. (It is removed by `bp down`, though: the failed creation stays recorded.)
     #[test]
     fn create_never_overwrites_what_appeared_after_plan() {
         let t = tree();

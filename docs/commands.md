@@ -17,8 +17,12 @@ A usage error exits with `2`.
 `no pod for ...` when it found none: the path is wrong, `BRANCHPOD_HOME` is another one, the worktree was moved, or
 the pod is already gone.
 
-**`down` keeps edited files.** A copied or rendered file that is not as `up` made it is shown as `saved` instead of
-`destroyed`, and its new path is printed on stderr (`kept as ...`). That alone does not change the exit code.
+**What `down` says about each resource** is `destroyed`, `left` (with the reason on stderr) or `nothing to undo`. The
+last is a command without [`destroy`](config.md#command): nothing was run for it. If it did create something, that is
+still there, although `down` prints `clean`. It is also a file or directory that went with its worktree when there is a
+new worktree at the same path: what is there now is left alone.
+
+**`down` deletes edited files.** A copied or rendered file goes whatever its content is now.
 
 When `up` fails before creating anything, there is nothing to clean up. When it fails midway, what was created
 stays, and the message lists it with the `down` command to run.
@@ -108,8 +112,8 @@ When `down` removes a pod, it keeps the ledger, the record of what was created a
 Each line has its time in `ts_ms`: from the `intent` of a resource to its `created` (or `failed`) is how long it took.
 No command reads the history, and nothing cleans it up: delete what you do not need. A ledger may hold arguments of
 commands and services, command output (not that of `output = "file"`), error messages with what a command printed to
-stderr, paths, and hashes of copied files, which give short secrets away: look through it before you pass it on.
+stderr, paths, and, if version 0.2 wrote it, hashes of copied files, which give short secrets away: look through it
+before you pass it on.
 
-Edited files that `down` kept are in `saved/<pod id>/<time>/`, where `<time>` is in milliseconds since 1970, under
-the path they had in the worktree. `down` never removes them: do it yourself once you do not need them, and mind that
-they may hold secrets.
+Version 0.2 kept edited files in `saved/<pod id>/<time>/`, and may have left a partial copy next to them. Nothing uses or
+removes them any more: delete the whole `saved` directory once you do not need it, and mind that it may hold secrets.
