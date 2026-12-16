@@ -103,7 +103,14 @@ impl Failure {
                 format!("take the pod down first{cost}: branchpod down {path}\n{again}")
             }
             Code::Incomplete => {
-                format!("fix the cause and take the pod down: branchpod down {path}\n{again}")
+                let cause = match error.downcast_ref::<up::Failed>() {
+                    Some(failed) if failed.error.is::<supervisor::Denied>() => format!(
+                        "run both commands {}: first take the pod down",
+                        supervisor::ELSEWHERE
+                    ),
+                    _ => "fix the cause and take the pod down".to_owned(),
+                };
+                format!("{cause}: branchpod down {path}\n{again}")
             }
             // Running it again here would change nothing in these two cases.
             Code::NotAWorktree => "pass the path of a linked worktree instead".to_owned(),
@@ -438,6 +445,20 @@ mod tests {
         assert_eq!(
             failure.hint.unwrap(),
             format!("fix the cause and take the pod down: {down}\nand then {up}")
+        );
+        // In a sandbox that lets a supervisor be started, but not be talked to.
+        let denied = anyhow!("os error 5").context(supervisor::Denied::to("p"));
+        let failed = up::Failed {
+            error: denied.context("service \"web\""),
+            pod: "p".into(),
+            recorded: None,
+        };
+        assert_eq!(
+            hint(failed.into()),
+            format!(
+                "run both commands outside of the sandbox, or as that user: first take the pod down: \
+                 {down}\nand then {up}"
+            )
         );
     }
 

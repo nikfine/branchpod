@@ -74,8 +74,9 @@ in a sandbox, as that of a coding agent, or as another user than the one who ran
 which may be healthy. Run the same command outside of the sandbox, or as that user. Do not take the pod down for it.
 
 Until then `up` refuses (exit code `1`), `down` fails with `1` before it destroys anything, and `status` says `degraded`,
-with the supervisor `unresponsive`: what else it shows may be incomplete. A pod without services has no supervisor, and
-is not affected.
+with the supervisor `unresponsive`: what else it shows may be incomplete. Only where `up` says so is `down` needed, also
+run outside of the sandbox: if the first `up` was denied access midway (`incomplete`), an earlier command did not finish,
+or the config has changed (`down_first`). A pod without services has no supervisor, and is not affected.
 
 ## Status
 

@@ -37,6 +37,10 @@
   [#16](https://github.com/nikfine/branchpod/issues/16)); `down` stops them. A killed process may also still hold
   its files and sockets, such as a port, for a moment when it already counts as `gone`
   ([#84](https://github.com/nikfine/branchpod/issues/84)).
+- **A sandbox that hides the supervisor instead of denying access to it makes it look gone**, and `branchpod` cannot
+  tell. So does one that hides its process, or denies a look at it, if the supervisor does not answer. `up` may then
+  start a second one, `down` may leave services running and remove what they use, and `logs -f` may end early. Run
+  `branchpod` outside of such a sandbox.
 - **macOS and Linux: `down` stops the process group of a service.** A process that left it (`setsid`) survives.
 - **Windows: `up` refuses to start services** when the program that called it would take them down with itself
   (a Job Object that kills its processes on close). `cargo run` is such a caller.

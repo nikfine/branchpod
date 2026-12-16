@@ -581,7 +581,8 @@ The ledger says what was created; `bp status` adds what has become of it. It onl
   that name counts. If it does not answer or does not know that process, the recorded process counts:
   `gone` if it does not run (how it ended was known to the supervisor only); otherwise `orphaned`, or
   `running` while the supervisor is merely unresponsive. Besides `not_started` there is `unknown`, for a
-  record that cannot be read, and for a process that cannot be seen while access to the supervisor is denied. `status` stays the status in the ledger.
+  record that cannot be read, and for a process that cannot be seen while access to the supervisor is denied.
+  `status` stays the status in the ledger.
 - **`health`** of the pod: `healthy`; `degraded` when a process is not `running`, whatever its exit code (there
   are no one-shot services), a resource is pending or failed in the ledger, or the pod is `unfinished`; `busy`
   while `bp up` or `bp down` holds the pod lock, whatever the rest looks like. `problems` lists what is wrong
@@ -618,7 +619,8 @@ Limits of what it can tell:
 - Children of a service whose own process has exited are not seen.
 - A hung supervisor looks like one that takes longer than 3 s.
 - A process that is not ours to query (on macOS one that runs as another user) looks `gone` without its
-  supervisor, unless access to that is denied, too. Where the OS gives no start time (other than Linux, macOS and Windows) a reused pid looks alive.
+  supervisor, unless access to that is denied, too. Where the OS gives no start time (other than Linux, macOS
+  and Windows) a reused pid looks alive.
 - The last output may reach the log a moment after the exit is seen.
 - Not checked: `bp up` run elevated and `bp status` not, on Windows.
 
