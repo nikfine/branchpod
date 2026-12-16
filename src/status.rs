@@ -20,7 +20,7 @@ use crate::logs::read::Snapshot;
 use crate::pod::{PodMeta, Unfinished};
 use crate::proc::{self, ProcId};
 use crate::supervisor::{self, Exit, ServiceStatus};
-use crate::{down, services, up};
+use crate::{down, report, services, up};
 
 /// How long the supervisor gets to answer. Whoever asks for the status wants to know that it hangs.
 const ANSWER_WAIT: Duration = Duration::from_secs(3);
@@ -68,7 +68,7 @@ impl State {
 /// A resource as the ledger records it and, if it is a process, as it is.
 #[derive(Debug, Serialize)]
 pub(crate) struct View {
-    #[serde(flatten)]
+    #[serde(flatten, serialize_with = "report::resource")]
     resource: ResourceState,
     #[serde(skip_serializing_if = "Option::is_none")]
     runtime: Option<Runtime>,
@@ -103,6 +103,7 @@ impl From<State> for Runtime {
 
 #[derive(Debug, PartialEq, Serialize)]
 struct Log {
+    #[serde(serialize_with = "report::lossy")]
     path: PathBuf,
     /// The last lines.
     tail: Vec<String>,

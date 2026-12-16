@@ -240,7 +240,12 @@ fn a_pod_whose_services_run_is_healthy() {
     // The record and what is added to it.
     let service = resource(&status, "service");
     assert_eq!(service["status"], "live");
-    assert_eq!(service["data"]["run"], json!(quiet()));
+    let log = service["data"]["log"].as_str().unwrap();
+    assert!(PathBuf::from(log).is_file());
+    assert_eq!(
+        service["data"],
+        json!({ "log": log, "process": { "pid": pid(service) } })
+    );
     assert_eq!(service["runtime"], json!({ "state": "running" }));
 
     let (code, out) = pod.text();
@@ -389,7 +394,9 @@ fn no_pod_is_not_a_failure() {
     assert_eq!(code, 0);
     assert_eq!(
         status,
-        json!({ "schema": 1, "pod": null, "resources": [], "health": null })
+        json!({
+            "schema": 1, "path": pod.worktree, "pod": null, "resources": [], "health": null,
+        })
     );
     let (code, out) = pod.text();
     assert_eq!(code, 0);

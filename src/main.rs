@@ -7,11 +7,24 @@ use anyhow::Result;
 use branchpod::cli;
 use clap::{Parser, Subcommand};
 
+const EXIT_CODES: &str = "\
+Exit codes, the same with and without --json:
+  0  done; status: the pod is healthy, or there is none
+  1  it could not be done or looked at
+  2  usage error
+  3  down: something is left behind
+  4  status: the pod is degraded, act on the hint
+  5  status: the pod is busy, wait
+
+With --json, stdout has one document, also for an error (exit code 1), and everything else is on stderr.
+Nothing ever asks for input.";
+
 #[derive(Parser)]
 #[command(
     name = "branchpod",
     version,
-    about = "A resource runtime for git worktrees"
+    about = "A resource runtime for git worktrees",
+    after_help = EXIT_CODES
 )]
 struct Cli {
     #[command(subcommand)]
@@ -34,9 +47,15 @@ enum Cmd {
     /// not run are started, and the `start` of commands is run. Nothing is destroyed or created anew.
     /// If the pod is not what the configuration describes any more, or an earlier command did not
     /// finish, it has to be taken down first.
+    ///
+    /// Exits with 0 when the pod is up, 1 when it failed or was refused: the last lines say what to run
+    /// next.
     Up {
         /// Worktree path; defaults to the current directory.
         path: Option<OsString>,
+        /// Print one JSON document at the end; the progress goes to stderr.
+        #[arg(long)]
+        json: bool,
     },
     /// Show the pod of a worktree, its resources and what its services are doing now.
     ///
@@ -47,6 +66,7 @@ enum Cmd {
     Status {
         /// Root of the worktree; by default the one the current directory is in.
         path: Option<OsString>,
+        /// Print JSON instead of text.
         #[arg(long)]
         json: bool,
     },
@@ -61,6 +81,9 @@ enum Cmd {
     Down {
         /// Root of the worktree; by default the one the current directory is in.
         path: Option<OsString>,
+        /// Print one JSON document at the end; the text goes to stderr.
+        #[arg(long)]
+        json: bool,
     },
     /// Print the output of a service.
     ///
@@ -92,21 +115,23 @@ enum Cmd {
 }
 
 fn main() -> ExitCode {
-    match run(Cli::parse()) {
-        Ok(code) => code,
-        Err(e) => {
-            eprintln!("branchpod: {e:#}");
-            ExitCode::FAILURE
-        }
-    }
+    let cli = Cli::parse();
+    let json = match cli.command {
+        Cmd::Config { json, .. }
+        | Cmd::Up { json, .. }
+        | Cmd::Status { json, .. }
+        | Cmd::Down { json, .. } => json,
+        Cmd::Logs { .. } | Cmd::Supervise { .. } => false,
+    };
+    run(cli).unwrap_or_else(|e| cli::fail(&e, json))
 }
 
 fn run(cli: Cli) -> Result<ExitCode> {
     match cli.command {
         Cmd::Config { path, json } => cli::config(path.as_deref(), json),
-        Cmd::Up { path } => cli::up(path.as_deref()),
+        Cmd::Up { path, json } => cli::up(path.as_deref(), json),
         Cmd::Status { path, json } => cli::status(path.as_deref(), json),
-        Cmd::Down { path } => cli::down(path.as_deref()),
+        Cmd::Down { path, json } => cli::down(path.as_deref(), json),
         Cmd::Logs {
             service,
             path,

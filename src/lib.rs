@@ -7,6 +7,23 @@
 //! public so far; other items become public once such a test needs them. `cli::up` starts the current
 //! executable as the supervisor, so only the `bp` binary may call it: a test would start itself.
 
+/// An error that is a message, with a type of its own for whoever has to tell it from others.
+macro_rules! message_error {
+    ($(#[$doc:meta])* $name:ident) => {
+        $(#[$doc])*
+        #[derive(Debug)]
+        pub(crate) struct $name(pub(crate) String);
+
+        impl std::fmt::Display for $name {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str(&self.0)
+            }
+        }
+
+        impl std::error::Error for $name {}
+    };
+}
+
 #[doc(hidden)]
 pub mod cli;
 mod commands;
@@ -25,6 +42,7 @@ mod podlock;
 mod ports;
 mod proc;
 mod program;
+mod report;
 mod resume;
 mod services;
 mod status;

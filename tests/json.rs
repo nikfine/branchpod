@@ -1,0 +1,391 @@
+//! The contract with agents and hooks: the documents of `--json`, the codes of errors and the exit
+//! codes. What `status` tells about services is in `status.rs`.
+
+use std::ffi::OsStr;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use serde_json::{Value, json};
+
+struct Setup {
+    _tmp: tempfile::TempDir,
+    base: PathBuf,
+    worktree: PathBuf,
+}
+
+impl Setup {
+    /// A repository, with this configuration if there is one.
+    fn new(config: Option<&str>) -> Setup {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = dunce::canonicalize(tmp.path()).unwrap();
+        let worktree = base.join("wt \u{e9}");
+        fs::create_dir(&worktree).unwrap();
+        let git = Command::new("git")
+            .arg("-C")
+            .arg(&worktree)
+            .args(["init", "-q"])
+            .status();
+        assert!(git.unwrap().success());
+        let s = Setup {
+            _tmp: tmp,
+            base,
+            worktree,
+        };
+        if let Some(config) = config {
+            s.configure(config);
+        }
+        s
+    }
+
+    fn configure(&self, config: &str) {
+        let text = format!("version = 1\n{config}");
+        fs::write(self.worktree.join("branchpod.toml"), text).unwrap();
+    }
+
+    fn home(&self) -> PathBuf {
+        self.base.join("home")
+    }
+
+    /// Exit code, stdout and stderr.
+    fn run(&self, args: &[&OsStr]) -> (i32, String, String) {
+        let out = Command::new(env!("CARGO_BIN_EXE_branchpod"))
+            .args(args)
+            .env("BRANCHPOD_HOME", self.home())
+            .output()
+            .unwrap();
+        let text = |bytes: &[u8]| String::from_utf8_lossy(bytes).into_owned();
+        (
+            out.status.code().unwrap(),
+            text(&out.stdout),
+            text(&out.stderr),
+        )
+    }
+
+    /// Exit code, document and stderr of `command --json` for `path`.
+    fn json_of(&self, command: &str, path: &Path) -> (i32, Value, String) {
+        let args = [command.as_ref(), "--json".as_ref(), path.as_os_str()];
+        let (code, stdout, stderr) = self.run(&args);
+        let document: Value = serde_json::from_str(&stdout)
+            .unwrap_or_else(|e| panic!("{command}: {e}: {stdout}{stderr}"));
+        assert_eq!(document["schema"], 1);
+        (code, document, stderr)
+    }
+
+    fn json(&self, command: &str) -> (i32, Value, String) {
+        self.json_of(command, &self.worktree)
+    }
+
+    fn path(&self) -> &str {
+        self.worktree.to_str().unwrap()
+    }
+
+    /// `branchpod <command> <path>`, as hints have it.
+    fn command(&self, command: &str) -> String {
+        let quote = if cfg!(windows) { '"' } else { '\'' };
+        format!("branchpod {command} {quote}{}{quote}", self.path())
+    }
+
+    /// A pod as an earlier `up` might have recorded it.
+    fn record(&self, ledger: &[Value]) {
+        let dir = self.home().join("pods").join("wt-00000000");
+        fs::create_dir_all(&dir).unwrap();
+        let meta = json!({ "v": 1, "id": "wt-00000000", "worktree": self.worktree });
+        fs::write(dir.join("pod.json"), meta.to_string()).unwrap();
+        let lines: Vec<String> = ledger.iter().map(|entry| format!("{entry}\n")).collect();
+        fs::write(dir.join("ledger.jsonl"), lines.concat()).unwrap();
+    }
+}
+
+fn entry(kind: &str, name: &str, op: &str, data: Value) -> Value {
+    json!({ "v": 1, "ts_ms": 1, "kind": kind, "name": name, "op": op, "data": data })
+}
+
+/// TOML array (and JSON) that runs a script of the platform's shell.
+fn script(windows: &str, unix: &str) -> String {
+    let argv = if cfg!(windows) {
+        ["cmd", "/d", "/c", windows]
+    } else {
+        ["sh", "-e", "-c", unix]
+    };
+    json!(argv).to_string()
+}
+
+const PORT: &str = "[port.web]\nrange = [41000, 41999]\n";
+
+fn keys(value: &Value) -> Vec<&str> {
+    let object = value.as_object().unwrap();
+    object.keys().map(String::as_str).collect()
+}
+
+#[test]
+fn a_pod_from_up_to_down() {
+    let echo = script("echo v1", "echo v1");
+    let s = Setup::new(Some(&format!(
+        "{PORT}[[command]]\nname = 'app'\ncreate = {echo}\n"
+    )));
+    let (code, up, stderr) = s.json("up");
+    assert_eq!(code, 0, "{stderr}");
+    assert_eq!(
+        keys(&up),
+        ["outcome", "pod", "resources", "schema", "warnings"]
+    );
+    assert_eq!(up["outcome"], "created");
+    let id = up["pod"]["id"].as_str().unwrap();
+    let pod = json!({ "id": id, "worktree": s.worktree, "main_checkout": s.worktree });
+    assert_eq!(up["pod"], pod);
+    let port = up["resources"][0]["data"]["port"].as_u64().unwrap();
+    assert!((41000..42000).contains(&port));
+    let resources = json!([
+        { "kind": "port", "name": "web", "status": "live", "data": { "port": port } },
+        { "kind": "command", "name": "app", "status": "live", "data": { "stdout": "v1" } },
+    ]);
+    assert_eq!(up["resources"], resources);
+    assert_eq!(up["warnings"], json!([]));
+    // The progress is what is on stdout otherwise.
+    let lines: Vec<&str> = stderr.lines().collect();
+    assert_eq!(lines.len(), 4, "{stderr}");
+    assert!(lines[0].starts_with("pod ") && lines[1].starts_with("  port "));
+    assert_eq!(lines[3], "up");
+
+    let (code, again, _) = s.json("up");
+    assert_eq!((code, &again["outcome"]), (0, &json!("already_up")));
+    assert_eq!(again["resources"], resources);
+
+    let (code, status, stderr) = s.json("status");
+    assert_eq!((code, stderr.as_str()), (0, ""));
+    let health = json!({ "state": "healthy", "problems": [] });
+    assert_eq!(
+        status,
+        json!({
+            "schema": 1, "path": s.path(), "pod": pod, "resources": resources, "health": health,
+        })
+    );
+
+    let (code, down, stderr) = s.json("down");
+    assert_eq!(code, 0, "{stderr}");
+    assert_eq!(
+        down,
+        json!({
+            "schema": 1, "outcome": "clean", "path": s.path(), "pod": pod,
+            "resources": [
+                { "kind": "command", "name": "app", "outcome": "nothing_to_undo" },
+                { "kind": "port", "name": "web", "outcome": "destroyed" },
+            ],
+        })
+    );
+    assert!(stderr.ends_with("\nclean\n"), "{stderr}");
+
+    let (code, down, _) = s.json("down");
+    let nothing = json!({
+        "schema": 1, "outcome": "no_pod", "path": s.path(), "pod": null, "resources": [],
+    });
+    assert_eq!((code, down), (0, nothing));
+}
+
+#[test]
+fn up_that_stops_midway_is_incomplete_and_then_refused() {
+    let fail = script("echo boom 1>&2 & exit 3", "echo boom >&2; exit 3");
+    let s = Setup::new(Some(&format!(
+        "{PORT}[[command]]\nname = 'app'\ncreate = {fail}\n"
+    )));
+    let (code, up, stderr) = s.json("up");
+    assert_eq!(code, 1);
+    assert_eq!(keys(&up), ["error", "pod", "resources", "schema"]);
+    assert_eq!(up["pod"]["worktree"], s.path());
+    assert_eq!(up["resources"][0]["status"], "live");
+    assert_eq!(up["resources"][1]["status"], "failed");
+    let error = &up["error"];
+    assert_eq!(error["code"], "incomplete");
+    let message = error["message"].as_str().unwrap();
+    assert!(message.contains("boom"), "{message}");
+    assert!(!message.contains("resources recorded"), "{message}");
+    let (down, again) = (s.command("down"), s.command("up"));
+    let hint =
+        format!("fix the cause and take the pod down: {down}\nand then run it again: {again}");
+    assert_eq!(error["hint"], hint);
+    // In the words of stderr.
+    let last: Vec<String> = hint.lines().map(|l| format!("branchpod: {l}\n")).collect();
+    assert!(stderr.ends_with(&last.concat()), "{stderr}");
+
+    let (code, refused, _) = s.json("up");
+    assert_eq!((code, &refused["error"]["code"]), (1, &json!("down_first")));
+    assert_eq!(refused["resources"], up["resources"]);
+    assert_eq!(
+        refused["error"]["hint"],
+        format!("take the pod down first: {down}\nand then run it again: {again}")
+    );
+    assert_eq!(s.json("down").0, 0);
+}
+
+/// Nothing has to be taken down for that.
+#[test]
+fn up_again_that_fails_can_simply_be_repeated() {
+    let create = script("echo v1", "echo v1");
+    let start = script(
+        "if exist broken exit 3",
+        "if [ -e broken ]; then exit 3; fi",
+    );
+    let s = Setup::new(Some(&format!(
+        "[[command]]\nname = 'app'\ncreate = {create}\nstart = {start}\n"
+    )));
+    assert_eq!(s.json("up").0, 0);
+    fs::write(s.worktree.join("broken"), "").unwrap();
+    let (code, up, _) = s.json("up");
+    assert_eq!(
+        (code, &up["error"]["code"]),
+        (1, &json!("failed")),
+        "{up:#}"
+    );
+    assert_eq!(up["resources"][0]["status"], "live");
+    let hint = format!("fix the cause and run it again: {}", s.command("up"));
+    assert_eq!(up["error"]["hint"], hint);
+    fs::remove_file(s.worktree.join("broken")).unwrap();
+    assert_eq!(s.json("up").1["outcome"], "already_up");
+    assert_eq!(s.json("down").0, 0);
+}
+
+/// Only the error: there is no pod to talk about.
+fn assert_error(result: (i32, Value, String), code: &str, what: &str) {
+    let (exit, document, stderr) = result;
+    assert_eq!(exit, 1, "{what}");
+    assert_eq!(keys(&document), ["error", "schema"], "{what}");
+    assert_eq!(keys(&document["error"]), ["code", "message"], "{what}");
+    assert_eq!(document["error"]["code"], code, "{what}: {document:#}");
+    let message = document["error"]["message"].as_str().unwrap();
+    // After the line that names the pod, if it got that far.
+    let last = format!("branchpod: {message}\n");
+    assert!(stderr.ends_with(&last), "{what}: {stderr}");
+}
+
+#[test]
+fn a_wrong_path_is_not_a_worktree() {
+    let s = Setup::new(None);
+    let plain = s.base.join("plain");
+    fs::create_dir(&plain).unwrap();
+    for path in [plain, s.base.join("missing"), "$WORKTREE_PATH".into()] {
+        for command in ["up", "config"] {
+            let what = format!("{command} {}", path.display());
+            assert_error(s.json_of(command, &path), "not_a_worktree", &what);
+        }
+    }
+    // These find a pod without its worktree, so only a path inside of one is wrong.
+    s.record(&[]);
+    let inside = s.worktree.join("sub");
+    fs::create_dir(&inside).unwrap();
+    for command in ["down", "status"] {
+        assert_error(s.json_of(command, &inside), "not_a_worktree", command);
+        let unexpanded = s.json_of(command, "%WORKTREE_PATH%".as_ref());
+        assert_error(unexpanded, "not_a_worktree", command);
+    }
+}
+
+#[test]
+fn a_missing_configuration_is_told_from_an_invalid_one() {
+    let s = Setup::new(None);
+    assert_error(s.json("config"), "no_config", "config");
+    let (code, up, _) = s.json("up");
+    assert_eq!((code, &up["error"]["code"]), (1, &json!("no_config")));
+    assert_eq!(up["resources"], json!([]));
+
+    let utf16: Vec<u8> = [0xff, 0xfe, b'v', 0].into();
+    let file = s.worktree.join("branchpod.toml");
+    for text in [b"version = 1\nnonsense = 1\n", &b"version = "[..], &utf16] {
+        fs::write(&file, text).unwrap();
+        let what = String::from_utf8_lossy(text);
+        assert_error(s.json("config"), "config_invalid", &what);
+        let (code, up, _) = s.json("up");
+        assert_eq!((code, &up["error"]["code"]), (1, &json!("config_invalid")));
+    }
+
+    // Valid, but it cannot be brought up like that: nothing is left either.
+    s.configure("[[command]]\nname = 'app'\ncreate = ['x', '{{port.wbe}}']\n");
+    let (code, config, _) = s.json("config");
+    assert_eq!((code, &config["config"]["version"]), (0, &json!(1)));
+    let (code, up, _) = s.json("up");
+    assert_eq!((code, &up["error"]["code"]), (1, &json!("failed")));
+    assert_eq!(up["resources"], json!([]));
+    assert_eq!(s.json("down").1["outcome"], "no_pod");
+}
+
+#[test]
+fn a_pod_that_cannot_be_read_is_an_error() {
+    let s = Setup::new(None);
+    s.record(&[json!({ "kind": "bogus" }), json!({})]);
+    for command in ["down", "status"] {
+        assert_error(s.json(command), "failed", command);
+    }
+}
+
+#[test]
+fn what_down_leaves_is_told_with_the_reason() {
+    let s = Setup::new(None);
+    let destroy = |ok| json!(["git", if ok { "--version" } else { "--no-such-option" }]);
+    let command = |ok| json!({ "create": ["x"], "destroy": destroy(ok) });
+    s.record(&[
+        entry("command", "stuck", "intent", command(false)),
+        entry("command", "app", "intent", command(true)),
+    ]);
+    let (code, down, stderr) = s.json("down");
+    assert_eq!(code, 3, "{stderr}");
+    assert_eq!(
+        keys(&down),
+        ["hint", "outcome", "path", "pod", "resources", "schema"]
+    );
+    assert_eq!(down["outcome"], "left");
+    assert_eq!(down["resources"][0]["outcome"], "destroyed");
+    let stuck = &down["resources"][1];
+    assert_eq!(stuck["outcome"], "left");
+    let error = stuck["error"].as_str().unwrap();
+    assert!(error.contains("no-such-option"), "{error}");
+    let hint = format!("fix the cause and run it again: {}", s.command("down"));
+    assert_eq!(down["hint"], hint);
+    assert!(
+        stderr.ends_with(&format!("\nbranchpod: {hint}\n")),
+        "{stderr}"
+    );
+}
+
+#[test]
+fn state_that_cannot_be_removed_is_left_without_a_resource_that_is() {
+    let s = Setup::new(None);
+    let data = json!({ "create": ["x"] });
+    s.record(&[entry("command", "app", "intent", data)]);
+    // In the way of the directory.
+    fs::write(s.home().join("history"), "").unwrap();
+    let (code, down, stderr) = s.json("down");
+    assert_eq!((code, &down["outcome"]), (3, &json!("left")), "{stderr}");
+    assert_eq!(down["resources"][0]["outcome"], "nothing_to_undo");
+    assert!(down["state_error"].is_string(), "{down:#}");
+    fs::remove_file(s.home().join("history")).unwrap();
+    assert_eq!(s.json("down").1["outcome"], "clean");
+}
+
+/// `4` and `5` are in `status.rs`.
+#[test]
+fn exit_codes_are_the_same_with_and_without_json() {
+    let s = Setup::new(None);
+    let path = s.worktree.as_os_str();
+    let both = |command: &str, path: &OsStr| {
+        let text = s.run(&[command.as_ref(), path]).0;
+        let json = s.run(&[command.as_ref(), "--json".as_ref(), path]).0;
+        assert_eq!(text, json, "{command}");
+        text
+    };
+    assert_eq!(both("down", path), 0);
+    assert_eq!(both("status", path), 0);
+    assert_eq!(both("up", path), 1);
+    assert_eq!(both("config", path), 1);
+    s.record(&[entry("service", "web", "intent", Value::Null)]);
+    assert_eq!(both("down", path), 3);
+
+    // The arguments are not understood, `--json` included.
+    let (code, stdout, _) = s.run(&["up".as_ref(), "--json".as_ref(), "--nonsense".as_ref()]);
+    assert_eq!((code, stdout.as_str()), (2, ""));
+
+    let (code, help, _) = s.run(&["--help".as_ref()]);
+    assert_eq!(code, 0);
+    for code in 0..=5 {
+        assert!(help.contains(&format!("\n  {code}  ")), "{help}");
+    }
+}

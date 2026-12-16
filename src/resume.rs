@@ -9,7 +9,6 @@
 //!
 //! Interrupted or failed at any point, what is recorded can be torn down, and resumed again.
 
-use std::fmt;
 use std::path::Path;
 use std::time::Instant;
 
@@ -24,19 +23,12 @@ use crate::vars::Vars;
 use crate::worktree::Worktree;
 use crate::{commands, control, down, ports, proc, services, status};
 
-/// Why a pod cannot be resumed and has to be taken down first.
-#[derive(Debug)]
-pub(crate) struct DownFirst(String);
+message_error!(
+    /// Why a pod cannot be resumed and has to be taken down first.
+    DownFirst
+);
 
-impl fmt::Display for DownFirst {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.0)
-    }
-}
-
-impl std::error::Error for DownFirst {}
-
-fn down_first(reason: impl Into<String>) -> anyhow::Error {
+pub(crate) fn down_first(reason: impl Into<String>) -> anyhow::Error {
     DownFirst(reason.into()).into()
 }
 
@@ -99,6 +91,7 @@ pub(crate) fn resume(
     let mut report = Report {
         outcome: Outcome::AlreadyUp,
         pod: meta,
+        resources: None,
         warnings: Vec::new(),
     };
     if let Err(e) = start(store, wt, launcher, plan, resources, &mut report, on_item) {
@@ -314,8 +307,8 @@ fn start(
     report.outcome = Outcome::Restarted;
     let id = &report.pod.id;
     let mut journal = Journal::open(store, id)?;
-    let endpoint = if supervision.alive {
-        supervision.record.endpoint.clone()
+    let in_charge = if supervision.alive {
+        supervision.record.clone()
     } else {
         control::remove_stale(&supervision.record.endpoint)?;
         up::start_supervisor(
@@ -331,9 +324,9 @@ fn start(
     for service in stopped {
         // What is left of it: children, or all of it if it outlived its supervisor (Unix).
         let name = &service.resource.name;
-        down::stop_service(supervisor, name, &service.record)
+        down::stop_service(id, supervisor, name, &service.record)
             .with_context(|| format!("service {name:?}"))?;
-        up::start_service(&endpoint, &service.plan, &mut journal, on_item)?;
+        up::start_service(id, &in_charge, &service.plan, &mut journal, on_item)?;
     }
     Ok(())
 }
@@ -347,6 +340,7 @@ mod tests {
     use crate::ledger::{Event, Ledger};
     use crate::pod;
     use crate::proc::ProcId;
+    use crate::report::Code;
     use crate::test_support::{Reaper, git_ok, long_running, reap_pod, wait_for_log};
     use crate::up::tests::{Ran, Repo, echo, repo, resources, run};
 
@@ -560,7 +554,7 @@ mod tests {
             if lost == 3 {
                 // The supervisor answers, but its process was not recorded.
                 let err = report.unwrap_err();
-                assert!(up::needs_down(&err), "{err:#}");
+                assert_eq!(Code::of(&err), Code::DownFirst, "{err:#}");
                 assert!(format!("{err:#}").contains("cannot be used"), "{err:#}");
             } else {
                 assert_eq!(report.unwrap().report.outcome, Outcome::Restarted);
@@ -587,7 +581,7 @@ mod tests {
         let before = ledger(&r);
         let hook = failing_hook(&r);
         let err = run(&r, &good).unwrap_err();
-        assert!(!up::needs_down(&err), "{err:#}");
+        assert_eq!(Code::of(&err), Code::Failed, "{err:#}");
         let err = format!("{err:#}");
         assert!(
             err.contains("\"app\": start") && err.contains("boom"),
@@ -695,7 +689,7 @@ mod tests {
         let refused = |config: &str, reason: &str| {
             let started = starts(&r);
             let err = run(&r, config).unwrap_err();
-            assert!(up::needs_down(&err), "{reason}: {err:#}");
+            assert_eq!(Code::of(&err), Code::DownFirst, "{reason}: {err:#}");
             let err = format!("{err:#}");
             assert!(
                 err.contains("already has resources recorded") && err.contains(reason),

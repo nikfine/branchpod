@@ -479,7 +479,7 @@ destroy = ["docker", "rm", "-f", "-v", "bp-{{pod.id}}"]
   the resource took: planning, creating and recording it. The output of commands is not streamed.
 - Whatever fails once the worktree is known, stderr ends with the `branchpod up <path>` to run again: a hook that
   calls `up` often does not show the path. If `up` would be refused until `down` has run, `branchpod down <path>`
-  comes on a line before it.
+  comes on a line before it. These lines and the error code of `--json` are decided in one place, so they agree.
 - Output that nobody reads any more (a closed pipe) does not stop `up`.
 
 ### A pod that is there already
@@ -569,7 +569,8 @@ The ledger says what was created; `bp status` adds what has become of it. It onl
 - **The pod lock** is touched only if its holder is recorded or the pod would be degraded, so that asking
   often does not make `up` and `down` report that they wait.
 - **Waiting.** The supervisor gets 3 s to answer. Elsewhere clients have no limit, as they cannot do without
-  the answer and cannot tell slow work from a hang; here the hang is the answer. Slow work, up to 10 s for
+  the answer and cannot tell slow work from a hang; here the hang is the answer. After 10 s without one `up` and
+  `down` say on stderr whom they wait for, once; stopping a service may take that long, so it is no complaint. Slow work, up to 10 s for
   each service being stopped, happens under the pod lock and is reported as `busy`. The request runs on a
   thread that is left behind, because connecting can hang too (a full backlog, no free pipe instance).
 - **The hint** names the worktree, as the caller may be in another one. It is `bp up` if all that is wrong is that
@@ -621,7 +622,10 @@ Docker Desktop's built-in synchronized file shares require a paid subscription; 
   delivered as JSON on stdin to external plugins `bp-<name>` on `PATH`, with a timeout; a failing plugin
   never breaks `up` / `down`.
 - The `--json` output and event schema are a versioned public API.
-- Exit codes are part of it, the same with and without `--json` (the rest of the CLI follows in #54):
+- Agents are its first consumers, and IDE hooks that act for them. Their interface is the CLI with `--json`, plus an
+  agent skill (#55). An MCP server would be an optional adapter under `integrations/`, built only for a real client
+  without a shell. See "The contract of `--json`".
+- Exit codes are part of it, the same with and without `--json`:
 
   | Code | Meaning | Command |
   |---|---|---|
@@ -637,6 +641,37 @@ Docker Desktop's built-in synchronized file shares require a paid subscription; 
 - Example: an Orca plugin opens a log tab (`bp logs -f <service>`) on `service.started`; closing the tab
   does not stop the service. Orca also attributes listening ports to a worktree by process cwd, so services
   started with cwd inside the worktree show up without any plugin; container-published ports do not.
+
+### The contract of `--json`
+
+The documents are in [commands.md](../commands.md#json). The rules behind them:
+
+- One document on stdout, at the end, with `schema`; an error has one, too. Progress and notices are on stderr.
+- Schema 1 is frozen: removing or changing a field takes schema 2, a new field or value does not. So a field is shown
+  only if a caller acts on it, as it cannot be taken back.
+- `data` of a resource is listed field by field for each kind, not the ledger record or a filtered form of it: a new
+  ledger field must not become public by accident. Rendered command lines (`create`, `destroy`, `run`) are not shown;
+  they may hold secrets nobody asked for.
+- `logs` has no `--json`, not even for errors: its stdout is the bytes of the service, and with `-f` an error document
+  would follow them in the same stream. Exit code `1` and stderr have to do.
+- An error has a code of its own only where the caller does something else next:
+
+  | Code | Next step |
+  |---|---|
+  | `not_a_worktree` | pass another path |
+  | `no_config` | none, the project does not use `bp` |
+  | `config_invalid` | correct the configuration |
+  | `down_first` | `down`, then `up`: refused, nothing was created |
+  | `incomplete` | fix the cause, then `down`, then `up`: stopped midway |
+  | `failed` | read the message |
+
+  `down_first` and `incomplete` are two codes, as without the fix the second would go round in circles.
+- Rejected codes: a busy pod (never an error, `up` and `down` wait); no free port (it happens midway, so the next step
+  is that of `incomplete`); a file in use (it concerns one resource of `down`, whose `error` names the process where the
+  system tells, and `down` is run again whatever the reason was). A code can be added later.
+- Rejected: classifying every error. There are about a hundred places, and a caller would treat most alike.
+- Messages name the command `branchpod`, not `bp`, which need not be installed. Not the name in `argv[0]`: whoever
+  reads the message may not be who typed the command.
 
 ### Editor and IDE plugins
 
