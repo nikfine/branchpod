@@ -20,15 +20,19 @@ the pod is already gone.
 **`down` keeps edited files.** A copied or rendered file that is not as `up` made it is shown as `saved` instead of
 `destroyed`, and its new path is printed on stderr (`kept as ...`). That alone does not change the exit code.
 
+`up` prints the pod and the path of its worktree first, then each resource as soon as it is done, and at the end
+`up`, `up again` or `already up`.
+
 When `up` fails before creating anything, there is nothing to clean up. When it fails midway, what was created
-stays, and the message lists it with the `down` command to run.
+stays, and the message lists it with the `down` command to run first. Either way the last line is the `up` command to
+run again once the cause is fixed.
 
 One `up` or `down` runs at a time for a pod. A second one says whom it waits for, and waits without a limit.
 
 ## Up again
 
 After a reboot, or when a service has died, `up` starts what does not run any more. It destroys nothing, creates
-nothing anew and does not touch services that run. It prints `is up again`, or `is already up` if no service had to be
+nothing anew and does not touch services that run. It prints `up again`, or `already up` if no service had to be
 started.
 
 - Services are started again.

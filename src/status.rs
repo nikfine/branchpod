@@ -510,10 +510,11 @@ impl Report {
     /// run. `now` is in milliseconds since the Unix epoch.
     pub(crate) fn text(&self, now: u64) -> String {
         let mut out = format!("pod {} ({})\n", self.pod.id, self.pod.worktree.display());
+        let width = up::name_width(self.resources.iter().map(|view| &view.resource.name));
         for view in &self.resources {
             let r = &view.resource;
             let is = describe(view, now);
-            let _ = writeln!(out, "  {:<10} {:<24} {is}", r.kind, r.name);
+            let _ = writeln!(out, "  {:<10} {:<width$} {is}", r.kind, r.name);
         }
         let state = match self.health.state {
             Health::Healthy => "healthy",

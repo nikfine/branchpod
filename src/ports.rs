@@ -13,6 +13,7 @@
 use std::collections::BTreeMap;
 use std::fs::TryLockError;
 use std::fs::{self, File, OpenOptions};
+use std::io::Write;
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -246,7 +247,9 @@ impl Registry {
         let aside = PathBuf::from(aside);
         fs::rename(&self.file, &aside)
             .with_context(|| format!("cannot move damaged {} aside", self.file.display()))?;
-        eprintln!(
+        // Not `eprintln!`, which panics if stderr cannot be written to.
+        let _ = writeln!(
+            std::io::stderr(),
             "bp: warning: {} was damaged ({error}); moved to {} and starting with an empty registry",
             self.file.display(),
             aside.display()

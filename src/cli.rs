@@ -41,41 +41,75 @@ pub fn config(path: Option<&OsStr>, json: bool) -> Result<ExitCode> {
     Ok(ExitCode::SUCCESS)
 }
 
-/// `bp up`.
+/// `bp up`. Prints each resource as soon as it is done. Nothing here may panic because nobody reads the
+/// output any more: that would end `up` halfway.
 pub fn up(path: Option<&OsStr>) -> Result<ExitCode> {
     let wt = worktree::Worktree::resolve(path)?;
+    // First of all: whatever fails from here on, the caller sees for which worktree.
+    say(format_args!(
+        "pod {} ({})",
+        pod::pod_id(&wt.root),
+        wt.root.display()
+    ));
+    match bring_up(&wt) {
+        Ok(outcome) => {
+            say(format_args!(
+                "{}",
+                match outcome {
+                    up::Outcome::Created => "up",
+                    up::Outcome::Restarted => "up again",
+                    up::Outcome::AlreadyUp => "already up",
+                }
+            ));
+            Ok(ExitCode::SUCCESS)
+        }
+        Err(e) => {
+            notice(format_args!("{e:#}"));
+            notice(format_args!(
+                "fix the cause and run it again: branchpod up {}",
+                up::quote(&wt.root)
+            ));
+            Ok(ExitCode::FAILURE)
+        }
+    }
+}
+
+fn bring_up(wt: &worktree::Worktree) -> Result<up::Outcome> {
     let config = config::Config::load(&wt.root, wt.main_checkout.as_deref())?;
     let store = pod::Store::open()?;
     let launcher = supervisor::Launcher::current_exe()?;
-    let report = up::up(&store, &wt, &config, &launcher, |holder| match holder {
-        Some(holder) => eprintln!("bp: waiting for {holder} to finish"),
-        None => eprintln!("bp: waiting for another bp process on this worktree"),
-    })?;
-    println!(
-        "pod {} is {} ({})",
-        report.pod.id,
-        match report.outcome {
-            up::Outcome::Created => "up",
-            up::Outcome::Restarted => "up again",
-            up::Outcome::AlreadyUp => "already up",
+    let width = up::planned_width(&config);
+    let report = up::up(
+        &store,
+        wt,
+        &config,
+        &launcher,
+        |holder| match holder {
+            Some(holder) => notice(format_args!("waiting for {holder} to finish")),
+            None => notice(format_args!(
+                "waiting for another bp process on this worktree"
+            )),
         },
-        report.pod.worktree.display()
-    );
-    for item in &report.items {
-        println!(
-            "  {:<10} {:<24} {:>7}  {}",
-            item.kind,
-            item.name,
-            item.took
-                .map(|took| format!("{:.1}s", took.as_secs_f64()))
-                .unwrap_or_default(),
-            item.detail
-        );
-    }
+        |item| {
+            let took = item.took.map(|took| format!("{:.1}s", took.as_secs_f64()));
+            say(format_args!(
+                "  {:<10} {:<width$} {:>7}  {}",
+                item.kind,
+                item.name,
+                took.unwrap_or_default(),
+                item.detail
+            ));
+        },
+    )?;
     for warning in &report.warnings {
-        eprintln!("bp: warning: {warning}");
+        notice(format_args!("warning: {warning}"));
     }
-    Ok(ExitCode::SUCCESS)
+    Ok(report.outcome)
+}
+
+/// A line on stdout. Unlike `println!` it does not panic when nobody reads it any more.
+fn say(text: std::fmt::Arguments) {
+    let _ = writeln!(io::stdout(), "{text}");
 }
 
 /// `bp status`.

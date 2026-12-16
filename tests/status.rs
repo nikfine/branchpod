@@ -329,10 +329,10 @@ fn a_killed_supervisor_degrades_the_pod() {
     assert_eq!(resource(&pod.json().1, "service")["status"], "live");
     // And the hint is right.
     let out = pod.run_up();
-    assert!(out.contains(" is up again ("), "{out}");
+    assert!(out.contains("\nup again\n"), "{out}");
     assert_eq!(pod.json_when_free().0, HEALTHY);
     let out = pod.run_up();
-    assert!(out.contains(" is already up ("), "{out}");
+    assert!(out.contains("\nalready up\n"), "{out}");
     let down = pod.bp(&["down".as_ref(), pod.worktree.as_os_str()]);
     assert!(down.status.success(), "{}", text(&down.stderr));
 }

@@ -489,8 +489,12 @@ destroy = ["docker", "rm", "-f", "-v", "bp-{{pod.id}}"]
   detached HEAD, a bare repository, a path that is not UTF-8), a reference to it fails and says why.
 - `up` returns once every service is started (its process exists), not once it is ready: readiness
   hooks are #18.
-- The text output tells how long each resource took: planning, creating and recording it. After a failure
-  nothing is listed but what is recorded, without times.
+- The text output is printed while `up` works: the pod and its worktree before the config is even read, a line
+  per resource as soon as it is done, the outcome (`up`, `up again`, `already up`) last. The line tells how long
+  the resource took: planning, creating and recording it. The output of commands is not streamed.
+- Whatever fails once the worktree is known, the last line on stderr is the `branchpod up <path>` to run again: a
+  hook that calls `up` often does not show the path. If `down` has to come first, the error above it says so.
+- Output that nobody reads any more (a closed pipe) does not stop `up`.
 
 ### A pod that is there already
 

@@ -192,7 +192,7 @@ fn an_outer_job_that_kills_is_refused_by_the_supervisor() {
         pod.marker().exists(),
         "refused by the supervisor, not by `bp up`"
     );
-    assert!(out.contains("bp down"), "{out}");
+    assert!(out.contains("branchpod down"), "{out}");
 }
 
 #[test]

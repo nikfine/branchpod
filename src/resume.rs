@@ -65,7 +65,7 @@ struct Service {
 }
 
 /// Brings pod `id` up again. `resources` are those that are not destroyed. The caller holds the pod
-/// lock.
+/// lock. `on_item` is called as in [`up::up`].
 pub(crate) fn resume(
     store: &Store,
     wt: &Worktree,
@@ -73,6 +73,7 @@ pub(crate) fn resume(
     launcher: &Launcher,
     id: &str,
     resources: &[ResourceState],
+    on_item: &mut dyn FnMut(&Item),
 ) -> Result<Report> {
     let Some(meta) = store.meta(id)? else {
         bail!("pod {id} has resources recorded, but its pod.json is missing");
@@ -81,7 +82,7 @@ pub(crate) fn resume(
     let plan = match plan(config, wt, vars, &store.pod_dir(&meta.id), &meta, resources) {
         Ok(plan) => plan,
         Err(e) if e.is::<Mismatch>() => bail!(
-            "pod {} already has resources recorded, and {e}:\n{}run `bp down {}` first",
+            "pod {} already has resources recorded, and {e}:\n{}run `branchpod down {}` first",
             meta.id,
             up::listing(resources),
             up::quote(&wt.root)
@@ -97,15 +98,13 @@ pub(crate) fn resume(
     let mut report = Report {
         outcome: Outcome::AlreadyUp,
         pod: meta,
-        items: Vec::new(),
         warnings: Vec::new(),
     };
-    if let Err(e) = start(store, wt, launcher, plan, resources, &mut report) {
-        let path = up::quote(&wt.root);
+    if let Err(e) = start(store, wt, launcher, plan, resources, &mut report, on_item) {
         return Err(e.context(format!(
-            "pod {} is not up again; fix the cause and run `bp up {path}` once more, or \
-             `bp down {path}` to remove it",
-            report.pod.id
+            "pod {} is not up again (`branchpod down {}` removes it)",
+            report.pod.id,
+            up::quote(&wt.root)
         )));
     }
     Ok(report)
@@ -247,9 +246,10 @@ fn start(
     plan: Plan,
     resources: &[ResourceState],
     report: &mut Report,
+    on_item: &mut dyn FnMut(&Item),
 ) -> Result<()> {
     let mut item = |kind, name: &str, detail: String, took| {
-        report.items.push(Item {
+        on_item(&Item {
             kind,
             name: name.to_owned(),
             detail,
@@ -314,7 +314,7 @@ fn start(
             id,
             launcher,
             &mut journal,
-            &mut report.items,
+            on_item,
             &mut report.warnings,
         )?
     };
@@ -324,7 +324,7 @@ fn start(
         let name = &service.resource.name;
         down::stop_service(supervisor, name, &service.record)
             .with_context(|| format!("service {name:?}"))?;
-        up::start_service(&endpoint, &service.plan, &mut journal, &mut report.items)?;
+        up::start_service(&endpoint, &service.plan, &mut journal, on_item)?;
     }
     Ok(())
 }
@@ -339,7 +339,7 @@ mod tests {
     use crate::pod;
     use crate::proc::ProcId;
     use crate::test_support::{Reaper, git_ok, long_running, reap_pod, wait_for_log};
-    use crate::up::tests::{Repo, echo, repo, resources, run};
+    use crate::up::tests::{Ran, Repo, echo, repo, resources, run};
 
     /// A command line that adds to the file `started` of the worktree; before that, it runs `hook` if
     /// that is there.
@@ -399,7 +399,7 @@ mod tests {
     }
 
     /// Brings the pod up; what is recorded by then is killed at the end of the test.
-    fn up(r: &Repo, config: &str) -> (Result<Report>, Reaper) {
+    fn up(r: &Repo, config: &str) -> (Result<Ran>, Reaper) {
         let report = run(r, config);
         (report, reap_pod(&r.store, &id(r)))
     }
@@ -446,7 +446,7 @@ mod tests {
         let config = config(&["web"]);
         let (first, _reaper) = up(&r, &config);
         let first = first.unwrap();
-        assert_eq!((first.outcome, starts(&r)), (Outcome::Created, 0));
+        assert_eq!((first.report.outcome, starts(&r)), (Outcome::Created, 0));
         let (sup, web) = (process(&r, "supervisor"), process(&r, "web"));
         // From then on it writes nothing, so on Unix it outlives its supervisor.
         wait_for_service(&r, "web");
@@ -457,19 +457,19 @@ mod tests {
 
         let (again, _reaper) = up(&r, &config);
         let again = again.unwrap();
-        assert_eq!((again.outcome, starts(&r)), (Outcome::Restarted, 1));
+        assert_eq!((again.report.outcome, starts(&r)), (Outcome::Restarted, 1));
         assert!(!proc::is_running(web), "it was stopped first");
         let (new_sup, new_web) = (process(&r, "supervisor"), process(&r, "web"));
         assert!(new_sup != sup && proc::is_running(new_sup));
         assert!(new_web != web && proc::is_running(new_web));
         assert_eq!(fs::read_to_string(r.linked.join(".env")).unwrap(), "edited");
-        let item = |kind: Kind, report: &Report| {
+        let item = |kind: Kind, report: &Ran| {
             let found = report.items.iter().find(|i| i.kind == kind);
             found.unwrap().detail.clone()
         };
         assert_eq!(item(Kind::Port, &again), item(Kind::Port, &first));
         assert!(resources(&r).iter().all(|s| s.status == Status::Live));
-        assert_eq!(again.pod.unfinished, None);
+        assert_eq!(again.report.pod.unfinished, None);
 
         down(&r);
         assert!(!proc::is_running(new_web) && !proc::is_running(new_sup));
@@ -484,7 +484,7 @@ mod tests {
         wait_for_service(&r, "web");
         let before = (ledger(&r), process(&r, "supervisor"), process(&r, "web"));
         let report = run(&r, &config).unwrap();
-        assert_eq!(report.outcome, Outcome::AlreadyUp);
+        assert_eq!(report.report.outcome, Outcome::AlreadyUp);
         let after = (ledger(&r), process(&r, "supervisor"), process(&r, "web"));
         assert_eq!(after, before);
         assert!(proc::is_running(before.1) && proc::is_running(before.2));
@@ -520,7 +520,7 @@ mod tests {
         }
 
         let (again, _reaper) = up(&r, &config);
-        assert_eq!(again.unwrap().outcome, Outcome::Restarted);
+        assert_eq!(again.unwrap().report.outcome, Outcome::Restarted);
         assert_eq!((process(&r, "supervisor"), process(&r, "two")), (sup, two));
         assert!(proc::is_running(two));
         assert!(process(&r, "one") != one && proc::is_running(process(&r, "one")));
@@ -556,7 +556,7 @@ mod tests {
                     "{err}"
                 );
             } else {
-                assert_eq!(report.unwrap().outcome, Outcome::Restarted);
+                assert_eq!(report.unwrap().report.outcome, Outcome::Restarted);
                 assert!(proc::is_running(process(&r, "web")));
                 assert!(!proc::is_running(started[0]), "two of them");
                 assert_eq!(process(&r, "supervisor"), started[1]);
@@ -584,12 +584,12 @@ mod tests {
             err.contains("\"app\": start") && err.contains("boom"),
             "{err}"
         );
-        assert!(err.contains("bp up") && err.contains("bp down"), "{err}");
+        assert!(err.contains("branchpod down"), "{err}");
         assert_eq!(ledger(&r), before);
 
         fs::remove_file(hook).unwrap();
         let (again, _reaper) = up(&r, &good);
-        assert_eq!(again.unwrap().outcome, Outcome::Restarted);
+        assert_eq!(again.unwrap().report.outcome, Outcome::Restarted);
 
         // So can a service that was not started: no reason either, whatever its status.
         let mut journal = Ledger::open(&r.store.ledger_path(&id(&r))).unwrap();
@@ -598,7 +598,7 @@ mod tests {
         journal.record(Kind::Service, "web", failed).unwrap();
         drop(journal);
         let (again, _reaper) = up(&r, &good);
-        assert_eq!(again.unwrap().outcome, Outcome::Restarted);
+        assert_eq!(again.unwrap().report.outcome, Outcome::Restarted);
         down(&r);
     }
 
@@ -687,7 +687,7 @@ mod tests {
             assert!(
                 err.contains("already has resources recorded")
                     && err.contains(reason)
-                    && err.contains("bp down"),
+                    && err.contains("branchpod down"),
                 "{reason}: {err}"
             );
             assert_eq!(starts(&r), started, "{reason}");
@@ -702,7 +702,7 @@ mod tests {
             refused(&changed, "the config has changed");
         }
         let same = format!("# Nothing new.\n{}", good.replace('\'', "\""));
-        assert_eq!(run(&r, &same).unwrap().outcome, Outcome::AlreadyUp);
+        assert_eq!(run(&r, &same).unwrap().report.outcome, Outcome::AlreadyUp);
 
         let meta = r.store.meta(&id(&r)).unwrap().unwrap();
         for (other, reason) in [
@@ -789,7 +789,7 @@ mod tests {
         let hook = format!("kill -9 {}; sleep 1\n", web.pid);
         fs::write(r.linked.join("hook"), hook).unwrap();
         let (again, _reaper) = up(&r, &config);
-        assert_eq!(again.unwrap().outcome, Outcome::Restarted);
+        assert_eq!(again.unwrap().report.outcome, Outcome::Restarted);
         assert!(process(&r, "web") != web && proc::is_running(process(&r, "web")));
         down(&r);
     }
@@ -809,6 +809,6 @@ mod tests {
             .map(|i| (i.name.as_str(), i.detail.as_str()))
             .collect();
         assert_eq!(items, [("app", "left as it is (no `start`)")]);
-        assert!(report.warnings.is_empty());
+        assert!(report.report.warnings.is_empty());
     }
 }
