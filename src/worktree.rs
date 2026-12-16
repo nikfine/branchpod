@@ -122,7 +122,7 @@ pub(crate) fn reject_placeholder(arg: &OsStr) -> Result<()> {
     if let Some(name) = unexpanded_variable(&text) {
         bail!(
             "{text:?} looks like an unexpanded variable ({name}); \
-             the caller should expand it before invoking bp"
+             the caller should expand it before invoking branchpod"
         );
     }
     Ok(())

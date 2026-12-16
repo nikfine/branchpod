@@ -124,7 +124,7 @@ fn assert_no_pod(home: &Path, path: &Path) {
     // There is nothing to print.
     let (code, _, stderr) = bp(home, &["logs".as_ref(), "web".as_ref(), path.as_os_str()]);
     assert_eq!(code, 1);
-    assert!(stderr.starts_with("bp: no pod for "), "{stderr}");
+    assert!(stderr.starts_with("branchpod: no pod for "), "{stderr}");
 }
 
 /// `git worktree remove --force` may leave the directory behind, with or without its `.git`.

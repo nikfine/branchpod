@@ -148,11 +148,11 @@ fn a_failure_shows_the_worktree_what_was_done_and_how_to_run_it_again() {
         assert_eq!(stdout.contains("  port       web "), lines == 2, "{stdout}");
         let quote = if cfg!(windows) { '"' } else { '\'' };
         let path = format!("{quote}{path}{quote}");
-        let down = format!("\nbp: take the pod down first: branchpod down {path}\n");
+        let down = format!("\nbranchpod: take the pod down first: branchpod down {path}\n");
         let again = if lines == 2 {
-            format!("{down}bp: and then run it again: branchpod up {path}\n")
+            format!("{down}branchpod: and then run it again: branchpod up {path}\n")
         } else {
-            format!("\nbp: fix the cause and run it again: branchpod up {path}\n")
+            format!("\nbranchpod: fix the cause and run it again: branchpod up {path}\n")
         };
         assert!(stderr.contains(cause), "{stderr}");
         assert!(stderr.ends_with(&again), "{stderr}");

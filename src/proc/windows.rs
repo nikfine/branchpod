@@ -177,16 +177,16 @@ fn tether(limits: Option<JOB_OBJECT_LIMIT>) -> Tether {
     match limits {
         None => Tether::Free,
         Some(limits) if limits & JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE != 0 => Tether::Kills(
-            "the supervisor would be killed together with the program that runs `bp up`: that \
+            "the supervisor would be killed together with the program that runs `branchpod up`: that \
              program's Job Object kills everything in it when it is closed \
-             (JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE) and does not let `bp` out of it; run `bp up` \
+             (JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE) and does not let `branchpod` out of it; run `branchpod up` \
              outside of that job (from a terminal, say), or have the program allow breakaway \
              (JOB_OBJECT_LIMIT_BREAKAWAY_OK)",
         ),
         Some(_) => Tether::Unclear(
             "the supervisor runs in a Job Object it cannot leave: that job is not set to kill it, \
              but whoever owns the job, or an outer job that Windows does not show, still can, and \
-             the services with it; if they disappear, run `bp up` outside of that job",
+             the services with it; if they disappear, run `branchpod up` outside of that job",
         ),
     }
 }

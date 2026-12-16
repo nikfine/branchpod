@@ -144,7 +144,7 @@ pub(crate) fn up(
             }
             Some(main) if pod::same_path(main, &wt.root) => bail!(
                 "{} is the main checkout: file resources are carried over from it into linked \
-                 worktrees, so there is nothing to carry over here; run `bp up` in a linked worktree",
+                 worktrees, so there is nothing to carry over here; run `branchpod up` in a linked worktree",
                 wt.root.display()
             ),
             Some(_) => {}

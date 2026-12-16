@@ -22,7 +22,7 @@ on, so a broken branch cannot break its own environment. Run this in an up-to-da
 cargo install --locked --path .
 ```
 
-The command is `branchpod`. Messages call it `bp`, which is only an optional alias.
+The command is `branchpod`; the code and the design document call it `bp`, which is only an optional alias.
 
 Then create `branchpod.local.toml` in the **main checkout**. It is git-ignored, and it is read from there
 only: a copy inside a worktree has no effect.

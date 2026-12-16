@@ -245,7 +245,7 @@ fn exit_code(child: &mut Child) -> Option<i32> {
         }
         if Instant::now() > deadline {
             let _ = child.kill();
-            panic!("bp logs did not exit");
+            panic!("branchpod logs did not exit");
         }
         std::thread::sleep(Duration::from_millis(50));
     }
@@ -338,7 +338,7 @@ fn a_service_that_was_never_started_is_waited_for_only_while_up_runs() {
     let out = pod.logs(&["-f"]);
     assert_eq!(out.status.code(), Some(1));
     assert!(
-        text(&out.stderr).contains("bp status"),
+        text(&out.stderr).contains("branchpod status"),
         "{}",
         text(&out.stderr)
     );

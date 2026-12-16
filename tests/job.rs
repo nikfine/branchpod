@@ -115,7 +115,7 @@ impl Pod {
             .unwrap();
         let out = end
             .recv_timeout(Duration::from_secs(30))
-            .expect("the end of output comes when `bp up` exits");
+            .expect("the end of output comes when `branchpod up` exits");
         (status.code().unwrap(), out)
     }
 
@@ -190,7 +190,7 @@ fn an_outer_job_that_kills_is_refused_by_the_supervisor() {
     assert!(out.contains("KILL_ON_JOB_CLOSE"), "{out}");
     assert!(
         pod.marker().exists(),
-        "refused by the supervisor, not by `bp up`"
+        "refused by the supervisor, not by `branchpod up`"
     );
     assert!(out.contains("branchpod down"), "{out}");
 }
@@ -201,7 +201,7 @@ fn a_job_that_neither_kills_nor_allows_breakaway_is_warned_about() {
     let (code, out) = pod.up_in(&[0]);
     assert_eq!(code, 0, "{out}");
     assert!(
-        out.contains("bp: warning: the supervisor runs in a Job Object it cannot leave"),
+        out.contains("branchpod: warning: the supervisor runs in a Job Object it cannot leave"),
         "{out}"
     );
     let (code, out) = pod.down();

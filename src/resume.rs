@@ -123,13 +123,15 @@ fn plan(
 ) -> Result<Plan> {
     match meta.unfinished {
         None => {}
-        Some(Unfinished::Up) => return Err(down_first("`bp up` did not finish")),
-        Some(Unfinished::Down) => return Err(down_first("`bp down` did not finish")),
-        Some(Unfinished::Other) => return Err(down_first("another `bp` command did not finish")),
+        Some(Unfinished::Up) => return Err(down_first("`branchpod up` did not finish")),
+        Some(Unfinished::Down) => return Err(down_first("`branchpod down` did not finish")),
+        Some(Unfinished::Other) => {
+            return Err(down_first("another `branchpod` command did not finish"));
+        }
     }
     same_worktree(meta, wt)?;
     if meta.config_hash.as_ref() != Some(&config.hash) {
-        return Err(down_first("the config has changed since `bp up`"));
+        return Err(down_first("the config has changed since `branchpod up`"));
     }
     for r in resources {
         // Services and their supervisor can be started again, whatever came of them.
@@ -188,7 +190,7 @@ fn plan(
 fn same_worktree(meta: &PodMeta, wt: &Worktree) -> Result<()> {
     match &meta.mark {
         None => Err(down_first(
-            "it was created by a version of bp that did not mark its worktree",
+            "it was created by a version of branchpod that did not mark its worktree",
         )),
         Some(mark) if mark.is_on(wt)? => Ok(()),
         Some(_) => Err(down_first(
@@ -715,10 +717,13 @@ mod tests {
 
         let meta = r.store.meta(&id(&r)).unwrap().unwrap();
         for (other, reason) in [
-            (meta.with(Some(Unfinished::Up)), "`bp up` did not finish"),
+            (
+                meta.with(Some(Unfinished::Up)),
+                "`branchpod up` did not finish",
+            ),
             (
                 meta.with(Some(Unfinished::Down)),
-                "`bp down` did not finish",
+                "`branchpod down` did not finish",
             ),
             (
                 PodMeta {

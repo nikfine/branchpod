@@ -95,7 +95,7 @@ fn bring_up(wt: &worktree::Worktree) -> Result<up::Outcome> {
         |holder| match holder {
             Some(holder) => notice(format_args!("waiting for {holder} to finish")),
             None => notice(format_args!(
-                "waiting for another bp process on this worktree"
+                "waiting for another branchpod process on this worktree"
             )),
         },
         |item| {
@@ -183,7 +183,7 @@ fn at_work(store: &pod::Store, id: &str, sure: bool) -> Option<String> {
     if !(sure || holder.is_some()) || !store.is_pod_locked(id) {
         return None;
     }
-    Some(holder.map_or_else(|| "another bp process".to_owned(), |h| h.to_string()))
+    Some(holder.map_or_else(|| "another branchpod process".to_owned(), |h| h.to_string()))
 }
 
 /// What is recorded about pod `id`; `None` if it is torn down.
@@ -213,8 +213,8 @@ pub fn down(path: Option<&OsStr>) -> Result<ExitCode> {
         return Ok(ExitCode::SUCCESS);
     };
     let _lock = store.lock_pod(&meta.id, "down", |holder| match holder {
-        Some(h) => eprintln!("bp: pod {} is busy: waiting for {h}", meta.id),
-        None => eprintln!("bp: pod {} is busy: waiting", meta.id),
+        Some(h) => eprintln!("branchpod: pod {} is busy: waiting for {h}", meta.id),
+        None => eprintln!("branchpod: pod {} is busy: waiting", meta.id),
     })?;
     // Whoever held the lock may have torn the pod down already.
     let Some(meta) = store.find_by_worktree(&meta.worktree)? else {
@@ -234,14 +234,14 @@ pub fn down(path: Option<&OsStr>) -> Result<ExitCode> {
     }
     for s in report.leftovers() {
         eprintln!(
-            "bp: {} {}: {}",
+            "branchpod: {} {}: {}",
             s.kind,
             s.name,
             s.error.as_deref().unwrap_or_default()
         );
     }
     if let Some(e) = &report.state_error {
-        eprintln!("bp: {e}");
+        eprintln!("branchpod: {e}");
     }
     if report.is_clean() {
         println!("clean");
@@ -249,7 +249,9 @@ pub fn down(path: Option<&OsStr>) -> Result<ExitCode> {
     } else {
         let left = report.leftovers().count();
         if left > 0 {
-            eprintln!("bp: {left} resource(s) left behind; fix the cause and run `bp down` again");
+            eprintln!(
+                "branchpod: {left} resource(s) left behind; fix the cause and run `branchpod down` again"
+            );
         }
         Ok(ExitCode::from(EXIT_LEFTOVERS))
     }
@@ -316,7 +318,7 @@ fn print_logs(
         let (resources, up_runs) = read_settled(|r| service_names(r).len() == 1, read, up_runs)?;
         if up_runs {
             notice(format_args!(
-                "service {} is the only one so far, and `bp up` is running",
+                "service {} is the only one so far, and `branchpod up` is running",
                 service_names(&resources).join(", ")
             ));
         }
@@ -428,7 +430,7 @@ fn record_of(resource: &ResourceState) -> Option<services::Record> {
 /// A line for the user on stderr. Unlike `eprintln!` it does not panic when nobody reads it any more
 /// (`2>&1 | head`).
 fn notice(text: std::fmt::Arguments) {
-    let _ = writeln!(io::stderr(), "bp: {text}");
+    let _ = writeln!(io::stderr(), "branchpod: {text}");
 }
 
 fn read_resources(store: &pod::Store, meta: &pod::PodMeta) -> Result<Vec<ResourceState>> {
@@ -484,10 +486,10 @@ fn await_record(
         if !told {
             match service {
                 Some(name) => notice(format_args!(
-                    "no service {name} yet, and `bp up` is running; waiting"
+                    "no service {name} yet, and `branchpod up` is running; waiting"
                 )),
                 None => notice(format_args!(
-                    "`bp up` is running and may start more services; waiting for it to end \
+                    "`branchpod up` is running and may start more services; waiting for it to end \
                      (name a service to follow it at once)"
                 )),
             }
@@ -526,7 +528,9 @@ fn service_state(
     Ok(match (process, resource.status) {
         (Some(process), _) if proc::is_running(process) => read::State::Active,
         (None, Status::Pending) => {
-            *failure = Some("`bp up` ended before it recorded the start; see `bp status`".into());
+            *failure = Some(
+                "`branchpod up` ended before it recorded the start; see `branchpod status`".into(),
+            );
             read::State::Exited
         }
         (None, Status::Failed) => {

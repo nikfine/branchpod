@@ -8,7 +8,11 @@ use branchpod::cli;
 use clap::{Parser, Subcommand};
 
 #[derive(Parser)]
-#[command(name = "bp", version, about = "A resource runtime for git worktrees")]
+#[command(
+    name = "branchpod",
+    version,
+    about = "A resource runtime for git worktrees"
+)]
 struct Cli {
     #[command(subcommand)]
     command: Cmd,
@@ -38,8 +42,8 @@ enum Cmd {
     ///
     /// Only looks. For a service that is not running it shows the end of its log, which may hold
     /// whatever the service printed, secrets included. Exits with 0 when the pod is healthy or there
-    /// is none, 4 when it is degraded (a hint says what to do), 5 when it is busy (`bp up` or
-    /// `bp down` is at work: wait), 1 when its state cannot be read.
+    /// is none, 4 when it is degraded (a hint says what to do), 5 when it is busy (`branchpod up` or
+    /// `branchpod down` is at work: wait), 1 when its state cannot be read.
     Status {
         /// Root of the worktree; by default the one the current directory is in.
         path: Option<OsString>,
@@ -48,7 +52,7 @@ enum Cmd {
     },
     /// Tear down everything recorded for a worktree's pod, in reverse order.
     ///
-    /// Copied files are deleted, also those that were edited since `bp up`. If the worktree
+    /// Copied files are deleted, also those that were edited since `branchpod up`. If the worktree
     /// is a new one at the same path, its files are left alone.
     ///
     /// Works when the worktree is already gone. Exits with 0 when nothing is left, 3 when some
@@ -65,7 +69,7 @@ enum Cmd {
     /// torn down.
     ///
     /// Without a name, prints the only service of the pod; if there are several, fails and lists them.
-    /// With --follow and no name, a running `bp up` is waited for first, as it may start more services.
+    /// With --follow and no name, a running `branchpod up` is waited for first, as it may start more services.
     Logs {
         /// Name of the service; may be left out if the pod has only one. A single argument is always a
         /// name, never a path.
@@ -79,7 +83,7 @@ enum Cmd {
         #[arg(short = 'n', long, value_name = "N")]
         lines: Option<cli::Lines>,
     },
-    /// Internal: the supervisor process of a pod, started by `bp up`.
+    /// Internal: the supervisor process of a pod, started by `branchpod up`.
     #[command(hide = true)]
     Supervise {
         /// Control channel to listen on.
@@ -91,7 +95,7 @@ fn main() -> ExitCode {
     match run(Cli::parse()) {
         Ok(code) => code,
         Err(e) => {
-            eprintln!("bp: {e:#}");
+            eprintln!("branchpod: {e:#}");
             ExitCode::FAILURE
         }
     }

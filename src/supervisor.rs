@@ -234,7 +234,7 @@ impl Launcher {
 
     /// `bp supervise <endpoint>` with this very binary.
     pub(crate) fn current_exe() -> Result<Launcher> {
-        let exe = std::env::current_exe().context("cannot locate the bp binary")?;
+        let exe = std::env::current_exe().context("cannot locate the branchpod binary")?;
         Ok(Launcher {
             build: Box::new(move |endpoint| Program {
                 exe: exe.clone(),
@@ -303,8 +303,8 @@ pub(crate) fn request(endpoint: &str, request: &Request) -> Result<Value> {
         .with_context(|| format!("unexpected answer from the supervisor: {line:?}"))?;
     if reply.v != PROTOCOL {
         bail!(
-            "the supervisor speaks protocol v{}, this bp v{PROTOCOL}; it was started by \
-             another version of bp",
+            "the supervisor speaks protocol v{}, this branchpod v{PROTOCOL}; it was started by \
+             another version of branchpod",
             reply.v
         );
     }
@@ -415,7 +415,7 @@ fn watch(name: &str, exit: io::Result<LeaderExit>) -> Arc<OnceLock<u64>> {
             })
     });
     if let Err(e) = watching {
-        eprintln!("bp supervise: cannot wait for service {name:?} to exit: {e}");
+        eprintln!("branchpod supervise: cannot wait for service {name:?} to exit: {e}");
     }
     at
 }
@@ -446,7 +446,7 @@ pub(crate) fn serve(endpoint: &str, check: TetherCheck) -> Result<()> {
         let conn = match server.accept() {
             Ok(conn) => conn,
             Err(e) => {
-                eprintln!("bp supervise: {e:#}");
+                eprintln!("branchpod supervise: {e:#}");
                 std::thread::sleep(Duration::from_millis(100));
                 continue;
             }
@@ -466,7 +466,7 @@ pub(crate) fn serve(endpoint: &str, check: TetherCheck) -> Result<()> {
         };
         let text = serde_json::to_string(&message).expect("serializable");
         if let Err(e) = conn.write_line(&text) {
-            eprintln!("bp supervise: {e:#}");
+            eprintln!("branchpod supervise: {e:#}");
         }
         drop(conn);
         if quit {
@@ -503,7 +503,7 @@ fn handle(conn: &Conn, services: &mut BTreeMap<String, Service>) -> Result<(Valu
     if message.v != PROTOCOL {
         bail!(
             "this supervisor speaks protocol v{PROTOCOL}, the request is v{}; it was started \
-             by another version of bp",
+             by another version of branchpod",
             message.v
         );
     }

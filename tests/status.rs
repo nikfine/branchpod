@@ -355,10 +355,10 @@ fn a_pod_that_is_worked_on_is_busy() {
     assert_eq!(code, BUSY);
     assert_eq!(status["health"]["state"], "busy");
     let hint = status["health"]["hint"].as_str().unwrap();
-    assert!(hint.contains("bp down (pid 5"), "{hint}");
+    assert!(hint.contains("branchpod down (pid 5"), "{hint}");
     let (code, out) = pod.text();
     assert_eq!(code, BUSY);
-    assert!(out.contains("\nbusy: bp down (pid 5"), "{out}");
+    assert!(out.contains("\nbusy: branchpod down (pid 5"), "{out}");
 
     // Its record may be missing. A pod that looks healthy is not looked at closer, one that does not
     // is.
@@ -371,7 +371,7 @@ fn a_pod_that_is_worked_on_is_busy() {
     let (code, status) = pod.json();
     assert_eq!((code, &status["pod"]["unfinished"]), (BUSY, &json!("up")));
     let hint = status["health"]["hint"].as_str().unwrap();
-    assert!(hint.starts_with("another bp process"), "{hint}");
+    assert!(hint.starts_with("another branchpod process"), "{hint}");
 
     // The record of one that crashed does not make the pod busy.
     drop(lock);
@@ -423,7 +423,7 @@ fn a_pod_whose_up_failed_is_degraded_whatever_is_recorded() {
     let (code, out) = pod.text();
     assert_eq!(code, DEGRADED);
     assert!(
-        out.contains("\ndegraded: `bp up` did not finish; run `branchpod down "),
+        out.contains("\ndegraded: `branchpod up` did not finish; run `branchpod down "),
         "{out}"
     );
 
@@ -510,7 +510,10 @@ fn a_pod_whose_down_was_killed_is_degraded() {
     assert_eq!(code, DEGRADED, "{status:#}");
     assert_eq!(resource(&status, "command")["status"], "live");
     let hint = status["health"]["hint"].as_str().unwrap();
-    assert!(hint.starts_with("`bp down` did not finish; run"), "{hint}");
+    assert!(
+        hint.starts_with("`branchpod down` did not finish; run"),
+        "{hint}"
+    );
 
     // And the hint is right.
     fs::write(pod.worktree.join("go"), "").unwrap();
