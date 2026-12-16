@@ -13,7 +13,7 @@ use std::fmt;
 use std::path::Path;
 use std::time::Instant;
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, anyhow, bail};
 
 use crate::config::Config;
 use crate::ledger::{Kind, ResourceState, Status};
@@ -151,8 +151,8 @@ pub(crate) fn resume(
     };
     if let Err(e) = start(store, wt, launcher, plan, resources, &mut report, on_item) {
         let id = &report.pod.id;
-        let text = if e.is::<Hangs>() {
-            // `down` would wait for the supervisor.
+        let text = if e.is::<Hangs>() || e.is::<supervisor::Denied>() {
+            // `down` would wait for the supervisor, or not be let through either.
             format!("pod {id} is not up again")
         } else {
             let path = up::quote(&wt.root);
@@ -265,11 +265,14 @@ struct Supervision {
 }
 
 impl Supervision {
-    /// Fails with [`Hangs`] or [`DownFirst`] if it neither works nor is gone.
+    /// Fails with [`Hangs`], [`supervisor::Denied`] or [`DownFirst`] if it neither works nor is gone.
     fn find(meta: &PodMeta, resources: &[ResourceState]) -> Result<Supervision> {
         use status::Supervisor::{Gone, NotStarted, Running};
         let record = status::supervisor_record(resources);
         let observed = status::observe(record.as_ref());
+        if let status::Supervisor::Denied { error } = observed {
+            return Err(anyhow!(error).context(supervisor::Denied::to(&meta.id)));
+        }
         let process = record.as_ref().and_then(|r| r.process);
         let alive = match observed {
             // One whose process was not recorded could not be waited for by `bp down`.
@@ -850,6 +853,60 @@ mod tests {
         assert_eq!(failure.hint.unwrap(), hint);
         assert_eq!((ledger(&r), starts(&r)), (before, 0));
         drop(server);
+    }
+
+    /// Its process does not seem to run either, as where that may not be looked at. For Unix see
+    /// `tests/denied.rs`.
+    #[cfg(windows)]
+    #[test]
+    fn a_supervisor_that_denies_access_is_left_alone() {
+        let r = setup();
+        let config = config(&["web"]);
+        let (first, _reaper) = up(&r, &config);
+        first.unwrap();
+        wait_for_service(&r, "web");
+        end([process(&r, "supervisor"), process(&r, "web")]);
+
+        let me = proc::identify(std::process::id()).unwrap();
+        for process in [Some(me), Some(ProcId { start: 1, ..me }), None] {
+            let endpoint = control::new_endpoint("test").unwrap();
+            let server = control::Server::bind_denied(&endpoint).unwrap();
+            let record = supervisor::Record { endpoint, process };
+            let data = serde_json::to_value(&record).unwrap();
+            let mut journal = Ledger::open(&r.store.ledger_path(&id(&r))).unwrap();
+            journal
+                .record(Kind::Supervisor, "supervisor", Event::Created { data })
+                .unwrap();
+            drop(journal);
+            let meta = r.store.meta(&id(&r)).unwrap().unwrap();
+            let before = ledger(&r);
+
+            let failure = Failure::of_up(&run(&r, &config).unwrap_err(), &r.linked);
+            assert_eq!(failure.code, Code::Failed);
+            let hint = failure.hint.unwrap();
+            for text in [&failure.message, &hint] {
+                assert!(text.contains("outside of the sandbox"), "{text}");
+                assert!(!text.contains("branchpod down"), "{text}");
+            }
+
+            let recorded = || status::Recorded {
+                meta: meta.clone(),
+                resources: resources(&r),
+            };
+            let pod_dir = r.store.pod_dir(&id(&r));
+            let report = status::look(&pod_dir, || Ok(Some(recorded())), |_| None);
+            let health = serde_json::to_value(report.unwrap().unwrap().health).unwrap();
+            let hint = health["hint"].as_str().unwrap();
+            assert!(hint.contains("outside of the sandbox"), "{hint}");
+            assert!(!hint.contains("branchpod down"), "{hint}");
+
+            let err = down::teardown(&r.store, &meta).unwrap_err();
+            assert!(err.is::<supervisor::Denied>(), "{err:#}");
+            assert_eq!((ledger(&r), starts(&r)), (before, 0));
+            assert_eq!(r.store.meta(&id(&r)).unwrap(), Some(meta));
+            assert!(r.linked.join(".env").exists());
+            drop(server);
+        }
     }
 
     /// A real one, stopped by a signal. What it ran goes on, or has ended like it.

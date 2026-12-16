@@ -71,8 +71,8 @@ impl Report {
 
 /// Tears down pod `meta`. The caller holds the pod lock.
 ///
-/// Fails only when teardown cannot start (the ledger cannot be read or opened); everything
-/// after that is collected in the report.
+/// Fails only when teardown cannot start (the ledger cannot be read or opened, or access to the
+/// supervisor is denied); everything after that is collected in the report.
 pub(crate) fn teardown(store: &Store, meta: &PodMeta) -> Result<Report> {
     let resources = store.resources(&meta.id)?;
     let todo = order(&resources);
@@ -81,6 +81,15 @@ pub(crate) fn teardown(store: &Store, meta: &PodMeta) -> Result<Report> {
         .iter()
         .rfind(|r| r.kind == Kind::Supervisor)
         .and_then(|r| data::<supervisor::Record>(r).ok());
+    // Not let through to it, we could not stop the services, and would go on to what they use.
+    let supervised = |&i: &usize| matches!(resources[i].kind, Kind::Service | Kind::Supervisor);
+    if let Some(supervisor) = &supervisor
+        && todo.iter().any(supervised)
+        && let Err(e) = supervisor::ask(&meta.id, supervisor, &Request::Status)
+        && e.is::<supervisor::Denied>()
+    {
+        return Err(e);
+    }
     let mut steps = Vec::new();
     if !todo.is_empty() {
         let mut ledger = Ledger::open(&store.ledger_path(&meta.id))?;
@@ -246,7 +255,8 @@ fn is_gone(supervisor: &supervisor::Record, error: &anyhow::Error) -> bool {
     if supervisor::is_unreachable(error) {
         return true;
     }
-    if supervisor::is_answer(error) {
+    // Whoever is not let through may not see its process either.
+    if supervisor::is_answer(error) || supervisor::is_denied(error) {
         return false;
     }
     supervisor

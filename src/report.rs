@@ -108,6 +108,10 @@ impl Failure {
             // Running it again here would change nothing in these two cases.
             Code::NotAWorktree => "pass the path of a linked worktree instead".to_owned(),
             Code::NoConfig => "nothing to do, unless this project should use branchpod".to_owned(),
+            Code::Failed if error.is::<supervisor::Denied>() => format!(
+                "run it again {}: branchpod up {path}",
+                supervisor::ELSEWHERE
+            ),
             Code::ConfigInvalid | Code::Failed => match error.downcast_ref::<resume::Hangs>() {
                 Some(hangs) => format!("{}\n{again}", hangs.way_out),
                 None => format!("fix the cause and run it again: branchpod up {path}"),

@@ -191,6 +191,11 @@ One supervisor process per worktree, no global daemon; control over a local sock
   id, as a creation time is not repeated. Records without it (older versions) are treated as of this boot.
   A service that never reported its pid was known only to that supervisor and is considered gone with it (it
   is, once the platform measures below tie services to the supervisor's life).
+- **Access denied.** A sandbox, or being another user, can keep a client from connecting. That says nothing about the
+  supervisor, and its process may be out of sight as well, so it is never taken for gone, whatever its process looks
+  like. `bp down` asks for the status first and stops there, with nothing destroyed or recorded: before, it left the
+  services and went on to the containers and files they use. `bp up` refuses, `bp status` says `unresponsive`, and
+  all three say to run the command elsewhere. No advice to take the pod down comes from it.
 - Windows: Job Objects, see "Services on Windows".
 - Linux: own process group + `PR_SET_PDEATHSIG` (#15); cgroups via `systemd-run --user --scope` when
   available.
@@ -576,7 +581,7 @@ The ledger says what was created; `bp status` adds what has become of it. It onl
   that name counts. If it does not answer or does not know that process, the recorded process counts:
   `gone` if it does not run (how it ended was known to the supervisor only); otherwise `orphaned`, or
   `running` while the supervisor is merely unresponsive. Besides `not_started` there is `unknown`, for a
-  record that cannot be read. `status` stays the status in the ledger.
+  record that cannot be read, and for a process that cannot be seen while access to the supervisor is denied. `status` stays the status in the ledger.
 - **`health`** of the pod: `healthy`; `degraded` when a process is not `running`, whatever its exit code (there
   are no one-shot services), a resource is pending or failed in the ledger, or the pod is `unfinished`; `busy`
   while `bp up` or `bp down` holds the pod lock, whatever the rest looks like. `problems` lists what is wrong
@@ -599,7 +604,8 @@ The ledger says what was created; `bp status` adds what has become of it. It onl
   processes do not run and `up` would know the worktree, otherwise `bp down` and `bp up`: two commands, not `a && b`, which Windows PowerShell does
   not have. For a supervisor that took the request and does not answer it says to end
   that process first, also while the pod is busy: `bp down` waits for the answer, and `bp up` refuses. If nothing else is
-  wrong, `bp up` is all that comes after it.
+  wrong, `bp up` is all that comes after it. If access to the supervisor was denied, the hint is to run `bp status`
+  where it is not, whatever else is wrong: only there can it be told, and done.
 - **The end of the log** of a service that is not running: 10 lines, at most 4 KB, also in the text output.
   Bytes that are not UTF-8 are replaced (`lossy`), and in the text control characters too; `bp logs` has the
   bytes. A service may have printed secrets: they are shown like the rest, nothing is masked, and whoever
@@ -612,7 +618,7 @@ Limits of what it can tell:
 - Children of a service whose own process has exited are not seen.
 - A hung supervisor looks like one that takes longer than 3 s.
 - A process that is not ours to query (on macOS one that runs as another user) looks `gone` without its
-  supervisor. Where the OS gives no start time (other than Linux, macOS and Windows) a reused pid looks alive.
+  supervisor, unless access to that is denied, too. Where the OS gives no start time (other than Linux, macOS and Windows) a reused pid looks alive.
 - The last output may reach the log a moment after the exit is seen.
 - Not checked: `bp up` run elevated and `bp status` not, on Windows.
 
@@ -686,7 +692,7 @@ The documents are in [commands.md](../commands.md#json). The rules behind them:
   | `config_invalid` | correct the configuration |
   | `down_first` | `down`, then `up`: refused, nothing was created |
   | `incomplete` | fix the cause, then `down`, then `up`: stopped midway |
-  | `failed` | read the message; also for a supervisor that hangs, as `down` would wait for it and is not needed |
+  | `failed` | read the message; also for a supervisor that hangs, as `down` would wait for it and is not needed, or that denies access |
 
   `down_first` and `incomplete` are two codes, as without the fix the second would go round in circles.
 - Rejected codes: a busy pod (never an error, `up` and `down` wait); no free port (it happens midway, so the next step

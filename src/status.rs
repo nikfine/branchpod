@@ -47,7 +47,7 @@ pub(crate) enum State {
     Gone,
     /// No process is recorded for it.
     NotStarted,
-    /// Its record cannot be read.
+    /// Its record cannot be read. Service: or it cannot be told from here.
     Unknown,
 }
 
@@ -208,6 +208,9 @@ fn look_with(
         let (state, hint) = match work {
             Some(work) => (Health::Busy, Some(busy_hint(&work, &pod, hang))),
             None if good => (Health::Healthy, None),
+            None if matches!(supervisor, Supervisor::Denied { .. }) => {
+                (Health::Degraded, Some(denied_hint(&pod)))
+            }
             None if startable(&pod, &problems, hang.is_some()) => {
                 (Health::Degraded, Some(up_hint(&pod, hang)))
             }
@@ -236,6 +239,10 @@ pub(crate) enum Supervisor {
         /// It took the request and did not answer: whatever asks it next may wait without end.
         hangs: bool,
     },
+    /// We are not let through to it.
+    Denied {
+        error: String,
+    },
     Gone,
     NotStarted,
     Unknown,
@@ -260,6 +267,12 @@ pub(crate) fn observe(record: Option<&supervisor::Record>) -> Supervisor {
         Ok(services) => return Supervisor::Running(services),
         Err(e) => e,
     };
+    // Before its process is looked for: who may not connect may not see that either.
+    if supervisor::is_denied(&error) {
+        return Supervisor::Denied {
+            error: format!("{error:#}"),
+        };
+    }
     let hangs = error.downcast_ref::<supervisor::NoAnswer>().is_some();
     match record.process {
         None if supervisor::is_unreachable(&error) => return Supervisor::NotStarted,
@@ -304,7 +317,7 @@ fn assess(
 fn supervisor_runtime(supervisor: &Supervisor) -> Runtime {
     match supervisor {
         Supervisor::Running(_) => State::Running.into(),
-        Supervisor::Unresponsive { error, .. } => Runtime {
+        Supervisor::Unresponsive { error, .. } | Supervisor::Denied { error } => Runtime {
             error: Some(error.clone()),
             ..State::Unresponsive.into()
         },
@@ -348,6 +361,12 @@ pub(crate) fn service_runtime(
         return State::NotStarted.into();
     };
     match supervisor {
+        // It may run, and we may just not be allowed to see it.
+        Supervisor::Denied { .. } if !alive(process) => Runtime {
+            error: Some("cannot be told without access to the supervisor".into()),
+            ..State::Unknown.into()
+        },
+        Supervisor::Denied { .. } => State::Running.into(),
         _ if !alive(process) => State::Gone.into(),
         Supervisor::Unresponsive { .. } => State::Running.into(),
         _ => State::Orphaned.into(),
@@ -430,6 +449,17 @@ fn down_hint(pod: &PodMeta, hang: Option<String>) -> String {
         Some(hang) => format!("{hang}, then {steps}"),
         None => format!("{reason}{steps}"),
     }
+}
+
+/// The same for a pod whose supervisor does not let us through. Whatever else seems to be wrong is better
+/// told from where it does.
+fn denied_hint(pod: &PodMeta) -> String {
+    format!(
+        "access to the supervisor {}; run `branchpod status {}` {}",
+        supervisor::DENIED,
+        up::quote(&pod.worktree),
+        supervisor::ELSEWHERE
+    )
 }
 
 /// The same for a pod that `work` is at.
@@ -657,6 +687,12 @@ mod tests {
         }
     }
 
+    fn denied() -> Supervisor {
+        Supervisor::Denied {
+            error: "no access".into(),
+        }
+    }
+
     fn answer(process: ProcId, ended: Option<Ended>, exit: Option<&str>) -> Supervisor {
         Supervisor::Running(vec![ServiceStatus {
             name: "web".into(),
@@ -684,6 +720,9 @@ mod tests {
             (answer(other, None, None), false, State::Gone),
             (unresponsive(), true, State::Running),
             (unresponsive(), false, State::Gone),
+            (denied(), true, State::Running),
+            // Or not to be seen, as its supervisor.
+            (denied(), false, State::Unknown),
             (Supervisor::Gone, true, State::Orphaned),
             (Supervisor::Gone, false, State::Gone),
         ] {

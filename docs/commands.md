@@ -67,6 +67,16 @@ It also refuses, with `cannot be used as it is`, if the pod has services and the
 The message says what to do: if the supervisor hangs, end its process (on macOS and Linux with `kill -9`, as
 a mere `kill` may not reach it) and run `up` again, which starts another one. Files are not touched by that.
 
+## Access denied
+
+`access to the supervisor ... was denied` means that `branchpod` was not let through to the supervisor of the pod: it runs
+in a sandbox, as that of a coding agent, or as another user than the one who ran `up`. That says nothing about the pod,
+which may be healthy. Run the same command outside of the sandbox, or as that user. Do not take the pod down for it.
+
+Until then `up` refuses (exit code `1`), `down` fails with `1` before it destroys anything, and `status` says `degraded`,
+with the supervisor `unresponsive`: what else it shows may be incomplete. A pod without services has no supervisor, and
+is not affected.
+
 ## Status
 
 `status` ends with one of these, and with a hint at what to do unless it is `healthy`:
@@ -74,7 +84,7 @@ a mere `kill` may not reach it) and run `up` again, which starts another one. Fi
 | | Exit code | Meaning |
 |---|---|---|
 | `healthy` | `0` | Everything is as `up` left it. Not that a service is ready: that is not checked. |
-| `degraded` | `4` | A process does not run as it should, something failed, or `up` or `down` did not finish. The hint says what to do: `up`, or `down` and then `up`; before that, the process to end if the supervisor hangs. |
+| `degraded` | `4` | A process does not run as it should, something failed, or `up` or `down` did not finish. The hint says what to do: `up`, or `down` and then `up`; before that, the process to end if the supervisor hangs. Or to run `status` elsewhere, see [Access denied](#access-denied). |
 | `busy` | `5` | `up` or `down` is at work. Wait: do not take the pod down. |
 
 For a service that does not run, the last 10 lines of its log are shown (at most 4 KB), whatever they are: a service
@@ -95,12 +105,12 @@ may have printed secrets, and nothing is masked. The supervisor gets 3 seconds t
 | `runtime.state` | |
 |---|---|
 | `running` | Its process runs. |
-| `unresponsive` | The supervisor runs but does not answer. |
+| `unresponsive` | The supervisor runs but does not answer, or [access to it was denied](#access-denied): then it is not known whether it runs. `error` tells. |
 | `exited` | The service exited. An older supervisor does not tell `exit`. |
 | `orphaned` | The service runs without its supervisor. |
 | `gone` | It does not run, and how it ended is not known. |
 | `not_started` | No process was started, or that was not recorded. |
-| `unknown` | The record cannot be read. |
+| `unknown` | The record cannot be read. Or a service cannot be seen while access to the supervisor is denied: it may run. |
 
 ## JSON
 
@@ -203,7 +213,7 @@ what to do next:
 | `config_invalid` | Correct the configuration. The message names the file. |
 | `down_first` | `up` refused, and created and destroyed nothing. Run `down`, then `up`. `down` deletes edited copies: look at them first. If the supervisor of the pod hangs, `down` waits for it. |
 | `incomplete` | `up` stopped midway. Fix the cause, then run `down`, then `up`. If `down` says that it cannot finish the pod, see [`left`](#json). |
-| `failed` | Anything else: read the message. Nothing has to be taken down first. If the supervisor of the pod hangs, `hint` names the process to end before `up` is run again. |
+| `failed` | Anything else: read the message. Nothing has to be taken down first. If the supervisor of the pod hangs, `hint` names the process to end before `up` is run again. If [access to it was denied](#access-denied), run the same command outside of the sandbox. |
 
 A busy pod is no error: `up` and `down` wait, and `status` says `busy`.
 
