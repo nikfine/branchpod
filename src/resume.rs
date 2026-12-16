@@ -436,7 +436,7 @@ mod tests {
 
     fn down(r: &Repo) {
         let meta = r.store.find_by_worktree(&r.linked).unwrap().unwrap();
-        let report = down::teardown(&r.store, &meta, |_, _| ()).unwrap();
+        let report = down::teardown(&r.store, &meta).unwrap();
         assert!(report.is_clean(), "{report:?}");
     }
 

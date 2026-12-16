@@ -213,8 +213,8 @@ impl Store {
     /// Removes the state of pod `id` once nothing recorded in it is left; its ledger is moved to the
     /// history. Everything else goes before `pod.json`: interrupted or failing before that, the pod
     /// is still listed with nothing to tear down, and the next `bp down` finishes the removal. The
-    /// ledger goes right before it, as that run tells from it what was kept. The lock file is kept
-    /// (see `podlock`). The caller holds the pod lock.
+    /// ledger goes right before it. The lock file is kept (see `podlock`). The caller holds the pod
+    /// lock.
     pub(crate) fn remove_pod(&self, id: &str) -> Result<()> {
         use crate::fsutil::retry;
 

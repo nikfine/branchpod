@@ -68,10 +68,10 @@ pub(crate) struct Plan {
     vars: Vars,
 }
 
-/// Successful run of `create` or `destroy`. Its stderr is not kept until there is a run log (#9).
+/// Successful run of `create`. Its stderr is not kept until there is a run log (#9).
 #[derive(Debug)]
 pub(crate) struct Output {
-    /// Ledger data (for `create`; the input record for `destroy`).
+    /// Ledger data.
     pub(crate) record: Record,
 }
 
@@ -350,11 +350,12 @@ fn is_blank(bytes: &[u8]) -> bool {
 }
 
 /// Runs the recorded `destroy` in `cwd`: the worktree root while it exists, otherwise any
-/// directory of `bp`'s own. A resource without a `destroy` command has nothing to undo.
+/// directory of `bp`'s own. Returns `false` for a resource without a `destroy` command: as far as `bp`
+/// knows, there is nothing to undo.
 ///
 /// Fails when `destroy` depends on output that was never captured: the resource may exist and
 /// is left for `bp gc`.
-pub(crate) fn destroy(record: &Record, cwd: &Path) -> Result<Output> {
+pub(crate) fn destroy(record: &Record, cwd: &Path) -> Result<bool> {
     let Some(argv) = &record.destroy else {
         if let Some(argv) = &record.destroy_unresolved {
             bail!(
@@ -362,14 +363,10 @@ pub(crate) fn destroy(record: &Record, cwd: &Path) -> Result<Output> {
                  not be used; the resource may still exist, `bp gc` finds it by label"
             );
         }
-        return Ok(Output {
-            record: record.clone(),
-        });
+        return Ok(false);
     };
     run(argv, cwd).context("destroy")?;
-    Ok(Output {
-        record: record.clone(),
-    })
+    Ok(true)
 }
 
 /// The `start` of a created command whose output was exported to `vars`; empty without one.
@@ -1052,7 +1049,7 @@ mod tests {
         };
         // The worktree is gone: any existing directory will do.
         let elsewhere = tempfile::tempdir().unwrap();
-        destroy(&record, elsewhere.path()).unwrap();
+        assert!(destroy(&record, elsewhere.path()).unwrap());
 
         let failing = Record {
             destroy: Some(fail(2, "gone")),
@@ -1072,7 +1069,7 @@ mod tests {
             destroy: None,
             destroy_unresolved: None,
         };
-        destroy(&nothing, dir.path()).unwrap();
+        assert!(!destroy(&nothing, dir.path()).unwrap());
 
         let unresolved = Record {
             destroy_unresolved: Some(strings(&["rm", "{{command.app.stdout}}"])),

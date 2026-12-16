@@ -161,11 +161,9 @@ there.
 (exit code 3) otherwise, as it does with what is in use on Windows. A link is removed as a link, never what it points
 to. Created parent directories are removed if they are empty.
 
-A copied or rendered **file** whose content has changed is not deleted but moved to
-[`saved`](commands.md#state), and the path is printed. If it cannot be moved it stays (exit code 3): to give it up,
-delete it. A copied **directory** is not compared and goes with all that was changed in it or put into it. Teardown
-takes what **you** put at a recorded path, in a new worktree at the same place, for its own: it deletes a directory,
-and a file with the same content. Run `down` before a path is used again.
+What was changed in the meantime goes with it: an edited file is deleted like any other, and a directory with all that
+was put into it. Keep lasting changes in the main checkout. Teardown takes what **you** put at a recorded path, in a new
+worktree at the same place, for its own and deletes it. Run `down` before a path is used again.
 
 ### `[[command]]`
 
@@ -176,7 +174,7 @@ Anything created by one command and removed by another: a container, a volume, a
 | `name` | string | required | Unique among commands. |
 | `create` | array of strings | required | Program and arguments. |
 | `start` | array of strings | none | Program and arguments, to start again what `create` made. See below. |
-| `destroy` | array of strings | none | Program and arguments. Without it, there is nothing to undo. |
+| `destroy` | array of strings | none | Program and arguments. Without it, `down` runs nothing for this command and says `nothing to undo`. |
 | `output` | `"stdout"` or `"file"` | `"stdout"` | What becomes of the output of `create`, see below. |
 | `gc` | array of strings | none | Accepted but not used yet, and its variables are not checked. |
 
@@ -336,7 +334,7 @@ does not stop the others.
 | `output is not valid UTF-8` | Output of a command without `output = "file"`. |
 | `no free port` | Every port of the range is taken. |
 | `program not found` | Not on `PATH`; on Windows, as an `.exe`, `.com`, `.bat` or `.cmd`. |
-| `already has resources recorded` | The pod is there and cannot be [brought up again](commands.md#up-again); the message says why: run `down` first. If the worktree is a new one at a path used before, `down` takes what is at the recorded paths for its own, even if it is yours: it deletes directories and moves changed files to `saved`. Move them away first. |
+| `already has resources recorded` | The pod is there and cannot be [brought up again](commands.md#up-again); the message says why: run `down` first. If the worktree is a new one at a path used before, `down` takes what is at the recorded paths for its own, even if it is yours: it deletes files and directories. Move them away first. |
 | `looks like an unexpanded variable` | The caller passed `%NAME%` or `$NAME` as the path. |
 
 All of them exit with code 1. The other codes are in the [command reference](commands.md).

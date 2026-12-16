@@ -1,16 +1,17 @@
-//! A copy edited in the worktree, from `bp up` to `bp down`: it is kept, and nothing about it leaks.
+//! A copy edited in the worktree, from `bp up` to `bp down`: it is removed like any other file.
 
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-/// Short enough to be guessed from its hash.
-const SECRET: &str = "PIN=0000\n";
+use serde_json::{Value, json};
+
 const EDITED: &str = "PIN=1234\n";
 const CONFIG: &str = "version = 1\n\
     [[file]]\npath = \"conf/.env\"\nmode = \"copy\"\n\
-    [[file]]\npath = \"notes.txt\"\nmode = \"copy\"\n\
+    [[file]]\npath = \"notes.txt\"\nmode = \"reflink\"\n\
     [[file]]\npath = \"url.txt\"\nmode = \"template\"\n";
+const FILES: [&str; 3] = ["conf/.env", "notes.txt", "url.txt"];
 
 struct Setup {
     home: PathBuf,
@@ -18,7 +19,7 @@ struct Setup {
 }
 
 /// A main checkout and a linked worktree in `base`, with the files of [`CONFIG`]. Non-ASCII names.
-fn setup(base: &Path, home: &Path) -> Setup {
+fn setup(base: &Path) -> Setup {
     let base = dunce::canonicalize(base).unwrap();
     let main = base.join("main-caf\u{e9}");
     let worktree = base.join("feature-na\u{ef}ve");
@@ -37,13 +38,12 @@ fn setup(base: &Path, home: &Path) -> Setup {
     git(&["commit", "-q", "--allow-empty", "-m", "init"]);
     let path = worktree.to_str().unwrap();
     git(&["worktree", "add", "-q", "-b", "feature", path]);
-    fs::write(main.join("conf/.env"), SECRET).unwrap();
-    fs::write(main.join("notes.txt"), "notes").unwrap();
-    fs::write(main.join("url.txt"), "pod {{pod.id}}").unwrap();
+    for file in FILES {
+        fs::write(main.join(file), "pod {{pod.id}}").unwrap();
+    }
     fs::write(main.join("branchpod.local.toml"), CONFIG).unwrap();
     Setup {
-        // As `bp` spells it: the build directory may be given with `/` on Windows.
-        home: dunce::canonicalize(home).unwrap(),
+        home: base.join("home"),
         worktree,
     }
 }
@@ -51,11 +51,8 @@ fn setup(base: &Path, home: &Path) -> Setup {
 impl Setup {
     /// Exit code, stdout, stderr.
     fn bp(&self, args: &[&str]) -> (i32, String, String) {
-        self.run(Command::new(env!("CARGO_BIN_EXE_branchpod")).args(args))
-    }
-
-    fn run(&self, command: &mut Command) -> (i32, String, String) {
-        let out = command
+        let out = Command::new(env!("CARGO_BIN_EXE_branchpod"))
+            .args(args)
             .arg(&self.worktree)
             .env("BRANCHPOD_HOME", &self.home)
             .output()
@@ -67,170 +64,82 @@ impl Setup {
         )
     }
 
-    fn up(&self) {
+    /// `bp up`, and then every file is edited.
+    fn up_and_edit(&self) {
         let (code, stdout, stderr) = self.bp(&["up"]);
         assert_eq!(code, 0, "{stdout}{stderr}");
-    }
-
-    fn edit(&self) {
-        fs::write(self.worktree.join("conf/.env"), EDITED).unwrap();
-    }
-
-    /// Every file that was kept.
-    fn kept(&self) -> Vec<PathBuf> {
-        fn walk(dir: &Path, found: &mut Vec<PathBuf>) {
-            for entry in fs::read_dir(dir).into_iter().flatten() {
-                let path = entry.unwrap().path();
-                if path.is_dir() {
-                    walk(&path, found);
-                } else {
-                    found.push(path);
-                }
-            }
+        for file in FILES {
+            fs::write(self.worktree.join(file), EDITED).unwrap();
         }
-        let mut found = Vec::new();
-        walk(&self.home.join("saved"), &mut found);
-        found
     }
 
-    /// `bp down` ends with 0, keeps the edited file and says where it is.
-    fn assert_down_keeps_the_edit(&self) -> String {
+    fn assert_down_removes_the_files(&self) {
         let (code, stdout, stderr) = self.bp(&["down"]);
-        assert_eq!(code, 0, "{stdout}{stderr}");
+        assert_eq!((code, stderr.as_str()), (0, ""), "{stdout}");
         assert!(stdout.ends_with("clean\n"), "{stdout}");
-        assert!(
-            stdout.contains("saved     file       conf/.env"),
-            "{stdout}"
-        );
-        let kept = self.kept();
-        assert_eq!(kept.len(), 1, "{kept:?}");
-        assert_eq!(fs::read_to_string(&kept[0]).unwrap(), EDITED);
-        assert!(
-            stderr.contains(&format!("kept as {}", kept[0].display())),
-            "{stderr}"
-        );
+        for file in FILES {
+            assert!(!self.worktree.join(file).exists(), "{file}");
+            let line = format!("  destroyed       file       {file}\n");
+            assert!(stdout.contains(&line), "{stdout}");
+        }
         assert!(!self.worktree.join("conf").exists());
-        assert!(!stdout.contains("1234") && !stderr.contains("1234"));
-        stdout
     }
 }
 
 #[test]
-fn an_edited_copy_is_kept_and_the_pod_torn_down() {
+fn edited_files_are_removed() {
     let tmp = tempfile::tempdir().unwrap();
-    let home = tempfile::tempdir().unwrap();
-    let s = setup(tmp.path(), home.path());
-    s.up();
-    s.edit();
+    let s = setup(tmp.path());
+    s.up_and_edit();
+    s.assert_down_removes_the_files();
+    assert!(!s.home.join("saved").exists());
+}
 
-    let (_, shown, _) = s.bp(&["status", "--json"]);
-    assert!(shown.contains(".env"), "{shown}");
-    for leak in ["sha256", "fingerprint", "1234", "0000\n"] {
+/// The ledger of 0.2 has fingerprints, and the new path of a file that `down` was about to keep.
+#[test]
+fn a_pod_of_version_0_2_is_torn_down() {
+    let tmp = tempfile::tempdir().unwrap();
+    let s = setup(tmp.path());
+    s.up_and_edit();
+
+    let pods = fs::read_dir(s.home.join("pods")).unwrap();
+    let pod = pods
+        .map(|e| e.unwrap().path())
+        .find(|p| p.join("ledger.jsonl").exists())
+        .unwrap();
+    let saved = s.home.join("saved").join(pod.file_name().unwrap());
+    let kept = saved.join("1").join("conf").join(".env");
+    let mut lines = Vec::new();
+    for line in fs::read_to_string(pod.join("ledger.jsonl"))
+        .unwrap()
+        .lines()
+    {
+        let mut entry: Value = serde_json::from_str(line).unwrap();
+        if entry["op"] == "created" {
+            entry["data"]["fingerprint"] = json!({ "size": 4, "sha256": "c0ffee" });
+        }
+        lines.push(entry.to_string());
+        if entry["op"] == "created" && entry["name"] == "conf/.env" {
+            entry["op"] = json!("moved");
+            entry["data"]["saved"] = json!([kept]);
+            lines.push(entry.to_string());
+        }
+    }
+    assert_eq!(lines.len(), 7);
+    fs::write(pod.join("ledger.jsonl"), lines.join("\n") + "\n").unwrap();
+
+    // The hash of a short secret gives it away.
+    let (code, shown, _) = s.bp(&["status", "--json"]);
+    assert_eq!(code, 0, "{shown}");
+    for leak in ["fingerprint", "sha256", "c0ffee"] {
         assert!(!shown.contains(leak), "{shown}");
     }
-    let stdout = s.assert_down_keeps_the_edit();
-    for unchanged in ["notes.txt", "url.txt"] {
-        let line = format!("destroyed file       {unchanged}");
-        assert!(stdout.contains(&line), "{stdout}");
-    }
 
-    // Nothing recorded any more, and the next pod starts afresh.
-    let (code, stdout, _) = s.bp(&["down"]);
-    assert!(code == 0 && stdout.contains("no pod"), "{stdout}");
-    s.up();
-    let (code, stdout, stderr) = s.bp(&["down"]);
-    assert_eq!((code, stderr.as_str()), (0, ""), "{stdout}");
-    assert_eq!(s.kept().len(), 1, "the first edit is still there");
-}
-
-#[test]
-fn unchanged_copies_are_deleted_without_a_word() {
-    let tmp = tempfile::tempdir().unwrap();
-    let home = tempfile::tempdir().unwrap();
-    let s = setup(tmp.path(), home.path());
-    s.up();
-    let (code, stdout, stderr) = s.bp(&["down"]);
-    assert_eq!((code, stderr.as_str()), (0, ""), "{stdout}");
-    assert!(!home.path().join("saved").exists());
-    for file in ["conf", "notes.txt", "url.txt"] {
-        assert!(!s.worktree.join(file).exists(), "{file}");
-    }
-}
-
-#[test]
-fn a_copy_that_cannot_be_kept_means_leftovers() {
-    let tmp = tempfile::tempdir().unwrap();
-    let home = tempfile::tempdir().unwrap();
-    let s = setup(tmp.path(), home.path());
-    s.up();
-    s.edit();
-    let saved = home.path().join("saved");
-    fs::write(&saved, "in the way").unwrap();
-    for _ in 0..2 {
-        let (code, stdout, stderr) = s.bp(&["down"]);
-        assert_eq!(code, 3, "{stdout}{stderr}");
-        let text = fs::read_to_string(s.worktree.join("conf/.env")).unwrap();
-        assert_eq!(text, EDITED);
-    }
-    fs::remove_file(&saved).unwrap();
-    s.assert_down_keeps_the_edit();
-}
-
-/// A directory on another volume than the temporary one, where the machine has one: shared memory
-/// on Linux, the build directory of a runner that keeps it on another drive.
-fn elsewhere() -> tempfile::TempDir {
-    if cfg!(target_os = "linux")
-        && let Ok(dir) = tempfile::tempdir_in("/dev/shm")
-    {
-        return dir;
-    }
-    tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap()
-}
-
-#[test]
-fn an_edited_copy_is_kept_on_another_volume() {
-    let tmp = tempfile::tempdir().unwrap();
-    let home = elsewhere();
-    let s = setup(tmp.path(), home.path());
-    s.up();
-    s.edit();
-    s.assert_down_keeps_the_edit();
-}
-
-/// Writing the copy fails halfway, as on a full disk: here, at the limit for the size of a file.
-#[cfg(target_os = "linux")]
-#[test]
-fn a_copy_that_does_not_fit_means_leftovers() {
-    let tmp = tempfile::tempdir().unwrap();
-    let home = elsewhere();
-    let device = |p: &Path| std::os::unix::fs::MetadataExt::dev(&fs::metadata(p).unwrap());
-    if device(tmp.path()) == device(home.path()) {
-        eprintln!("skipped: there is no other volume");
-        return;
-    }
-    let s = setup(tmp.path(), home.path());
-    s.up();
-    let big = "x".repeat(1 << 20);
-    fs::write(s.worktree.join("conf/.env"), &big).unwrap();
-
-    // 64 to 128 KiB, depending on the shell's unit: more than the ledger, less than the file.
-    let mut limited = Command::new("sh");
-    let script = "trap '' XFSZ; ulimit -f 128; exec \"$0\" \"$@\"";
-    limited.args(["-c", script, env!("CARGO_BIN_EXE_branchpod"), "down"]);
-    let (code, stdout, stderr) = s.run(&mut limited);
-    assert_eq!(code, 3, "{stdout}{stderr}");
-    assert!(stderr.contains("cannot copy it to"), "{stderr}");
-    let text = fs::read_to_string(s.worktree.join("conf/.env")).unwrap();
-    assert!(text == big, "the edited file is whole");
-    assert_eq!(
-        s.kept(),
-        Vec::<PathBuf>::new(),
-        "nothing unfinished is left"
-    );
-
-    let (code, stdout, stderr) = s.bp(&["down"]);
-    assert_eq!(code, 0, "{stdout}{stderr}");
-    let kept = s.kept();
-    assert_eq!(kept.len(), 1);
-    assert!(fs::read_to_string(&kept[0]).unwrap() == big);
+    // Kept by an earlier version, of another file: not touched.
+    let other = saved.join("0").join(".env");
+    fs::create_dir_all(other.parent().unwrap()).unwrap();
+    fs::write(&other, EDITED).unwrap();
+    s.assert_down_removes_the_files();
+    assert!(!kept.exists());
+    assert_eq!(fs::read_to_string(&other).unwrap(), EDITED);
 }

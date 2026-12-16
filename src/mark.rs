@@ -12,7 +12,7 @@ use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
 use crate::worktree::Worktree;
-use crate::{control, fsutil, saved};
+use crate::{control, fsutil};
 
 /// Git looks for refs in this directory, too: a name with a leading dot cannot be one.
 const NAME: &str = ".branchpod";
@@ -60,9 +60,13 @@ impl Mark {
     fn is_in(&self, path: &Path) -> Result<bool> {
         match fsutil::retry(|| fs::read(path)) {
             Ok(text) => Ok(text.trim_ascii() == self.id.as_bytes()),
-            Err(e) if saved::is_absent(&e) => Ok(false),
-            Err(e) if e.kind() == io::ErrorKind::IsADirectory => Ok(false),
-            Err(e) => Err(e).with_context(|| format!("cannot read {}", path.display())),
+            Err(e) => match e.kind() {
+                // On Unix, a file in place of one of its directories is an error of its own.
+                io::ErrorKind::NotFound
+                | io::ErrorKind::NotADirectory
+                | io::ErrorKind::IsADirectory => Ok(false),
+                _ => Err(e).with_context(|| format!("cannot read {}", path.display())),
+            },
         }
     }
 }
