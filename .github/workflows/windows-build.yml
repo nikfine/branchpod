@@ -150,7 +150,7 @@ jobs:
             exit 1
           }
           $output
-          if ("$output" -cne "bp $version") {
+          if ("$output" -cne "branchpod $version") {
             "::error::The binary says `"$output`", Cargo.toml says version $version."
             exit 1
           }

@@ -2,20 +2,18 @@
 
 use std::ffi::OsStr;
 use std::io::{self, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::str::FromStr;
 
 use anyhow::{Result, bail};
-use serde_json::json;
+use serde_json::{Value, json};
 
 use crate::ledger::{self, Kind, ResourceState, Status};
 use crate::logs::read;
 use crate::proc::{self, ProcId};
+use crate::report::{Failure, Pod, Resource, SCHEMA, Undone};
 use crate::{config, console, down, fsutil, pod, services, status, supervisor, up, worktree};
-
-/// Version of the `--json` output. Part of the public API: bump on breaking changes.
-const JSON_SCHEMA: u32 = 1;
 
 /// Exit code of `bp down` when resources are left behind. 1 means teardown could not run at all;
 /// 2 is taken by usage errors.
@@ -26,63 +24,91 @@ const EXIT_LEFTOVERS: u8 = 3;
 const EXIT_DEGRADED: u8 = 4;
 const EXIT_BUSY: u8 = 5;
 
+/// Ends a command that failed with `error`.
+pub fn fail(error: &anyhow::Error, json: bool) -> ExitCode {
+    notice(format_args!("{error:#}"));
+    if json {
+        document(&json!({ "schema": SCHEMA, "error": Failure::new(error) }));
+    }
+    ExitCode::FAILURE
+}
+
 /// `bp config`.
 pub fn config(path: Option<&OsStr>, json: bool) -> Result<ExitCode> {
     let wt = worktree::Worktree::resolve(path)?;
     let config = config::Config::load(&wt.root, wt.main_checkout.as_deref())?;
     if json {
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&json!({ "schema": JSON_SCHEMA, "config": config }))?
-        );
+        print_document(&json!({ "schema": SCHEMA, "config": config }))?;
     } else {
-        print!("{}", toml::to_string(&config)?);
+        print_out(toml::to_string(&config)?.trim_end())?;
     }
     Ok(ExitCode::SUCCESS)
 }
 
 /// `bp up`. Prints each resource as soon as it is done. Nothing here may panic because nobody reads the
 /// output any more: that would end `up` halfway.
-pub fn up(path: Option<&OsStr>) -> Result<ExitCode> {
+pub fn up(path: Option<&OsStr>, json: bool) -> Result<ExitCode> {
     let wt = worktree::Worktree::resolve(path)?;
+    let id = pod::pod_id(&wt.root);
     // First of all: whatever fails from here on, the caller sees for which worktree.
-    say(format_args!(
-        "pod {} ({})",
-        pod::pod_id(&wt.root),
-        wt.root.display()
-    ));
-    match bring_up(&wt) {
-        Ok(outcome) => {
-            say(format_args!(
-                "{}",
-                match outcome {
-                    up::Outcome::Created => "up",
-                    up::Outcome::Restarted => "up again",
-                    up::Outcome::AlreadyUp => "already up",
-                }
-            ));
+    say(json, format_args!("pod {id} ({})", wt.root.display()));
+    let result = bring_up(&wt, json);
+
+    let pod = Pod {
+        id: &id,
+        worktree: &wt.root,
+        main_checkout: wt.main_checkout.as_deref(),
+        unfinished: None,
+    };
+    // `null` if they could not be read.
+    let shown = |resources: Option<&Vec<ResourceState>>| -> Value {
+        json!(resources.map(|all| all.iter().map(Resource::new).collect::<Vec<_>>()))
+    };
+    match result {
+        Ok(report) => {
+            let (text, outcome) = match report.outcome {
+                up::Outcome::Created => ("up", "created"),
+                up::Outcome::Restarted => ("up again", "restarted"),
+                up::Outcome::AlreadyUp => ("already up", "already_up"),
+            };
+            say(json, format_args!("{text}"));
+            if json {
+                document(&json!({
+                    "schema": SCHEMA,
+                    "outcome": outcome,
+                    "pod": pod,
+                    "resources": shown(report.resources.as_ref()),
+                    "warnings": report.warnings,
+                }));
+            }
             Ok(ExitCode::SUCCESS)
         }
         Err(e) => {
+            let failure = Failure::of_up(&e, &wt.root);
             notice(format_args!("{e:#}"));
-            let path = up::quote(&wt.root);
-            if up::needs_down(&e) {
-                // Two commands, not `a && b`, which not every shell has.
-                notice(format_args!(
-                    "take the pod down first: branchpod down {path}"
-                ));
-                notice(format_args!("and then run it again: branchpod up {path}"));
-            } else {
-                notice(format_args!(
-                    "fix the cause and run it again: branchpod up {path}"
-                ));
+            for line in failure.hint.iter().flat_map(|hint| hint.lines()) {
+                notice(format_args!("{line}"));
+            }
+            if json {
+                let recorded = match e.downcast_ref::<up::Failed>() {
+                    Some(failed) => failed.recorded.clone(),
+                    None => pod::Store::open()
+                        .ok()
+                        .and_then(|store| up::recorded(&store, &id)),
+                };
+                document(&json!({
+                    "schema": SCHEMA,
+                    "pod": pod,
+                    "resources": shown(recorded.as_ref()),
+                    "error": failure,
+                }));
             }
             Ok(ExitCode::FAILURE)
         }
     }
 }
 
-fn bring_up(wt: &worktree::Worktree) -> Result<up::Outcome> {
+fn bring_up(wt: &worktree::Worktree, json: bool) -> Result<up::Report> {
     let config = config::Config::load(&wt.root, wt.main_checkout.as_deref())?;
     let store = pod::Store::open()?;
     let launcher = supervisor::Launcher::current_exe()?;
@@ -95,29 +121,45 @@ fn bring_up(wt: &worktree::Worktree) -> Result<up::Outcome> {
         |holder| match holder {
             Some(holder) => notice(format_args!("waiting for {holder} to finish")),
             None => notice(format_args!(
-                "waiting for another bp process on this worktree"
+                "waiting for another branchpod process on this worktree"
             )),
         },
         |item| {
             let took = item.took.map(|took| format!("{:.1}s", took.as_secs_f64()));
-            say(format_args!(
-                "  {:<10} {:<width$} {:>7}  {}",
-                item.kind,
-                item.name,
-                took.unwrap_or_default(),
-                item.detail
-            ));
+            let took = took.unwrap_or_default();
+            say(
+                json,
+                format_args!(
+                    "  {:<10} {:<width$} {took:>7}  {}",
+                    item.kind, item.name, item.detail
+                ),
+            );
         },
     )?;
     for warning in &report.warnings {
         notice(format_args!("warning: {warning}"));
     }
-    Ok(report.outcome)
+    Ok(report)
 }
 
-/// A line on stdout. Unlike `println!` it does not panic when nobody reads it any more.
-fn say(text: std::fmt::Arguments) {
-    let _ = writeln!(io::stdout(), "{text}");
+/// A line of the text output of `up` and `down`: on stdout, or with `--json`, where the document is all
+/// that may be there, on stderr. Unlike `println!` it does not panic when nobody reads it any more.
+fn say(json: bool, text: std::fmt::Arguments) {
+    let _ = if json {
+        writeln!(io::stderr(), "{text}")
+    } else {
+        writeln!(io::stdout(), "{text}")
+    };
+}
+
+/// Prints the document of `--json`, for a command that only looks: without it there is no result.
+fn print_document(document: &Value) -> io::Result<()> {
+    print_out(&format!("{document:#}"))
+}
+
+/// The same for what has been done, or has failed, already: that it cannot be written changes nothing.
+fn document(document: &Value) {
+    let _ = print_document(document);
 }
 
 /// `bp status`.
@@ -132,31 +174,29 @@ pub fn status(path: Option<&OsStr>, json: bool) -> Result<ExitCode> {
         )?,
         None => None,
     };
+    let path = target.to_string_lossy();
     let Some(report) = report else {
         if json {
-            let out = json!({
-                "schema": JSON_SCHEMA, "pod": null, "resources": [], "health": null,
-            });
-            print_out(&serde_json::to_string_pretty(&out)?)?;
+            print_document(&json!({
+                "schema": SCHEMA, "path": path, "pod": null, "resources": [], "health": null,
+            }))?;
         } else {
-            print_out(&format!("no pod for {}", target.display()))?;
+            print_out(&format!("no pod for {path}"))?;
         }
         return Ok(ExitCode::SUCCESS);
     };
     if json {
-        // Nobody else's business.
-        let pod = pod::PodMeta {
-            mark: None,
-            config_hash: None,
-            ..report.pod
+        let pod = Pod {
+            unfinished: report.pod.unfinished,
+            ..Pod::new(&report.pod)
         };
-        let out = json!({
-            "schema": JSON_SCHEMA,
+        print_document(&json!({
+            "schema": SCHEMA,
+            "path": path,
             "pod": pod,
             "resources": report.resources,
             "health": report.health,
-        });
-        print_out(&serde_json::to_string_pretty(&out)?)?;
+        }))?;
     } else {
         print_out(report.text(ledger::now_ms()).trim_end())?;
     }
@@ -183,7 +223,7 @@ fn at_work(store: &pod::Store, id: &str, sure: bool) -> Option<String> {
     if !(sure || holder.is_some()) || !store.is_pod_locked(id) {
         return None;
     }
-    Some(holder.map_or_else(|| "another bp process".to_owned(), |h| h.to_string()))
+    Some(holder.map_or_else(|| "another branchpod process".to_owned(), |h| h.to_string()))
 }
 
 /// What is recorded about pod `id`; `None` if it is torn down.
@@ -205,54 +245,82 @@ fn is_there(store: &pod::Store, meta: &pod::PodMeta) -> bool {
 }
 
 /// `bp down`.
-pub fn down(path: Option<&OsStr>) -> Result<ExitCode> {
+pub fn down(path: Option<&OsStr>, json: bool) -> Result<ExitCode> {
     let store = pod::Store::open()?;
     let (target, meta) = find_pod(&store, path)?;
     let Some(meta) = meta else {
-        println!("no pod for {}", target.display());
-        return Ok(ExitCode::SUCCESS);
+        return Ok(no_pod_to_tear_down(&target, json));
     };
     let _lock = store.lock_pod(&meta.id, "down", |holder| match holder {
-        Some(h) => eprintln!("bp: pod {} is busy: waiting for {h}", meta.id),
-        None => eprintln!("bp: pod {} is busy: waiting", meta.id),
+        Some(h) => notice(format_args!("pod {} is busy: waiting for {h}", meta.id)),
+        None => notice(format_args!("pod {} is busy: waiting", meta.id)),
     })?;
     // Whoever held the lock may have torn the pod down already.
     let Some(meta) = store.find_by_worktree(&meta.worktree)? else {
-        println!("no pod for {}", target.display());
-        return Ok(ExitCode::SUCCESS);
+        return Ok(no_pod_to_tear_down(&target, json));
     };
 
-    println!("pod {} ({})", meta.id, meta.worktree.display());
+    let worktree = meta.worktree.display();
+    say(json, format_args!("pod {} ({worktree})", meta.id));
     let report = down::teardown(&store, &meta)?;
     for s in &report.steps {
-        let outcome = match (&s.error, s.nothing_to_undo) {
-            (Some(_), _) => "left",
-            (None, false) => "destroyed",
-            (None, true) => "nothing to undo",
-        };
-        println!("  {:<15} {:<10} {}", outcome, s.kind, s.name);
-    }
-    for s in report.leftovers() {
-        eprintln!(
-            "bp: {} {}: {}",
-            s.kind,
-            s.name,
-            s.error.as_deref().unwrap_or_default()
+        let outcome = s.outcome().replace('_', " ");
+        say(
+            json,
+            format_args!("  {outcome:<15} {:<10} {}", s.kind, s.name),
         );
     }
-    if let Some(e) = &report.state_error {
-        eprintln!("bp: {e}");
+    for s in report.leftovers() {
+        let error = s.error.as_deref().unwrap_or_default();
+        notice(format_args!("{} {}: {error}", s.kind, s.name));
     }
-    if report.is_clean() {
-        println!("clean");
-        Ok(ExitCode::SUCCESS)
+    if let Some(e) = &report.state_error {
+        notice(format_args!("{e}"));
+    }
+    let mut out = json!({
+        "schema": SCHEMA,
+        "path": target.to_string_lossy(),
+        "pod": Pod::new(&meta),
+        "resources": report.steps.iter().map(Undone::new).collect::<Vec<_>>(),
+    });
+    let code = if report.is_clean() {
+        say(json, format_args!("clean"));
+        out["outcome"] = json!("clean");
+        ExitCode::SUCCESS
     } else {
         let left = report.leftovers().count();
         if left > 0 {
-            eprintln!("bp: {left} resource(s) left behind; fix the cause and run `bp down` again");
+            notice(format_args!("{left} resource(s) left behind"));
         }
-        Ok(ExitCode::from(EXIT_LEFTOVERS))
+        let path = up::quote(&meta.worktree);
+        let hint = if left > 0 && report.leftovers().all(|s| s.stuck) {
+            "remove by hand what still exists, and use a worktree at another path".to_owned()
+        } else {
+            format!("fix the cause and run it again: branchpod down {path}")
+        };
+        notice(format_args!("{hint}"));
+        out["outcome"] = json!("left");
+        out["hint"] = json!(hint);
+        if let Some(e) = &report.state_error {
+            out["state_error"] = json!(e);
+        }
+        ExitCode::from(EXIT_LEFTOVERS)
+    };
+    if json {
+        document(&out);
     }
+    Ok(code)
+}
+
+fn no_pod_to_tear_down(target: &Path, json: bool) -> ExitCode {
+    let path = target.to_string_lossy();
+    say(json, format_args!("no pod for {path}"));
+    if json {
+        document(&json!({
+            "schema": SCHEMA, "outcome": "no_pod", "path": path, "pod": null, "resources": [],
+        }));
+    }
+    ExitCode::SUCCESS
 }
 
 /// Lines `bp logs` prints unless told otherwise: enough to see a failure, without flooding the
@@ -316,7 +384,7 @@ fn print_logs(
         let (resources, up_runs) = read_settled(|r| service_names(r).len() == 1, read, up_runs)?;
         if up_runs {
             notice(format_args!(
-                "service {} is the only one so far, and `bp up` is running",
+                "service {} is the only one so far, and `branchpod up` is running",
                 service_names(&resources).join(", ")
             ));
         }
@@ -428,7 +496,7 @@ fn record_of(resource: &ResourceState) -> Option<services::Record> {
 /// A line for the user on stderr. Unlike `eprintln!` it does not panic when nobody reads it any more
 /// (`2>&1 | head`).
 fn notice(text: std::fmt::Arguments) {
-    let _ = writeln!(io::stderr(), "bp: {text}");
+    let _ = writeln!(io::stderr(), "branchpod: {text}");
 }
 
 fn read_resources(store: &pod::Store, meta: &pod::PodMeta) -> Result<Vec<ResourceState>> {
@@ -484,10 +552,10 @@ fn await_record(
         if !told {
             match service {
                 Some(name) => notice(format_args!(
-                    "no service {name} yet, and `bp up` is running; waiting"
+                    "no service {name} yet, and `branchpod up` is running; waiting"
                 )),
                 None => notice(format_args!(
-                    "`bp up` is running and may start more services; waiting for it to end \
+                    "`branchpod up` is running and may start more services; waiting for it to end \
                      (name a service to follow it at once)"
                 )),
             }
@@ -526,7 +594,9 @@ fn service_state(
     Ok(match (process, resource.status) {
         (Some(process), _) if proc::is_running(process) => read::State::Active,
         (None, Status::Pending) => {
-            *failure = Some("`bp up` ended before it recorded the start; see `bp status`".into());
+            *failure = Some(
+                "`branchpod up` ended before it recorded the start; see `branchpod status`".into(),
+            );
             read::State::Exited
         }
         (None, Status::Failed) => {
@@ -572,18 +642,19 @@ fn find_pod(store: &pod::Store, path: Option<&OsStr>) -> Result<(PathBuf, Option
     if path.is_none() {
         let wt = worktree::Worktree::resolve(Some(target.as_os_str()))?;
         let meta = store.find_by_worktree(&wt.root)?;
-        return Ok((target, meta));
+        return Ok((wt.root, meta));
     }
     // `up` takes a directory inside a worktree for that worktree. "No pod" would make whoever passes
     // the same to `down` believe that nothing is left.
     let pods = store.list()?;
     for dir in target.ancestors() {
         if pods.iter().any(|p| pod::same_path(&p.worktree, dir)) {
-            bail!(
+            return Err(worktree::NotAWorktree(format!(
                 "{} is not a worktree root; it lies inside {}, which has a pod",
                 target.display(),
                 dir.display()
-            );
+            ))
+            .into());
         }
         // The root of another worktree, or what is left of one: `up` goes no further either.
         if dir.join(".git").symlink_metadata().is_ok() {

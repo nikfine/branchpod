@@ -321,7 +321,7 @@ does not stop the others.
 | `path must be relative`, `path must not contain` | A path that could leave the worktree or the main checkout. |
 | `is listed twice`, `is defined twice` | Two rules for one destination, or two commands or services with one name. |
 | `source ... does not exist` | Missing in the main checkout. Set `optional = true` if it may be. |
-| `already exists; bp does not overwrite` | The destination is there: committed to git, or created by another tool. |
+| `already exists; branchpod does not overwrite` | The destination is there: committed to git, or created by another tool. |
 | `there is no main checkout` | A file rule or `{{main}}` in a bare repository or with a separate git dir. |
 | `is the main checkout` | `up` ran there with file rules. Run it in a linked worktree. |
 | `is not UTF-8 text` | The source of a template is not UTF-8. |

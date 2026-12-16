@@ -36,7 +36,7 @@ use crate::ports::{self, Registry};
 use crate::proc::ProcId;
 use crate::supervisor::{self, Launcher, Request};
 use crate::vars::Vars;
-use crate::worktree::Worktree;
+use crate::worktree::{NotAWorktree, Worktree};
 use crate::{commands, control, files, resume, services};
 
 /// A provisioned pod.
@@ -44,6 +44,8 @@ use crate::{commands, control, files, resume, services};
 pub(crate) struct Report {
     pub(crate) outcome: Outcome,
     pub(crate) pod: PodMeta,
+    /// [`recorded`], under the pod lock still.
+    pub(crate) resources: Option<Vec<ResourceState>>,
     /// For the user: the pod is up, but may not stay so.
     pub(crate) warnings: Vec<String>,
 }
@@ -68,7 +70,7 @@ pub(crate) struct Item {
 }
 
 /// `up` failed after recording resources. They may exist and are left for `bp down`, which has to come
-/// before another `up` ([`needs_down`]).
+/// before another `up`.
 ///
 /// The cause is `error`, not a `source()`: the message already includes it, and a source would
 /// print it twice in an error chain. A typed cause (such as [`commands::Failed`] with the full
@@ -77,36 +79,35 @@ pub(crate) struct Item {
 pub(crate) struct Failed {
     pub(crate) error: anyhow::Error,
     pub(crate) pod: String,
-    /// Every resource of the pod that is not destroyed, as the ledger has it now. Empty if the
-    /// ledger could not be read back.
-    pub(crate) recorded: Vec<ResourceState>,
+    /// Every resource of the pod that is not destroyed, as the ledger has it now; never none. `None`
+    /// if the ledger could not be read back.
+    pub(crate) recorded: Option<Vec<ResourceState>>,
 }
 
 impl fmt::Display for Failed {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{:#}\n\n", self.error)?;
-        if self.recorded.is_empty() {
-            write!(
+        match &self.recorded {
+            None => write!(
                 f,
                 "resources may have been created for pod {} (the ledger could not be read back)",
                 self.pod
-            )
-        } else {
-            write!(
+            ),
+            Some(recorded) => write!(
                 f,
                 "resources recorded for pod {} (they may exist):\n{}",
                 self.pod,
-                listing(&self.recorded).trim_end()
-            )
+                listing(recorded).trim_end()
+            ),
         }
     }
 }
 
 impl std::error::Error for Failed {}
 
-/// Whether `up` failed in a way that `bp down` has to come before the next one.
-pub(crate) fn needs_down(error: &anyhow::Error) -> bool {
-    error.is::<Failed>() || error.is::<resume::DownFirst>()
+/// Every resource of pod `id` that is not destroyed. `None` if the ledger cannot be read.
+pub(crate) fn recorded(store: &Store, id: &str) -> Option<Vec<ResourceState>> {
+    store.resources(id).map(live).ok()
 }
 
 /// The ledger, remembering whether this run wrote anything to it.
@@ -142,11 +143,14 @@ pub(crate) fn up(
             None => {
                 bail!("file resources are copied from the main checkout, but {NO_MAIN_CHECKOUT}")
             }
-            Some(main) if pod::same_path(main, &wt.root) => bail!(
-                "{} is the main checkout: file resources are carried over from it into linked \
-                 worktrees, so there is nothing to carry over here; run `bp up` in a linked worktree",
-                wt.root.display()
-            ),
+            Some(main) if pod::same_path(main, &wt.root) => {
+                return Err(NotAWorktree(format!(
+                    "{} is the main checkout: file resources are carried over from it into linked \
+                     worktrees, so there is nothing to carry over here",
+                    wt.root.display()
+                ))
+                .into());
+            }
             Some(_) => {}
         }
     }
@@ -156,7 +160,11 @@ pub(crate) fn up(
 
     let existing = live(store.resources(&id)?);
     if !existing.is_empty() {
-        return resume::resume(store, wt, config, launcher, &id, &existing, &mut on_item);
+        let report = resume::resume(store, wt, config, launcher, &id, &existing, &mut on_item)?;
+        return Ok(Report {
+            resources: recorded(store, &id),
+            ..report
+        });
     }
     // Left when an earlier `down` could not remove the pod's state: no `destroy` needs it any more,
     // it may hold secrets, and it must not pass for the output of a command of this run.
@@ -202,18 +210,20 @@ pub(crate) fn up(
         Ok(()) => Ok(Report {
             outcome: Outcome::Created,
             pod: meta,
+            resources: recorded(store, &id),
             warnings,
         }),
         Err(error) if !journal.wrote => Err(error),
-        Err(error) => {
-            let recorded = store.resources(&id).map(live).unwrap_or_default();
-            Err(Failed {
+        Err(error) => match recorded(store, &id) {
+            // Not even the first intent was written: the next `up` finds nothing in its way.
+            Some(recorded) if recorded.is_empty() => Err(error),
+            recorded => Err(Failed {
                 error,
                 pod: id,
                 recorded,
             }
-            .into())
-        }
+            .into()),
+        },
     }
 }
 
@@ -332,15 +342,15 @@ fn provision(
     if config.service.is_empty() {
         return Ok(());
     }
-    let endpoint = start_supervisor(store, id, launcher, journal, on_item, warnings)?;
+    let supervisor = start_supervisor(store, id, launcher, journal, on_item, warnings)?;
     for spec in &config.service {
         let plan = services::plan(spec, &wt.root, vars, &pod_dir)?;
-        start_service(&endpoint, &plan, journal, on_item)?;
+        start_service(id, &supervisor, &plan, journal, on_item)?;
     }
     Ok(())
 }
 
-/// Starts and records a supervisor; its endpoint.
+/// Starts and records a supervisor; its record.
 pub(crate) fn start_supervisor(
     store: &Store,
     id: &str,
@@ -348,7 +358,7 @@ pub(crate) fn start_supervisor(
     journal: &mut Journal,
     on_item: &mut dyn FnMut(&Item),
     warnings: &mut Vec<String>,
-) -> Result<String> {
+) -> Result<supervisor::Record> {
     let started = Instant::now();
     let intent = supervisor::Record {
         endpoint: control::new_endpoint(id)?,
@@ -378,12 +388,13 @@ pub(crate) fn start_supervisor(
         detail: process_detail(sup.process),
         took: Some(started.elapsed()),
     });
-    Ok(sup.endpoint)
+    Ok(sup)
 }
 
-/// Starts a service under the supervisor at `endpoint` and records it.
+/// Starts a service under `supervisor` of pod `pod` and records it.
 pub(crate) fn start_service(
-    endpoint: &str,
+    pod: &str,
+    supervisor: &supervisor::Record,
     plan: &services::Plan,
     journal: &mut Journal,
     on_item: &mut dyn FnMut(&Item),
@@ -392,7 +403,7 @@ pub(crate) fn start_service(
     let name = &plan.start.name;
     let intent = serde_json::to_value(&plan.record)?;
     let record = step(journal, Kind::Service, name, intent, || {
-        let data = supervisor::request(endpoint, &Request::Start(plan.start.clone()))?;
+        let data = supervisor::ask(pod, supervisor, &Request::Start(plan.start.clone()))?;
         Ok(plan.record.started(serde_json::from_value(data)?))
     })
     .with_context(|| format!("service {name:?}"))?;
@@ -539,6 +550,7 @@ pub(crate) fn listing(resources: &[ResourceState]) -> String {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use crate::report::Code;
     use crate::test_support::{fail, git_ok, launcher, long_running, reap_pod, wait_for_log};
     use std::fs;
     use std::path::PathBuf;
@@ -763,6 +775,7 @@ pub(crate) mod tests {
         let statuses: Vec<_> = failed
             .recorded
             .iter()
+            .flatten()
             .map(|s| (s.name.as_str(), s.status))
             .collect();
         assert_eq!(
@@ -776,7 +789,7 @@ pub(crate) mod tests {
         );
         let message = format!("{err:#}");
         assert!(message.contains("boom"), "{message}");
-        assert!(needs_down(&err), "{message}");
+        assert_eq!(Code::of(&err), Code::Incomplete, "{message}");
         // Nothing was rolled back.
         assert!(r.linked.join(".env").exists());
 
@@ -791,7 +804,7 @@ pub(crate) mod tests {
         // The source is missing: the file is rejected while planning, before its intent.
         let text = "version = 1\n[[file]]\npath = '.env'\nmode = 'copy'\n";
         let err = run(&r, text).unwrap_err();
-        assert!(!needs_down(&err), "{err:#}");
+        assert_eq!(Code::of(&err), Code::Failed, "{err:#}");
         assert!(format!("{err:#}").contains("does not exist"), "{err:#}");
         assert!(resources(&r).is_empty());
     }
@@ -995,7 +1008,12 @@ pub(crate) mod tests {
         let _reaper = reap_pod(&r.store, &pod::pod_id(&r.linked));
         let err = result.unwrap_err();
         let failed = err.downcast_ref::<Failed>().expect("typed failure");
-        let statuses: Vec<_> = failed.recorded.iter().map(|s| (s.kind, s.status)).collect();
+        let statuses: Vec<_> = failed
+            .recorded
+            .iter()
+            .flatten()
+            .map(|s| (s.kind, s.status))
+            .collect();
         assert_eq!(
             statuses,
             [

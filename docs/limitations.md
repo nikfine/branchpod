@@ -22,7 +22,6 @@
 - **Only what `destroy` can undo is undone.** Without one, `down` says `nothing to undo`, whatever `create` made. If
   it fails, or needs output that was never captured, `down` keeps exiting with `3`, and `up` refuses at that path: for
   now the way out is a worktree at another path. There is no command yet that cleans up or forgets such a resource.
-  Messages that mention `bp gc` refer to one that does not exist yet.
 
 ## Services and commands
 

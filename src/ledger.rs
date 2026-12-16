@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail};
-use serde::{Deserialize, Serialize, Serializer};
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::fsutil;
@@ -115,34 +115,14 @@ impl fmt::Display for Status {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize)]
+/// Not `Serialize`: `--json` shows a part of it ([`crate::report::Resource`]).
+#[derive(Debug, Clone, PartialEq)]
 pub(crate) struct ResourceState {
     pub(crate) kind: Kind,
     pub(crate) name: String,
     pub(crate) status: Status,
-    #[serde(
-        skip_serializing_if = "Value::is_null",
-        serialize_with = "without_private_data"
-    )]
     pub(crate) data: Value,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) error: Option<String>,
-}
-
-/// Fields of a resource's data that stay in the ledger. The state is printed by `bp status --json`,
-/// and the hash of a short secret gives it away (`fingerprint`, in ledgers of `bp` 0.2); `boot` tells
-/// nobody else anything.
-pub(crate) const PRIVATE_DATA: [&str; 2] = ["fingerprint", "boot"];
-
-fn without_private_data<S: Serializer>(data: &Value, serializer: S) -> Result<S::Ok, S::Error> {
-    match data {
-        Value::Object(fields) => serializer.collect_map(
-            fields
-                .iter()
-                .filter(|(name, _)| !PRIVATE_DATA.contains(&name.as_str())),
-        ),
-        _ => data.serialize(serializer),
-    }
 }
 
 pub(crate) struct Ledger {
@@ -473,23 +453,6 @@ mod tests {
         )
         .unwrap();
         assert!(read(&path).is_err());
-    }
-
-    #[test]
-    fn a_fingerprint_is_kept_but_not_shown() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("ledger.jsonl");
-        let mut ledger = Ledger::open(&path).unwrap();
-        ledger.record(Kind::File, ".env", Event::intent()).unwrap();
-        let data = json!({"path": "/wt/.env", "boot": "b", "fingerprint": {"size": 3}});
-        let created = Event::Created { data: data.clone() };
-        ledger.record(Kind::File, ".env", created).unwrap();
-        drop(ledger);
-
-        let s = state(&read(&path).unwrap());
-        assert_eq!(s[0].data, data);
-        let shown = serde_json::to_value(&s[0]).unwrap();
-        assert_eq!(shown["data"], json!({"path": "/wt/.env"}));
     }
 
     #[cfg(unix)]

@@ -197,8 +197,8 @@ impl Registry {
                     std::thread::sleep(Duration::from_millis(20));
                 }
                 Err(TryLockError::WouldBlock) => bail!(
-                    "the port registry is locked by another bp process ({} for {}s); \
-                     if no bp is running, the lock is held by a hung process",
+                    "the port registry is locked by another branchpod process ({} for {}s); \
+                     if no branchpod is running, the lock is held by a hung process",
                     self.lock.display(),
                     self.lock_timeout.as_secs_f32()
                 ),
@@ -250,7 +250,7 @@ impl Registry {
         // Not `eprintln!`, which panics if stderr cannot be written to.
         let _ = writeln!(
             std::io::stderr(),
-            "bp: warning: {} was damaged ({error}); moved to {} and starting with an empty registry",
+            "branchpod: warning: {} was damaged ({error}); moved to {} and starting with an empty registry",
             self.file.display(),
             aside.display()
         );
@@ -473,7 +473,7 @@ mod tests {
         };
         let started = Instant::now();
         let err = reg.list().unwrap_err();
-        assert!(format!("{err:#}").contains("locked by another bp"));
+        assert!(format!("{err:#}").contains("locked by another branchpod"));
         assert!(started.elapsed() >= Duration::from_millis(100));
         drop(holder);
         assert!(reg.list().is_ok());

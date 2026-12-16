@@ -5,13 +5,14 @@ and `logs` refuse a directory inside a worktree that has a pod, with code `1`.
 
 | Command | What it does | Exit codes |
 |---|---|---|
-| `branchpod up [PATH]` | Creates what the config describes. A pod that is there already is brought up again, see [Up again](#up-again). | `0` the pod is up, `1` failed or refused |
+| `branchpod up [PATH] [--json]` | Creates what the config describes. A pod that is there already is brought up again, see [Up again](#up-again). | `0` the pod is up, `1` failed or refused |
 | `branchpod status [PATH] [--json]` | Shows what is recorded for the pod and whether it still runs, see [Status](#status). Only looks. | `0` healthy, or there is no pod; `4` degraded; `5` busy; `1` failed, for example without a path outside a git worktree |
-| `branchpod down [PATH]` | Tears down everything recorded, in reverse order. | `0` nothing is left, or there is no pod (see below); `3` something is left: fix the cause and run it again; `1` could not run |
+| `branchpod down [PATH] [--json]` | Tears down everything recorded, in reverse order. | `0` nothing is left, or there is no pod (see below); `3` something is left: fix the cause and run it again; `1` could not run |
 | `branchpod logs [SERVICE [PATH]] [-f] [-n N]` | Prints the output of a service: the last 200 lines, `-n N` or `-n all`. `-f` follows it until the service is gone. The name may be left out, see [Logs without a name](#logs-without-a-name). | `0`; `1` no such pod, service or log, several services and no name, or failed |
 | `branchpod config [PATH] [--json]` | Prints the effective configuration. Does not render or check variables. Creates nothing. | `0`; `1` no configuration, or it is invalid |
 
-A usage error exits with `2`.
+A usage error exits with `2`. Exit codes are the same with and without `--json`, see [JSON](#json). No command asks for
+input or starts a pager, and `up` and `down` can be repeated.
 
 **`down` with code `0` is not proof that something was torn down.** It prints `clean` when it did, and
 `no pod for ...` when it found none: the path is wrong, `BRANCHPOD_HOME` is another one, the worktree was moved, or
@@ -28,10 +29,11 @@ new worktree at the same path: what is there now is left alone.
 `up`, `up again` or `already up`.
 
 When `up` fails before creating anything, there is nothing to clean up. When it fails midway, what was created
-stays, and the message lists it. Either way the message ends with what to run once the cause is fixed: `up`, or `down`
-and then `up` if something was left.
+stays, and the message lists it. Either way the message ends with what to do next: mostly to run `up` once the cause is
+fixed, or `down` and then `up` if something was left.
 
-One `up` or `down` runs at a time for a pod. A second one says whom it waits for, and waits without a limit.
+One `up` or `down` runs at a time for a pod. A second one says whom it waits for, and waits without a limit. So do both
+when the supervisor of the pod has not answered for 10 seconds, which it may need to stop a service.
 
 ## Logs without a name
 
@@ -73,13 +75,14 @@ The message says what to do.
 For a service that does not run, the last 10 lines of its log are shown (at most 4 KB), whatever they are: a service
 may have printed secrets, and nothing is masked. The supervisor gets 3 seconds to answer.
 
-`--json` prints one document:
+`--json` prints one document, see also [JSON](#json):
 
 | Field | |
 |---|---|
 | `schema` | `1` |
-| `pod` | Id and paths; `null` when there is no pod. `unfinished` is `up` or `down` when that command has not finished: it failed, was interrupted, or is at work. |
-| `resources[]` | `kind`, `name`, and from the record `status`, `data`, `error`. |
+| `path` | The path that was looked up. |
+| `pod` | `id`, `worktree`, `main_checkout` (if there is one); `null` when there is no pod. `unfinished` is `up` or `down` when that command has not finished: it failed, was interrupted, or is at work; `other` if a later version wrote something else. |
+| `resources[]` | `kind`, `name`, `status`, `data`, `error`, see [Resources](#resources). Destroyed ones may be there, too. |
 | `resources[].runtime` | Only of the supervisor and the services. `state`, see below; `exit` (`{"code": 1}` or `{"signal": 9}`) and `exited_at_ms` (since 1970, UTC) of a service that exited; `error`; `log` of a service that does not run. |
 | `resources[].runtime.log` | `path`; `tail`, its last lines; `truncated`, there are more; `lossy`, some bytes were not UTF-8 and were replaced; `error`. |
 | `health` | `state` as above, `problems[]` (what is not as it should be; may be empty when `pod.unfinished` is all), `hint`. `null` when there is no pod. |
@@ -93,6 +96,122 @@ may have printed secrets, and nothing is masked. The supervisor gets 3 seconds t
 | `gone` | It does not run, and how it ended is not known. |
 | `not_started` | No process was started, or that was not recorded. |
 | `unknown` | The record cannot be read. |
+
+## JSON
+
+With `--json`, `up`, `down`, `status` and `config` print one document on stdout, at the end. Everything else is on
+stderr: errors and notices as without `--json`, and for `up` and `down` also the text that is on stdout otherwise.
+`logs` has no `--json`: its stdout is what the service wrote. Nor is there a document for a usage error (exit code
+`2`), or if `branchpod` is killed: then ask `status`.
+
+`schema` is `1`. It changes when a field is removed or means something else. New fields, and new values of `code`,
+`outcome`, `state` and the like, can come without that: ignore what you do not know, and take an unknown `code` for
+`failed`. A pod is identified by `pod.id`, which depends only on the path of its worktree, and a resource by `kind` and
+`name` within its pod.
+
+`up`:
+
+```json
+{
+  "schema": 1,
+  "outcome": "created",
+  "pod": { "id": "feature-x-1a2b3c4d", "worktree": "/work/feature-x", "main_checkout": "/work/main" },
+  "resources": [
+    { "kind": "port", "name": "web", "status": "live", "data": { "port": 8003 } },
+    { "kind": "command", "name": "app", "status": "live", "data": { "stdout": "0123456789ab" } }
+  ],
+  "warnings": []
+}
+```
+
+`outcome` is `created`, `restarted` (services had to be started again) or `already_up`.
+
+`down`:
+
+```json
+{
+  "schema": 1,
+  "outcome": "left",
+  "path": "/work/feature-x",
+  "pod": { "id": "feature-x-1a2b3c4d", "worktree": "/work/feature-x", "main_checkout": "/work/main" },
+  "resources": [
+    { "kind": "service", "name": "vite", "outcome": "destroyed" },
+    { "kind": "command", "name": "version", "outcome": "nothing_to_undo" },
+    { "kind": "file", "name": "vendor", "outcome": "left", "error": "in use by editor (pid 4242); ..." }
+  ],
+  "hint": "fix the cause and run it again: branchpod down '/work/feature-x'"
+}
+```
+
+| `outcome` | Exit code | |
+|---|---|---|
+| `clean` | `0` | Nothing is left. |
+| `no_pod` | `0` | There was none for `path`: `pod` is `null`, `resources` is empty. Is the path right? |
+| `left` | `3` | Something is left; `hint` says what to run. If `state_error` is there, the pod's own records could not be removed, and there may be no resource that is `left`. |
+
+A command whose [`destroy`](config.md#command) needs the output of a `create` that failed stays `left`, however often
+`down` is run, and `up` stays refused. The `error` of the resource says so: remove by hand what exists, and use a
+worktree at another path.
+
+### Errors
+
+A command that could not do its work (exit code `1`) has an `error`, and no `outcome`:
+
+```json
+{
+  "schema": 1,
+  "error": { "code": "not_a_worktree", "message": "/work/nothing is not a directory" }
+}
+```
+
+`up` adds `pod`, `resources` and `error.hint` once it knows the worktree. These are the resources that are recorded
+now: they exist, or may exist partially. `null` means that the records cannot be read.
+
+```json
+{
+  "schema": 1,
+  "pod": { "id": "feature-x-1a2b3c4d", "worktree": "/work/feature-x", "main_checkout": "/work/main" },
+  "resources": [
+    { "kind": "port", "name": "web", "status": "live", "data": { "port": 8003 } },
+    { "kind": "command", "name": "app", "status": "failed", "data": {}, "error": "docker exited with ..." }
+  ],
+  "error": {
+    "code": "incomplete",
+    "message": "command \"app\": docker exited with ...",
+    "hint": "fix the cause and take the pod down: branchpod down '/work/feature-x'\nand then run it again: branchpod up '/work/feature-x'"
+  }
+}
+```
+
+`hint` is for reading: what to do, one step per line, with the command at the end if there is one to run. `code` says
+what to do next:
+
+| `code` | What to do |
+|---|---|
+| `not_a_worktree` | Pass another path: this one is not in a git worktree, not the root of one where that is needed, holds a variable that was not expanded, or is the main checkout, where `up` has no use for file rules. |
+| `no_config` | Nothing: the project does not use `branchpod`. |
+| `config_invalid` | Correct the configuration. The message names the file. |
+| `down_first` | `up` refused, and created and destroyed nothing. Run `down`, then `up`. `down` deletes edited copies: look at them first. If the supervisor hangs, `down` would wait for it: `hint` then starts with the process to end. |
+| `incomplete` | `up` stopped midway. Fix the cause, then run `down`, then `up`. If `down` says that it cannot finish the pod, see [`left`](#json). |
+| `failed` | Anything else: read the message. Nothing has to be taken down first. |
+
+A busy pod is no error: `up` and `down` wait, and `status` says `busy`.
+
+### Resources
+
+`status` of a resource is what is recorded: `pending` (begun, and not known to have been finished), `live`, `failed` or
+`destroyed`. `data` has what a caller can use of the record. It can be empty, as for a command that failed, and is missing if there
+is no record or it cannot be read:
+
+| `kind` | `data` |
+|---|---|
+| `port` | `port` |
+| `file` | `path`; `type`: `file`, `dir` or `link` |
+| `command` | `stdout`, what `create` printed, or `file`, where that is with `output = "file"` |
+| `service` | `log`, the path of its log; `process.pid` |
+| `supervisor` | `process.pid` |
+
+`stdout` is shown as it is, also if it is a secret. Use [`output = "file"`](config.md#command) for those.
 
 ## State
 

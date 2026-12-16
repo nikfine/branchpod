@@ -133,7 +133,7 @@ pub(crate) fn remove_outputs(pod_dir: &Path) -> Result<()> {
     match fsutil::retry(|| fs::remove_dir_all(&dir)) {
         Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e).with_context(|| {
             format!(
-                "cannot remove the command output of an earlier `bp up` in {}",
+                "cannot remove the command output of an earlier `branchpod up` in {}",
                 dir.display()
             )
         }),
@@ -284,7 +284,7 @@ pub(crate) fn create(plan: &Plan) -> Result<Output> {
 }
 
 /// The command succeeded, so the resource may exist although creation is reported as failed.
-const MAY_EXIST: &str = "the resource may have been created; `bp gc` finds it by label";
+const MAY_EXIST: &str = "the resource may have been created; look for it and remove it by hand";
 
 fn create_inner(plan: &Plan) -> Result<Output> {
     if let Some(file) = &plan.record.file {
@@ -349,6 +349,11 @@ fn is_blank(bytes: &[u8]) -> bool {
     std::str::from_utf8(bytes).is_ok_and(|text| trim(text).is_empty())
 }
 
+message_error!(
+    /// `destroy` cannot ever be run, however often `bp down` is.
+    NeverCaptured
+);
+
 /// Runs the recorded `destroy` in `cwd`: the worktree root while it exists, otherwise any
 /// directory of `bp`'s own. Returns `false` for a resource without a `destroy` command: as far as `bp`
 /// knows, there is nothing to undo.
@@ -358,10 +363,12 @@ fn is_blank(bytes: &[u8]) -> bool {
 pub(crate) fn destroy(record: &Record, cwd: &Path) -> Result<bool> {
     let Some(argv) = &record.destroy else {
         if let Some(argv) = &record.destroy_unresolved {
-            bail!(
+            return Err(NeverCaptured(format!(
                 "cannot run destroy {argv:?}: the output it needs was never captured or could \
-                 not be used; the resource may still exist, `bp gc` finds it by label"
-            );
+                 not be used; if the resource exists, remove it by hand; `branchpod down` cannot \
+                 finish this pod, so use a worktree at another path"
+            ))
+            .into());
         }
         return Ok(false);
     };
@@ -1077,7 +1084,9 @@ mod tests {
         };
         let err = format!("{:#}", destroy(&unresolved, dir.path()).unwrap_err());
         assert!(
-            err.contains("never captured") && err.contains("bp gc"),
+            err.contains("never captured")
+                && err.contains("by hand")
+                && err.ends_with("use a worktree at another path"),
             "{err}"
         );
     }

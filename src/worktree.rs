@@ -6,6 +6,15 @@ use std::process::Command;
 
 use anyhow::{Context, Result, bail};
 
+message_error!(
+    /// The path that was passed is not one of a worktree, or not its root where that is asked for.
+    NotAWorktree
+);
+message_error!(
+    /// Git ran, and did not do it.
+    GitFailed
+);
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Worktree {
     /// Top-level directory of the worktree.
@@ -26,7 +35,8 @@ impl Worktree {
             None => std::env::current_dir().context("cannot determine the current directory")?,
         };
         if !start.is_dir() {
-            bail!("{} is not a directory", start.display());
+            let start = start.display();
+            return Err(NotAWorktree(format!("{start} is not a directory")).into());
         }
 
         let out = git(
@@ -38,7 +48,14 @@ impl Worktree {
                 "--git-common-dir",
             ],
         )
-        .with_context(|| format!("{} is not inside a git worktree", start.display()))?;
+        .map_err(|e| match e.is::<GitFailed>() {
+            true => e.context(NotAWorktree(format!(
+                "{} is not inside a git worktree",
+                start.display()
+            ))),
+            // Git could not even be asked.
+            false => e,
+        })?;
         let mut lines = out.lines();
         let (Some(top), Some(common)) = (lines.next(), lines.next()) else {
             bail!("unexpected output from `git rev-parse`: {out:?}");
@@ -120,10 +137,11 @@ impl Worktree {
 pub(crate) fn reject_placeholder(arg: &OsStr) -> Result<()> {
     let text = arg.to_string_lossy();
     if let Some(name) = unexpanded_variable(&text) {
-        bail!(
+        return Err(NotAWorktree(format!(
             "{text:?} looks like an unexpanded variable ({name}); \
-             the caller should expand it before invoking bp"
-        );
+             the caller should expand it before invoking branchpod"
+        ))
+        .into());
     }
     Ok(())
 }
@@ -214,7 +232,8 @@ fn run_git(mut command: Command, cwd: &Path, args: &[&str]) -> Result<String> {
         .context("cannot run git (is it installed and on PATH?)")?;
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
-        bail!("git {} failed: {}", args.join(" "), stderr.trim());
+        let text = format!("git {} failed: {}", args.join(" "), stderr.trim());
+        return Err(GitFailed(text).into());
     }
     String::from_utf8(output.stdout).context("git printed non-UTF-8 output")
 }

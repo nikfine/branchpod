@@ -47,12 +47,12 @@ pub(crate) fn error(path: &Path, e: io::Error) -> anyhow::Error {
     if holders.is_empty() {
         anyhow::anyhow!(
             "in use by another process, or access is denied ({e}); \
-             close what holds it and run `bp down` again"
+             close what holds it and run `branchpod down` again"
         )
     } else {
         let names: Vec<String> = holders.iter().map(ToString::to_string).collect();
         anyhow::anyhow!(
-            "in use by {}; close it and run `bp down` again",
+            "in use by {}; close it and run `branchpod down` again",
             names.join(", ")
         )
     }

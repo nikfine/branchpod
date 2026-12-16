@@ -32,6 +32,19 @@ pub(crate) struct Step {
     pub(crate) nothing_to_undo: bool,
     /// `None` when the resource is gone.
     pub(crate) error: Option<String>,
+    /// Left for good: another `bp down` cannot do better.
+    pub(crate) stuck: bool,
+}
+
+impl Step {
+    /// The name in `--json`; the text output has spaces in it.
+    pub(crate) fn outcome(&self) -> &'static str {
+        match (&self.error, self.nothing_to_undo) {
+            (Some(_), _) => "left",
+            (None, false) => "destroyed",
+            (None, true) => "nothing_to_undo",
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -77,10 +90,14 @@ pub(crate) fn teardown(store: &Store, meta: &PodMeta) -> Result<Report> {
         for i in todo {
             let r = &resources[i];
             let supervisor = supervisor.as_ref();
-            let (undone, mut error) =
+            let (undone, mut error, stuck) =
                 match destroy(store, meta, r, supervisor, replaced, &mut ledger) {
-                    Ok(undone) => (undone, None),
-                    Err(e) => (true, Some(format!("{e:#}"))),
+                    Ok(undone) => (undone, None, false),
+                    Err(e) => (
+                        true,
+                        Some(format!("{e:#}")),
+                        e.is::<commands::NeverCaptured>(),
+                    ),
                 };
             let event = match &error {
                 None => Event::Destroyed,
@@ -99,6 +116,7 @@ pub(crate) fn teardown(store: &Store, meta: &PodMeta) -> Result<Report> {
                 name: r.name.clone(),
                 nothing_to_undo: !undone,
                 error,
+                stuck,
             });
         }
     }
@@ -150,10 +168,10 @@ fn destroy(
     match r.kind {
         Kind::Service => {
             let record: services::Record = data(r)?;
-            stop_service(supervisor, &r.name, &record)
+            stop_service(&meta.id, supervisor, &r.name, &record)
                 .with_context(|| format!("service {:?}", r.name))?;
         }
-        Kind::Supervisor => stop_supervisor(&data(r)?)?,
+        Kind::Supervisor => stop_supervisor(&meta.id, &data(r)?)?,
         Kind::File => {
             let record: files::Record = data(r)?;
             if replaced {
@@ -183,6 +201,7 @@ fn destroy(
 /// stopped by its recorded leader instead; a service never reported as started had its pid known
 /// only to that supervisor.
 pub(crate) fn stop_service(
+    pod: &str,
     supervisor: Option<&supervisor::Record>,
     name: &str,
     record: &services::Record,
@@ -191,7 +210,7 @@ pub(crate) fn stop_service(
         let stop = Request::Stop {
             name: name.to_owned(),
         };
-        match supervisor::request(&sup.endpoint, &stop) {
+        match supervisor::ask(pod, sup, &stop) {
             Ok(_) => {}
             Err(e) if is_gone(sup, &e) => {}
             Err(e) => return Err(e),
@@ -223,8 +242,8 @@ fn is_gone(supervisor: &supervisor::Record, error: &anyhow::Error) -> bool {
 
 /// Shuts the supervisor down (it stops whatever still runs) and waits for it to exit; kills it if
 /// it does not answer or does not exit.
-fn stop_supervisor(record: &supervisor::Record) -> Result<()> {
-    let answered = match supervisor::request(&record.endpoint, &Request::Shutdown) {
+fn stop_supervisor(pod: &str, record: &supervisor::Record) -> Result<()> {
+    let answered = match supervisor::ask(pod, record, &Request::Shutdown) {
         Ok(_) => true,
         Err(e) if is_gone(record, &e) => false,
         Err(e) => return Err(e),

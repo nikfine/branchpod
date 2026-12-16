@@ -208,7 +208,11 @@ impl Output {
 
     fn say(&self, text: &str) {
         // Not `eprintln!`, which panics if stderr cannot be written to.
-        let _ = writeln!(io::stderr(), "bp supervise: {}: {text}", self.log.display());
+        let _ = writeln!(
+            io::stderr(),
+            "branchpod supervise: {}: {text}",
+            self.log.display()
+        );
     }
 }
 

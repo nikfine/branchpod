@@ -148,11 +148,12 @@ fn a_failure_shows_the_worktree_what_was_done_and_how_to_run_it_again() {
         assert_eq!(stdout.contains("  port       web "), lines == 2, "{stdout}");
         let quote = if cfg!(windows) { '"' } else { '\'' };
         let path = format!("{quote}{path}{quote}");
-        let down = format!("\nbp: take the pod down first: branchpod down {path}\n");
+        let down =
+            format!("\nbranchpod: fix the cause and take the pod down: branchpod down {path}\n");
         let again = if lines == 2 {
-            format!("{down}bp: and then run it again: branchpod up {path}\n")
+            format!("{down}branchpod: and then run it again: branchpod up {path}\n")
         } else {
-            format!("\nbp: fix the cause and run it again: branchpod up {path}\n")
+            format!("\nbranchpod: fix the cause and run it again: branchpod up {path}\n")
         };
         assert!(stderr.contains(cause), "{stderr}");
         assert!(stderr.ends_with(&again), "{stderr}");
@@ -161,10 +162,14 @@ fn a_failure_shows_the_worktree_what_was_done_and_how_to_run_it_again() {
             lines - 1,
             "{stderr}"
         );
-        // As the advice says: what is left refuses another `up`, with the same advice.
+        // As the advice says: what is left refuses another `up`, whatever its cause.
         if lines == 2 {
             let (_, stderr) = texts(&s.up().output().unwrap());
             assert!(stderr.contains("already has resources"), "{stderr}");
+            let again = again.replace(
+                "fix the cause and take the pod down:",
+                "take the pod down first:",
+            );
             assert!(stderr.ends_with(&again), "{stderr}");
         }
     }

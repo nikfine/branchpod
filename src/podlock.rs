@@ -58,7 +58,7 @@ pub(crate) struct Holder {
 
 impl fmt::Display for Holder {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "bp {} (pid {}", self.command, self.pid)?;
+        write!(f, "branchpod {} (pid {}", self.command, self.pid)?;
         if let Some(secs) = now().checked_sub(self.since) {
             write!(f, ", running for {secs}s")?;
         }
@@ -208,7 +208,7 @@ impl Store {
             // Not `eprintln!`, which panics if stderr cannot be written to.
             let _ = writeln!(
                 std::io::stderr(),
-                "bp: warning: cannot write {}: {e}",
+                "branchpod: warning: cannot write {}: {e}",
                 lock.holder.display()
             );
         }
@@ -336,7 +336,10 @@ mod tests {
             since: now() - 5,
         };
         let text = holder.to_string();
-        assert!(text.starts_with("bp up (pid 4242, running for "), "{text}");
+        assert!(
+            text.starts_with("branchpod up (pid 4242, running for "),
+            "{text}"
+        );
     }
 
     // Cross-process tests: the test binary re-runs itself as a lock holder (the ignored test

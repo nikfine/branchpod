@@ -20,7 +20,7 @@ use crate::logs::read::Snapshot;
 use crate::pod::{PodMeta, Unfinished};
 use crate::proc::{self, ProcId};
 use crate::supervisor::{self, Exit, ServiceStatus};
-use crate::{down, services, up};
+use crate::{down, report, services, up};
 
 /// How long the supervisor gets to answer. Whoever asks for the status wants to know that it hangs.
 const ANSWER_WAIT: Duration = Duration::from_secs(3);
@@ -68,7 +68,7 @@ impl State {
 /// A resource as the ledger records it and, if it is a process, as it is.
 #[derive(Debug, Serialize)]
 pub(crate) struct View {
-    #[serde(flatten)]
+    #[serde(flatten, serialize_with = "report::resource")]
     resource: ResourceState,
     #[serde(skip_serializing_if = "Option::is_none")]
     runtime: Option<Runtime>,
@@ -103,6 +103,7 @@ impl From<State> for Runtime {
 
 #[derive(Debug, PartialEq, Serialize)]
 struct Log {
+    #[serde(serialize_with = "report::lossy")]
     path: PathBuf,
     /// The last lines.
     tail: Vec<String>,
@@ -410,9 +411,9 @@ fn up_hint(pod: &PodMeta) -> String {
 fn down_hint(pod: &PodMeta, hang: Option<String>) -> String {
     let path = up::quote(&pod.worktree);
     let (reason, again) = match pod.unfinished {
-        Some(Unfinished::Up) => ("`bp up` did not finish; ", ""),
-        Some(Unfinished::Down) => ("`bp down` did not finish; ", " again"),
-        Some(Unfinished::Other) => ("another `bp` command did not finish; ", ""),
+        Some(Unfinished::Up) => ("`branchpod up` did not finish; ", ""),
+        Some(Unfinished::Down) => ("`branchpod down` did not finish; ", " again"),
+        Some(Unfinished::Other) => ("another `branchpod` command did not finish; ", ""),
         None => ("", ""),
     };
     let steps = format!("run `branchpod down {path}`{again}, then `branchpod up {path}`");
@@ -425,7 +426,8 @@ fn down_hint(pod: &PodMeta, hang: Option<String>) -> String {
 /// The same for a pod that `work` is at.
 fn busy_hint(work: &str, pod: &PodMeta, hang: Option<String>) -> String {
     let path = up::quote(&pod.worktree);
-    let wait = format!("{work} is at work; wait for it to end, then run `bp status {path}` again");
+    let wait =
+        format!("{work} is at work; wait for it to end, then run `branchpod status {path}` again");
     match hang {
         // It may be the very thing that is waited for.
         Some(hang) => format!("{wait}; {hang}"),
@@ -769,12 +771,12 @@ mod tests {
     fn a_pod_that_is_worked_on_is_busy_whatever_it_looks_like() {
         for status in [Status::Live, Status::Pending, Status::Failed] {
             let report = look_at(vec![Some(vec![port(status)])], |_| {
-                Some("bp down (pid 5)".into())
+                Some("branchpod down (pid 5)".into())
             })
             .unwrap();
             assert_eq!(report.health.state, Health::Busy);
             let hint = report.health.hint.unwrap();
-            assert!(hint.contains("bp down (pid 5)"), "{hint}");
+            assert!(hint.contains("branchpod down (pid 5)"), "{hint}");
         }
     }
 
@@ -845,9 +847,9 @@ mod tests {
             let health = look(&|| pod.clone(), None);
             assert_eq!(health.state, Health::Degraded);
             let hint = health.hint.unwrap();
-            let name = format!("`bp {unfinished:?}` did not finish").to_lowercase();
+            let name = format!("`branchpod {unfinished:?}` did not finish").to_lowercase();
             assert!(hint.starts_with(&name), "{hint}");
-            assert_eq!(look(&|| pod.clone(), Some("bp")).state, Health::Busy);
+            assert_eq!(look(&|| pod.clone(), Some("branchpod")).state, Health::Busy);
             // It finishes while it is looked at.
             let first = RefCell::new(Some(pod.clone()));
             let read = || first.take().unwrap_or(recorded(vec![port(Status::Live)]));
@@ -881,13 +883,13 @@ mod tests {
         assert!(text.contains("end process 7, then run"), "{text}");
         assert!(text.ends_with(&steps), "{text}");
 
-        let text = busy_hint("bp down (pid 5)", &meta(None), None);
+        let text = busy_hint("branchpod down (pid 5)", &meta(None), None);
         assert!(
-            text.ends_with(&format!("run `bp status {path}` again")),
+            text.ends_with(&format!("run `branchpod status {path}` again")),
             "{text}"
         );
-        let text = busy_hint("bp down (pid 5)", &meta(None), hang);
-        assert!(text.starts_with("bp down (pid 5)"), "{text}");
+        let text = busy_hint("branchpod down (pid 5)", &meta(None), hang);
+        assert!(text.starts_with("branchpod down (pid 5)"), "{text}");
         assert!(text.ends_with("end process 7"), "{text}");
     }
 

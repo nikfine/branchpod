@@ -119,7 +119,7 @@ fn plan_inner(spec: &FileSpec, main: &Path, root: &Path, vars: &Vars) -> Result<
     let created_dirs = missing_parents(root, &path)?;
     match fs::symlink_metadata(&path) {
         Ok(_) => bail!(
-            "{} already exists; bp does not overwrite what it did not create",
+            "{} already exists; branchpod does not overwrite what it did not create",
             path.display()
         ),
         Err(e) if e.kind() == io::ErrorKind::NotFound => {}
@@ -767,7 +767,7 @@ fn remove_entry(
     }
     if !matches {
         bail!(
-            "left in place: it is no longer the {} bp created",
+            "left in place: it is no longer the {} branchpod created",
             match expected {
                 EntryType::Link => "link",
                 EntryType::File => "file",
@@ -813,7 +813,7 @@ fn remove_trash(trash: &Path) -> Result<()> {
     match fs::symlink_metadata(trash) {
         Ok(meta) if meta.is_dir() => {}
         Ok(_) => bail!(
-            "left in place: {} is not the directory bp moved there",
+            "left in place: {} is not the directory branchpod moved there",
             trash.display()
         ),
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
@@ -898,7 +898,7 @@ fn parents_are_real_dirs(root: &Path, path: &Path) -> Result<bool> {
         match fs::symlink_metadata(&dir) {
             Ok(meta) if meta.is_dir() => {}
             Ok(_) => bail!(
-                "left in place: {} is no longer a directory bp can safely descend into",
+                "left in place: {} is no longer a directory branchpod can safely descend into",
                 dir.display()
             ),
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),

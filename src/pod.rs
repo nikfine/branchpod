@@ -125,7 +125,7 @@ fn resolve_home(
         _ => default()?,
     };
     std::path::absolute(&home)
-        .with_context(|| format!("cannot resolve the bp home {}", home.display()))
+        .with_context(|| format!("cannot resolve the branchpod home {}", home.display()))
 }
 
 impl Store {

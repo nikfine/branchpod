@@ -22,6 +22,15 @@ pub(crate) const PROJECT_FILE: &str = "branchpod.toml";
 pub(crate) const LOCAL_FILE: &str = "branchpod.local.toml";
 pub(crate) const SCHEMA_VERSION: u32 = 1;
 
+message_error!(
+    /// There is none at all: the project does not use `bp`.
+    Missing
+);
+message_error!(
+    /// It was read, and has to be corrected.
+    Invalid
+);
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Config {
@@ -214,31 +223,35 @@ impl Config {
             (None, Some((local_path, local))) => {
                 // Without this check the error would be serde's bare "missing field `version`".
                 if !local.contains_key("version") {
-                    bail!(
+                    return Err(Invalid(format!(
                         "{} is the whole configuration here (there is no {PROJECT_FILE} in {}), \
                          so it must set `version = {SCHEMA_VERSION}`",
                         local_path.display(),
                         worktree.display()
-                    );
+                    ))
+                    .into());
                 }
                 (local, local_path.display().to_string())
             }
-            (None, None) => match &local_path {
-                Some(local_path) => bail!(
-                    "no configuration: neither {} nor {} exists",
-                    project_path.display(),
-                    local_path.display()
-                ),
-                None => bail!(
-                    "no {PROJECT_FILE} in {} (there is no main checkout to read {LOCAL_FILE} \
-                     from: a bare repository or a separate git dir)",
-                    worktree.display()
-                ),
-            },
+            (None, None) => {
+                let text = match &local_path {
+                    Some(local_path) => format!(
+                        "no configuration: neither {} nor {} exists",
+                        project_path.display(),
+                        local_path.display()
+                    ),
+                    None => format!(
+                        "no {PROJECT_FILE} in {} (there is no main checkout to read {LOCAL_FILE} \
+                         from: a bare repository or a separate git dir)",
+                        worktree.display()
+                    ),
+                };
+                return Err(Missing(text).into());
+            }
         };
 
         // The config may come from another directory than the worktree, so every error names it.
-        let invalid = || format!("invalid configuration in {source}");
+        let invalid = || Invalid(format!("invalid configuration in {source}"));
         Config::from_table(value).with_context(invalid)
     }
 
@@ -374,11 +387,15 @@ fn read_table(path: &Path) -> Result<Option<toml::Table>> {
     let text = match fs::read_to_string(path) {
         Ok(text) => text,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        // Not UTF-8, as Windows PowerShell writes it.
+        Err(e) if e.kind() == std::io::ErrorKind::InvalidData => {
+            return Err(e).with_context(|| Invalid(format!("cannot read {}", path.display())));
+        }
         Err(e) => return Err(e).with_context(|| format!("cannot read {}", path.display())),
     };
     let table = text
         .parse::<toml::Table>()
-        .with_context(|| format!("cannot parse {}", path.display()))?;
+        .with_context(|| Invalid(format!("cannot parse {}", path.display())))?;
     Ok(Some(table))
 }
 

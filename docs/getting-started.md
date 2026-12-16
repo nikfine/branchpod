@@ -1,7 +1,7 @@
 # Getting started
 
-Install `branchpod` first: see the [README](../README.md#installation). The command is `branchpod`. Messages and
-the design document call it `bp`.
+Install `branchpod` first: see the [README](../README.md#installation). The command is `branchpod`;
+the design document calls it `bp`.
 
 It does not create worktrees: use git, an IDE or any other tool for that, and have it call `up` and `down`.
 Containers, dev servers and file sync are plain commands in the config; `branchpod` knows none of these tools by
