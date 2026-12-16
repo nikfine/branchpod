@@ -30,6 +30,8 @@ pub(crate) struct DownFirst {
     pub(crate) reason: String,
     /// The resources that are recorded, for the text.
     pub(crate) listing: Option<String>,
+    /// All that is wrong is that the config is another one: the pod may well be in use.
+    pub(crate) config_changed: bool,
 }
 
 impl fmt::Display for DownFirst {
@@ -112,12 +114,25 @@ pub(crate) fn resume(
         Ok(plan) => plan,
         Err(e) => {
             let refusal: DownFirst = e.downcast()?;
+            if refusal.config_changed {
+                // The cause alone: what the pod has is no part of it.
+                return Err(DownFirst {
+                    reason: format!(
+                        "the config has changed since pod {} was created; the new one takes effect \
+                         after `down` and `up`",
+                        meta.id
+                    ),
+                    ..refusal
+                }
+                .into());
+            }
             return Err(DownFirst {
                 reason: format!(
                     "pod {} already has resources recorded, and {}",
                     meta.id, refusal.reason
                 ),
                 listing: Some(up::listing(resources).trim_end().to_owned()),
+                ..refusal
             }
             .into());
         }
@@ -164,7 +179,11 @@ fn plan(
     }
     same_worktree(meta, wt)?;
     if meta.config_hash.as_ref() != Some(&config.hash) {
-        return Err(down_first("the config has changed since `branchpod up`"));
+        return Err(DownFirst {
+            config_changed: true,
+            ..DownFirst::default()
+        }
+        .into());
     }
     for r in resources {
         // Services and their supervisor can be started again, whatever came of them.
@@ -730,8 +749,9 @@ mod tests {
             let err = run(&r, config).unwrap_err();
             assert_eq!(Code::of(&err), Code::DownFirst, "{reason}: {err:#}");
             let err = format!("{err:#}");
+            let changed = reason == "the config has changed";
             assert!(
-                err.contains("already has resources recorded") && err.contains(reason),
+                err.contains("already has resources recorded") != changed && err.contains(reason),
                 "{reason}: {err}"
             );
             assert_eq!(starts(&r), started, "{reason}");

@@ -509,7 +509,8 @@ that deletes copied directories with what was changed in them, and the data of c
 
 - **What is resumed.** A pod that `up` finished, in the worktree it was created for (see "The mark"), from the
   config as it is now. Otherwise `up` refuses with `already has resources recorded` and the reason, and asks for
-  `down`. Files are not looked at: edited ones are the normal case, and deleted ones are not brought back.
+  `down`. A changed config has a message of its own, without the list of resources: it happens to a pod that is in use,
+  so the cause comes first, and what `down` deletes is said. Files are not looked at: edited ones are the normal case, and deleted ones are not brought back.
 - **The config** is told by a hash that `up` records in `pod.json`: of the TOML, both files together, before it is
   turned into our own types, so that comments do not count and a field added by a later version does not refuse
   every pod. The price: any change, adding `start` included, takes `down` and `up`. Rejected: comparing names, ranges

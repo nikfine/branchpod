@@ -94,7 +94,13 @@ impl Failure {
         let again = format!("and then run it again: branchpod up {path}");
         let hint = match failure.code {
             Code::DownFirst => {
-                format!("take the pod down first: branchpod down {path}\n{again}")
+                let cost = match error.downcast_ref::<resume::DownFirst>() {
+                    Some(refusal) if refusal.config_changed => {
+                        " (this deletes edited copies and whatever its commands created)"
+                    }
+                    _ => "",
+                };
+                format!("take the pod down first{cost}: branchpod down {path}\n{again}")
             }
             Code::Incomplete => {
                 format!("fix the cause and take the pod down: branchpod down {path}\n{again}")

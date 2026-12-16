@@ -344,6 +344,7 @@ does not stop the others.
 | `output is not valid UTF-8` | Output of a command without `output = "file"`. |
 | `no free port` | Every port of the range is taken. |
 | `program not found` | Not on `PATH`; on Windows, as an `.exe`, `.com`, `.bat` or `.cmd`. |
+| `the config has changed since pod` | The pod is there, created from another configuration. Run `down`, then `up`; `down` deletes edited copies and whatever the commands created. |
 | `already has resources recorded` | The pod is there and cannot be [brought up again](commands.md#up-again); the message says why: run `down` first. If the worktree is a new one at a path used before, `down` leaves its files and directories alone, with [exceptions](limitations.md#tearing-down). |
 | `looks like an unexpanded variable` | The caller passed `%NAME%` or `$NAME` as the path. |
 

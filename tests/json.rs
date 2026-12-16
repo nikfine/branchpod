@@ -233,6 +233,52 @@ fn up_that_stops_midway_is_incomplete_and_then_refused() {
     assert_eq!(s.json("down").0, 0);
 }
 
+/// Complete on its own: the cause, the pod and what to run, also if `up` was called without a path.
+#[test]
+fn up_with_a_changed_config_says_so_and_what_it_takes() {
+    let s = Setup::new(Some(PORT));
+    let (_, up, _) = s.json("up");
+    let id = up["pod"]["id"].as_str().unwrap();
+    s.configure(&PORT.replace("41999", "41998"));
+    let message = format!(
+        "the config has changed since pod {id} was created; the new one takes effect after `down` \
+         and `up`"
+    );
+    let hint = format!(
+        "take the pod down first (this deletes edited copies and whatever its commands created): {}\n\
+         and then run it again: {}",
+        s.command("down"),
+        s.command("up")
+    );
+    let lines: Vec<String> = format!("{message}\n{hint}")
+        .lines()
+        .map(|l| format!("branchpod: {l}\n"))
+        .collect();
+    let inside = s.worktree.join("sub");
+    fs::create_dir(&inside).unwrap();
+    for json in [false, true] {
+        let out = Command::new(env!("CARGO_BIN_EXE_branchpod"))
+            .arg("up")
+            .args(json.then_some("--json"))
+            .current_dir(&inside)
+            .env("BRANCHPOD_HOME", s.home())
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(1));
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        if !json {
+            assert_eq!(stderr, lines.concat());
+            continue;
+        }
+        assert!(stderr.ends_with(&lines.concat()), "{stderr}");
+        let refused: Value = serde_json::from_slice(&out.stdout).unwrap();
+        let error = json!({ "code": "down_first", "message": message, "hint": hint });
+        assert_eq!(refused["error"], error);
+        assert_eq!(refused["resources"], up["resources"]);
+    }
+    assert_eq!(s.json("down").0, 0);
+}
+
 /// Nothing has to be taken down for that.
 #[test]
 fn up_again_that_fails_can_simply_be_repeated() {

@@ -56,9 +56,12 @@ started.
   `left as it is`.
 - Ports stay as they are and are not checked. Files stay as they are, and deleted ones are not brought back.
 
-It refuses, with `already has resources recorded` and the reason, if the config has changed since (other than in
-comments), if an earlier `up` or `down` did not finish, if version 0.1.0 created the pod, or if this is not the
-worktree the pod was created for but a new one at the same path. Then run `down` first.
+It refuses with `the config has changed since pod ... was created` if that is so (other than in comments): the new
+config takes effect after `down` and `up`, and `down` deletes edited copies and whatever the commands created.
+
+It refuses, with `already has resources recorded` and the reason, if an earlier `up` or `down` did not finish, if
+version 0.1.0 created the pod, or if this is not the worktree the pod was created for but a new one at the same path.
+Then run `down` first.
 
 It also refuses, with `cannot be used as it is`, if the pod has services and their supervisor runs but does not answer.
 The message says what to do: if the supervisor hangs, end its process (on macOS and Linux with `kill -9`, as
