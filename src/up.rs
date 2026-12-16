@@ -20,7 +20,7 @@
 //! with a changed config is a different feature.
 
 use std::fmt;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
@@ -44,8 +44,6 @@ use crate::{commands, control, files, resume, services};
 pub(crate) struct Report {
     pub(crate) outcome: Outcome,
     pub(crate) pod: PodMeta,
-    /// What the pod has and what this run did, in creation order.
-    pub(crate) items: Vec<Item>,
     /// For the user: the pod is up, but may not stay so.
     pub(crate) warnings: Vec<String>,
 }
@@ -58,7 +56,8 @@ pub(crate) enum Outcome {
     AlreadyUp,
 }
 
-#[derive(Debug)]
+/// A resource that `up` is done with.
+#[derive(Debug, Clone)]
 pub(crate) struct Item {
     pub(crate) kind: Kind,
     pub(crate) name: String,
@@ -68,7 +67,8 @@ pub(crate) struct Item {
     pub(crate) took: Option<Duration>,
 }
 
-/// `up` failed after recording resources. They may exist and are left for `bp down`.
+/// `up` failed after recording resources. They may exist and are left for `bp down`, which has to come
+/// before another `up` ([`needs_down`]).
 ///
 /// The cause is `error`, not a `source()`: the message already includes it, and a source would
 /// print it twice in an error chain. A typed cause (such as [`commands::Failed`] with the full
@@ -77,7 +77,6 @@ pub(crate) struct Item {
 pub(crate) struct Failed {
     pub(crate) error: anyhow::Error,
     pub(crate) pod: String,
-    pub(crate) worktree: PathBuf,
     /// Every resource of the pod that is not destroyed, as the ledger has it now. Empty if the
     /// ledger could not be read back.
     pub(crate) recorded: Vec<ResourceState>,
@@ -87,24 +86,28 @@ impl fmt::Display for Failed {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{:#}\n\n", self.error)?;
         if self.recorded.is_empty() {
-            writeln!(
+            write!(
                 f,
                 "resources may have been created for pod {} (the ledger could not be read back)",
                 self.pod
-            )?;
+            )
         } else {
             write!(
                 f,
                 "resources recorded for pod {} (they may exist):\n{}",
                 self.pod,
-                listing(&self.recorded)
-            )?;
+                listing(&self.recorded).trim_end()
+            )
         }
-        write!(f, "run `bp down {}` to remove them", quote(&self.worktree))
     }
 }
 
 impl std::error::Error for Failed {}
+
+/// Whether `up` failed in a way that `bp down` has to come before the next one.
+pub(crate) fn needs_down(error: &anyhow::Error) -> bool {
+    error.is::<Failed>() || error.is::<resume::DownFirst>()
+}
 
 /// The ledger, remembering whether this run wrote anything to it.
 pub(crate) struct Journal {
@@ -122,13 +125,15 @@ impl Journal {
 }
 
 /// Provisions the pod of `wt` from `config`, or starts again what does not run of it. `on_wait` is
-/// called if another `bp` holds the pod lock, before waiting for it.
+/// called if another `bp` holds the pod lock, before waiting for it; `on_item` for what the pod has and
+/// what this run did, in creation order, each as soon as it is done.
 pub(crate) fn up(
     store: &Store,
     wt: &Worktree,
     config: &Config,
     launcher: &Launcher,
     on_wait: impl FnOnce(Option<&Holder>),
+    mut on_item: impl FnMut(&Item),
 ) -> Result<Report> {
     let main = wt.main_checkout.as_deref();
     let needs_main = config.file.iter().any(|f| f.mode != FileMode::Ignore);
@@ -151,7 +156,7 @@ pub(crate) fn up(
 
     let existing = live(store.resources(&id)?);
     if !existing.is_empty() {
-        return resume::resume(store, wt, config, launcher, &id, &existing);
+        return resume::resume(store, wt, config, launcher, &id, &existing, &mut on_item);
     }
     // Left when an earlier `down` could not remove the pod's state: no `destroy` needs it any more,
     // it may hold secrets, and it must not pass for the output of a command of this run.
@@ -180,7 +185,6 @@ pub(crate) fn up(
     mark.write()?;
 
     let mut journal = Journal::open(store, &id)?;
-    let mut items = Vec::new();
     let mut warnings = Vec::new();
     let result = provision(
         store,
@@ -191,14 +195,13 @@ pub(crate) fn up(
         launcher,
         &mut journal,
         &mut vars,
-        &mut items,
+        &mut on_item,
         &mut warnings,
     );
     match result.and_then(|()| store.write_meta(&meta)) {
         Ok(()) => Ok(Report {
             outcome: Outcome::Created,
             pod: meta,
-            items,
             warnings,
         }),
         Err(error) if !journal.wrote => Err(error),
@@ -207,7 +210,6 @@ pub(crate) fn up(
             Err(Failed {
                 error,
                 pod: id,
-                worktree: wt.root.clone(),
                 recorded,
             }
             .into())
@@ -255,7 +257,7 @@ fn provision(
     launcher: &Launcher,
     journal: &mut Journal,
     vars: &mut Vars,
-    items: &mut Vec<Item>,
+    on_item: &mut dyn FnMut(&Item),
     warnings: &mut Vec<String>,
 ) -> Result<()> {
     // The pod lock is held: the registry lock is taken after it, as the lock order requires.
@@ -271,7 +273,7 @@ fn provision(
         })
         .with_context(|| format!("port {name:?}"))?;
         vars.set(format!("port.{name}"), record.port.to_string());
-        items.push(Item {
+        on_item(&Item {
             kind: Kind::Port,
             name: name.clone(),
             detail: record.port.to_string(),
@@ -289,7 +291,7 @@ fn provision(
         // Planned again with the real values; still before the intent, so a rule that cannot be
         // created records nothing.
         let Some(plan) = files::plan(spec, main, &wt.root, vars)? else {
-            items.push(Item {
+            on_item(&Item {
                 kind: Kind::File,
                 name,
                 detail: "skipped (optional, no source)".into(),
@@ -299,7 +301,7 @@ fn provision(
         };
         let intent = serde_json::to_value(&plan.record)?;
         step(journal, Kind::File, &name, intent, || files::create(&plan))?;
-        items.push(Item {
+        on_item(&Item {
             kind: Kind::File,
             name,
             detail: spec.mode.as_str().to_owned(),
@@ -316,7 +318,7 @@ fn provision(
             commands::create(&plan).map(|out| out.record)
         })?;
         commands::export(&spec.name, &record, vars);
-        items.push(Item {
+        on_item(&Item {
             kind: Kind::Command,
             name: spec.name.clone(),
             detail: match &record.file {
@@ -330,10 +332,10 @@ fn provision(
     if config.service.is_empty() {
         return Ok(());
     }
-    let endpoint = start_supervisor(store, id, launcher, journal, items, warnings)?;
+    let endpoint = start_supervisor(store, id, launcher, journal, on_item, warnings)?;
     for spec in &config.service {
         let plan = services::plan(spec, &wt.root, vars, &pod_dir)?;
-        start_service(&endpoint, &plan, journal, items)?;
+        start_service(&endpoint, &plan, journal, on_item)?;
     }
     Ok(())
 }
@@ -344,7 +346,7 @@ pub(crate) fn start_supervisor(
     id: &str,
     launcher: &Launcher,
     journal: &mut Journal,
-    items: &mut Vec<Item>,
+    on_item: &mut dyn FnMut(&Item),
     warnings: &mut Vec<String>,
 ) -> Result<String> {
     let started = Instant::now();
@@ -370,7 +372,7 @@ pub(crate) fn start_supervisor(
             })
         },
     )?;
-    items.push(Item {
+    on_item(&Item {
         kind: Kind::Supervisor,
         name: SUPERVISOR.to_owned(),
         detail: process_detail(sup.process),
@@ -384,7 +386,7 @@ pub(crate) fn start_service(
     endpoint: &str,
     plan: &services::Plan,
     journal: &mut Journal,
-    items: &mut Vec<Item>,
+    on_item: &mut dyn FnMut(&Item),
 ) -> Result<()> {
     let started = Instant::now();
     let name = &plan.start.name;
@@ -394,7 +396,7 @@ pub(crate) fn start_service(
         Ok(plan.record.started(serde_json::from_value(data)?))
     })
     .with_context(|| format!("service {name:?}"))?;
-    items.push(Item {
+    on_item(&Item {
         kind: Kind::Service,
         name: name.clone(),
         detail: process_detail(record.process),
@@ -505,11 +507,31 @@ fn live(resources: Vec<ResourceState>) -> Vec<ResourceState> {
         .collect()
 }
 
+/// Width of the column with `names` in a table, in characters.
+pub(crate) fn name_width<S: AsRef<str>>(names: impl IntoIterator<Item = S>) -> usize {
+    let widths = names.into_iter().map(|name| name.as_ref().chars().count());
+    widths.fold(24, usize::max)
+}
+
+/// [`name_width`] of the resources that `config` describes, known before the first of them is done.
+pub(crate) fn planned_width(config: &Config) -> usize {
+    let ports = config.port.keys().cloned();
+    let files = config.file.iter().filter(|f| f.mode != FileMode::Ignore);
+    let files = files.map(|f| f.name());
+    let commands = config.command.iter().map(|c| c.name.clone());
+    let services = config.service.iter().map(|s| s.name.clone());
+    name_width(ports.chain(files).chain(commands).chain(services))
+}
+
 /// One indented line per resource: kind, name, status.
 pub(crate) fn listing(resources: &[ResourceState]) -> String {
+    let width = name_width(resources.iter().map(|r| &r.name));
     let mut out = String::new();
     for r in resources {
-        out.push_str(&format!("  {:<10} {:<24} {}\n", r.kind, r.name, r.status));
+        out.push_str(&format!(
+            "  {:<10} {:<width$} {}\n",
+            r.kind, r.name, r.status
+        ));
     }
     out
 }
@@ -519,6 +541,7 @@ pub(crate) mod tests {
     use super::*;
     use crate::test_support::{fail, git_ok, launcher, long_running, reap_pod, wait_for_log};
     use std::fs;
+    use std::path::PathBuf;
 
     pub(crate) struct Repo {
         _tmp: tempfile::TempDir,
@@ -572,10 +595,32 @@ pub(crate) mod tests {
         Worktree::resolve(Some(r.linked.as_os_str())).unwrap()
     }
 
-    pub(crate) fn run(r: &Repo, config: &str) -> Result<Report> {
+    /// What `up` reported, and the items it passed on.
+    #[derive(Debug)]
+    pub(crate) struct Ran {
+        pub(crate) report: Report,
+        pub(crate) items: Vec<Item>,
+    }
+
+    pub(crate) fn run(r: &Repo, config: &str) -> Result<Ran> {
+        let (items, result) = run_items(r, config);
+        result.map(|report| Ran { report, items })
+    }
+
+    /// The items of a failed `up` too.
+    pub(crate) fn run_items(r: &Repo, config: &str) -> (Vec<Item>, Result<Report>) {
         let config = Config::parse(config).unwrap();
         // On Unix a process that another test is just starting can hold the lock for a moment.
-        up(&r.store, &worktree(r), &config, &launcher(), |_| ())
+        let mut items = Vec::new();
+        let result = up(
+            &r.store,
+            &worktree(r),
+            &config,
+            &launcher(),
+            |_| (),
+            |item| items.push(item.clone()),
+        );
+        (items, result)
     }
 
     /// TOML array printing its arguments joined by spaces, using what every CI runner has.
@@ -618,7 +663,7 @@ pub(crate) mod tests {
         let report = run(&r, &config(&extra)).unwrap();
 
         let id = pod::pod_id(&r.linked);
-        assert_eq!(report.pod.id, id);
+        assert_eq!(report.report.pod.id, id);
         let port = report.items[0].detail.clone();
         let env = fs::read_to_string(r.linked.join(".env")).unwrap();
         assert_eq!(
@@ -693,7 +738,7 @@ pub(crate) mod tests {
         drop(ledger);
 
         let second = run(&r, &text).unwrap();
-        let summary = |report: Report| -> Vec<(Kind, String, String)> {
+        let summary = |report: Ran| -> Vec<(Kind, String, String)> {
             let items = report.items.into_iter();
             items.map(|i| (i.kind, i.name, i.detail)).collect()
         };
@@ -702,14 +747,17 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn a_failure_keeps_what_was_created_and_points_to_down() {
+    fn a_failure_keeps_what_was_created_for_down() {
         let r = repo();
         fs::write(r.main.join(".env"), "A=1\n").unwrap();
         let extra = format!(
             "[[command]]\nname = 'broken'\ncreate = {}\n",
             serde_json::to_string(&fail(3, "boom")).unwrap()
         );
-        let err = run(&r, &config(&extra)).unwrap_err();
+        let (items, result) = run_items(&r, &config(&extra));
+        let err = result.unwrap_err();
+        let done: Vec<&str> = items.iter().map(|i| i.name.as_str()).collect();
+        assert_eq!(done, ["web", ".env", "optional.txt", "app"]);
 
         let failed = err.downcast_ref::<Failed>().expect("typed failure");
         let statuses: Vec<_> = failed
@@ -728,11 +776,7 @@ pub(crate) mod tests {
         );
         let message = format!("{err:#}");
         assert!(message.contains("boom"), "{message}");
-        assert!(message.contains("bp down"), "{message}");
-        assert!(
-            message.contains(&r.linked.display().to_string()),
-            "{message}"
-        );
+        assert!(needs_down(&err), "{message}");
         // Nothing was rolled back.
         assert!(r.linked.join(".env").exists());
 
@@ -747,7 +791,7 @@ pub(crate) mod tests {
         // The source is missing: the file is rejected while planning, before its intent.
         let text = "version = 1\n[[file]]\npath = '.env'\nmode = 'copy'\n";
         let err = run(&r, text).unwrap_err();
-        assert!(err.downcast_ref::<Failed>().is_none(), "{err:#}");
+        assert!(!needs_down(&err), "{err:#}");
         assert!(format!("{err:#}").contains("does not exist"), "{err:#}");
         assert!(resources(&r).is_empty());
     }
@@ -793,7 +837,15 @@ pub(crate) mod tests {
         let launcher = launcher();
         let err = format!(
             "{:#}",
-            up(&r.store, &wt, &config, &launcher, |_| panic!()).unwrap_err()
+            up(
+                &r.store,
+                &wt,
+                &config,
+                &launcher,
+                |_| panic!(),
+                |_| panic!()
+            )
+            .unwrap_err()
         );
         assert!(err.contains("is the main checkout"), "{err}");
         assert!(r.store.list().unwrap().is_empty());
@@ -1024,6 +1076,18 @@ pub(crate) mod tests {
             "{err}"
         );
         assert!(resources(&r).is_empty());
+    }
+
+    #[test]
+    fn the_name_column_fits_the_longest_name() {
+        assert_eq!(name_width(["web"]), 24);
+        assert_eq!(name_width(["web", &"\u{e9}".repeat(30)]), 30);
+        let path = "config/local/settings.local.php";
+        let text = format!(
+            "version = 1\n[[file]]\npath = '{path}'\nmode = 'copy'\n\
+             [[file]]\npath = 'not/printed/{path}'\nmode = 'ignore'\n"
+        );
+        assert_eq!(planned_width(&Config::parse(&text).unwrap()), path.len());
     }
 
     #[test]

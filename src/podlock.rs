@@ -26,7 +26,7 @@
 use std::collections::BTreeSet;
 use std::fmt;
 use std::fs::{self, File, OpenOptions, TryLockError};
-use std::io::ErrorKind;
+use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -205,7 +205,12 @@ impl Store {
             .map_err(std::io::Error::from)
             .and_then(|bytes| fs::write(&lock.holder, bytes));
         if let Err(e) = written {
-            eprintln!("bp: warning: cannot write {}: {e}", lock.holder.display());
+            // Not `eprintln!`, which panics if stderr cannot be written to.
+            let _ = writeln!(
+                std::io::stderr(),
+                "bp: warning: cannot write {}: {e}",
+                lock.holder.display()
+            );
         }
         lock
     }

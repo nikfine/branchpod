@@ -24,8 +24,12 @@ new worktree at the same path: what is there now is left alone.
 
 **`down` deletes edited files.** A copied or rendered file goes whatever its content is now.
 
+`up` prints the pod and the path of its worktree first, then each resource as soon as it is done, and at the end
+`up`, `up again` or `already up`.
+
 When `up` fails before creating anything, there is nothing to clean up. When it fails midway, what was created
-stays, and the message lists it with the `down` command to run.
+stays, and the message lists it. Either way the message ends with what to run once the cause is fixed: `up`, or `down`
+and then `up` if something was left.
 
 One `up` or `down` runs at a time for a pod. A second one says whom it waits for, and waits without a limit.
 
@@ -41,7 +45,7 @@ or until a second service makes it an error; `logs -f SERVICE` follows as soon a
 ## Up again
 
 After a reboot, or when a service has died, `up` starts what does not run any more. It destroys nothing, creates
-nothing anew and does not touch services that run. It prints `is up again`, or `is already up` if no service had to be
+nothing anew and does not touch services that run. It prints `up again`, or `already up` if no service had to be
 started.
 
 - Services are started again.

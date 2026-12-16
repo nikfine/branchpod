@@ -279,12 +279,12 @@ fn a_service_that_exited_degrades_the_pod() {
         json!([{ "kind": "service", "name": "web", "state": "exited" }])
     );
     let hint = health["hint"].as_str().unwrap();
-    assert!(hint.starts_with("run `bp up "), "{hint}");
+    assert!(hint.starts_with("run `branchpod up "), "{hint}");
 
     let (code, out) = pod.text();
     assert_eq!(code, DEGRADED);
     assert!(out.contains("exited (code 3) "), "{out}");
-    assert!(out.contains("\ndegraded: run `bp up "), "{out}");
+    assert!(out.contains("\ndegraded: run `branchpod up "), "{out}");
     assert!(out.ends_with("\n  | last words\n"), "{out}");
 }
 
@@ -318,7 +318,7 @@ fn a_killed_supervisor_degrades_the_pod() {
     let hint = status["health"]["hint"].as_str().unwrap();
     let path = pod.worktree.to_str().unwrap();
     assert!(
-        hint.starts_with("run `bp up ") && hint.contains(path),
+        hint.starts_with("run `branchpod up ") && hint.contains(path),
         "{hint}"
     );
     let (code, out) = pod.text();
@@ -329,10 +329,10 @@ fn a_killed_supervisor_degrades_the_pod() {
     assert_eq!(resource(&pod.json().1, "service")["status"], "live");
     // And the hint is right.
     let out = pod.run_up();
-    assert!(out.contains(" is up again ("), "{out}");
+    assert!(out.contains("\nup again\n"), "{out}");
     assert_eq!(pod.json_when_free().0, HEALTHY);
     let out = pod.run_up();
-    assert!(out.contains(" is already up ("), "{out}");
+    assert!(out.contains("\nalready up\n"), "{out}");
     let down = pod.bp(&["down".as_ref(), pod.worktree.as_os_str()]);
     assert!(down.status.success(), "{}", text(&down.stderr));
 }
@@ -423,7 +423,7 @@ fn a_pod_whose_up_failed_is_degraded_whatever_is_recorded() {
     let (code, out) = pod.text();
     assert_eq!(code, DEGRADED);
     assert!(
-        out.contains("\ndegraded: `bp up` did not finish; run `bp down "),
+        out.contains("\ndegraded: `bp up` did not finish; run `branchpod down "),
         "{out}"
     );
 

@@ -402,12 +402,12 @@ fn startable(pod: &PodMeta, problems: &[Problem]) -> bool {
 /// The next step for a pod of which only processes do not run. With the path: the caller may be in
 /// another worktree.
 fn up_hint(pod: &PodMeta) -> String {
-    format!("run `bp up {}`", up::quote(&pod.worktree))
+    format!("run `branchpod up {}`", up::quote(&pod.worktree))
 }
 
 /// The same for a pod that has to be taken down. Two commands, not `a && b`, which not every shell
 /// has.
-pub(crate) fn down_hint(pod: &PodMeta, hang: Option<String>) -> String {
+fn down_hint(pod: &PodMeta, hang: Option<String>) -> String {
     let path = up::quote(&pod.worktree);
     let (reason, again) = match pod.unfinished {
         Some(Unfinished::Up) => ("`bp up` did not finish; ", ""),
@@ -415,7 +415,7 @@ pub(crate) fn down_hint(pod: &PodMeta, hang: Option<String>) -> String {
         Some(Unfinished::Other) => ("another `bp` command did not finish; ", ""),
         None => ("", ""),
     };
-    let steps = format!("run `bp down {path}`{again}, then `bp up {path}`");
+    let steps = format!("run `branchpod down {path}`{again}, then `branchpod up {path}`");
     match hang {
         Some(hang) => format!("{hang}, then {steps}"),
         None => format!("{reason}{steps}"),
@@ -510,10 +510,11 @@ impl Report {
     /// run. `now` is in milliseconds since the Unix epoch.
     pub(crate) fn text(&self, now: u64) -> String {
         let mut out = format!("pod {} ({})\n", self.pod.id, self.pod.worktree.display());
+        let width = up::name_width(self.resources.iter().map(|view| &view.resource.name));
         for view in &self.resources {
             let r = &view.resource;
             let is = describe(view, now);
-            let _ = writeln!(out, "  {:<10} {:<24} {is}", r.kind, r.name);
+            let _ = writeln!(out, "  {:<10} {:<width$} {is}", r.kind, r.name);
         }
         let state = match self.health.state {
             Health::Healthy => "healthy",
@@ -865,7 +866,7 @@ mod tests {
     #[test]
     fn the_hint_names_the_worktree_and_never_leads_into_a_command_that_hangs() {
         let path = up::quote(Path::new("/wt"));
-        let steps = format!("run `bp down {path}`, then `bp up {path}`");
+        let steps = format!("run `branchpod down {path}`, then `branchpod up {path}`");
         // Nothing listens: `bp down` notices that. Nor does it wait for one that refuses.
         let cut_off = Supervisor::Unresponsive {
             error: "nothing listens".into(),

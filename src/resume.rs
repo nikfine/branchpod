@@ -26,18 +26,18 @@ use crate::{commands, control, down, ports, proc, services, status};
 
 /// Why a pod cannot be resumed and has to be taken down first.
 #[derive(Debug)]
-struct Mismatch(String);
+pub(crate) struct DownFirst(String);
 
-impl fmt::Display for Mismatch {
+impl fmt::Display for DownFirst {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(&self.0)
     }
 }
 
-impl std::error::Error for Mismatch {}
+impl std::error::Error for DownFirst {}
 
-fn mismatch(reason: impl Into<String>) -> anyhow::Error {
-    Mismatch(reason.into()).into()
+fn down_first(reason: impl Into<String>) -> anyhow::Error {
+    DownFirst(reason.into()).into()
 }
 
 /// What to do about a command of the pod.
@@ -65,7 +65,7 @@ struct Service {
 }
 
 /// Brings pod `id` up again. `resources` are those that are not destroyed. The caller holds the pod
-/// lock.
+/// lock. `on_item` is called as in [`up::up`].
 pub(crate) fn resume(
     store: &Store,
     wt: &Worktree,
@@ -73,6 +73,7 @@ pub(crate) fn resume(
     launcher: &Launcher,
     id: &str,
     resources: &[ResourceState],
+    on_item: &mut dyn FnMut(&Item),
 ) -> Result<Report> {
     let Some(meta) = store.meta(id)? else {
         bail!("pod {id} has resources recorded, but its pod.json is missing");
@@ -80,12 +81,13 @@ pub(crate) fn resume(
     let vars = up::builtin_vars(&meta.id, wt);
     let plan = match plan(config, wt, vars, &store.pod_dir(&meta.id), &meta, resources) {
         Ok(plan) => plan,
-        Err(e) if e.is::<Mismatch>() => bail!(
-            "pod {} already has resources recorded, and {e}:\n{}run `bp down {}` first",
-            meta.id,
-            up::listing(resources),
-            up::quote(&wt.root)
-        ),
+        Err(e) if e.is::<DownFirst>() => {
+            return Err(down_first(format!(
+                "pod {} already has resources recorded, and {e}:\n{}",
+                meta.id,
+                up::listing(resources).trim_end()
+            )));
+        }
         Err(e) => return Err(e),
     };
 
@@ -97,21 +99,19 @@ pub(crate) fn resume(
     let mut report = Report {
         outcome: Outcome::AlreadyUp,
         pod: meta,
-        items: Vec::new(),
         warnings: Vec::new(),
     };
-    if let Err(e) = start(store, wt, launcher, plan, resources, &mut report) {
-        let path = up::quote(&wt.root);
+    if let Err(e) = start(store, wt, launcher, plan, resources, &mut report, on_item) {
         return Err(e.context(format!(
-            "pod {} is not up again; fix the cause and run `bp up {path}` once more, or \
-             `bp down {path}` to remove it",
-            report.pod.id
+            "pod {} is not up again (`branchpod down {}` removes it)",
+            report.pod.id,
+            up::quote(&wt.root)
         )));
     }
     Ok(report)
 }
 
-/// Renders what is to be started from the config and what is recorded. Fails with [`Mismatch`] if
+/// Renders what is to be started from the config and what is recorded. Fails with [`DownFirst`] if
 /// the pod is not of this config or not of this worktree, or is not complete. Nothing is changed.
 fn plan(
     config: &Config,
@@ -123,25 +123,28 @@ fn plan(
 ) -> Result<Plan> {
     match meta.unfinished {
         None => {}
-        Some(Unfinished::Up) => return Err(mismatch("`bp up` did not finish")),
-        Some(Unfinished::Down) => return Err(mismatch("`bp down` did not finish")),
-        Some(Unfinished::Other) => return Err(mismatch("another `bp` command did not finish")),
+        Some(Unfinished::Up) => return Err(down_first("`bp up` did not finish")),
+        Some(Unfinished::Down) => return Err(down_first("`bp down` did not finish")),
+        Some(Unfinished::Other) => return Err(down_first("another `bp` command did not finish")),
     }
     same_worktree(meta, wt)?;
     if meta.config_hash.as_ref() != Some(&config.hash) {
-        return Err(mismatch("the config has changed since `bp up`"));
+        return Err(down_first("the config has changed since `bp up`"));
     }
     for r in resources {
         // Services and their supervisor can be started again, whatever came of them.
         let startable = matches!(r.kind, Kind::Service | Kind::Supervisor);
         if r.status != Status::Live && !startable {
-            return Err(mismatch(format!("{} {:?} is {}", r.kind, r.name, r.status)));
+            return Err(down_first(format!(
+                "{} {:?} is {}",
+                r.kind, r.name, r.status
+            )));
         }
     }
 
     let find = |kind, name: &str| {
         let found = resources.iter().find(|r| r.kind == kind && r.name == name);
-        found.ok_or_else(|| mismatch(format!("{kind} {name:?} is not recorded")))
+        found.ok_or_else(|| down_first(format!("{kind} {name:?} is not recorded")))
     };
     let mut ports = Vec::new();
     for name in config.port.keys() {
@@ -184,11 +187,11 @@ fn plan(
 /// Whether this is the worktree the pod was created for, not a new one at the same path.
 fn same_worktree(meta: &PodMeta, wt: &Worktree) -> Result<()> {
     match &meta.mark {
-        None => Err(mismatch(
+        None => Err(down_first(
             "it was created by a version of bp that did not mark its worktree",
         )),
         Some(mark) if mark.is_on(wt)? => Ok(()),
-        Some(_) => Err(mismatch(
+        Some(_) => Err(down_first(
             "the worktree does not have the mark of the pod: it is probably a new one at the same path",
         )),
     }
@@ -204,7 +207,7 @@ struct Supervision {
 }
 
 impl Supervision {
-    /// Fails if it neither works nor is gone.
+    /// Fails with [`DownFirst`] if it neither works nor is gone.
     fn find(meta: &PodMeta, resources: &[ResourceState]) -> Result<Supervision> {
         use status::Supervisor::{Gone, NotStarted, Running};
         let record = status::supervisor_record(resources);
@@ -222,11 +225,14 @@ impl Supervision {
                 observed,
                 alive,
             }),
-            _ => bail!(
-                "the supervisor of pod {} cannot be used as it is: {}",
-                meta.id,
-                status::down_hint(meta, status::hang(&observed, process))
-            ),
+            _ => {
+                let hang = status::hang(&observed, process);
+                Err(down_first(format!(
+                    "the supervisor of pod {} cannot be used as it is{}",
+                    meta.id,
+                    hang.map(|hang| format!(": {hang}")).unwrap_or_default()
+                )))
+            }
         }
     }
 
@@ -247,9 +253,10 @@ fn start(
     plan: Plan,
     resources: &[ResourceState],
     report: &mut Report,
+    on_item: &mut dyn FnMut(&Item),
 ) -> Result<()> {
     let mut item = |kind, name: &str, detail: String, took| {
-        report.items.push(Item {
+        on_item(&Item {
             kind,
             name: name.to_owned(),
             detail,
@@ -314,7 +321,7 @@ fn start(
             id,
             launcher,
             &mut journal,
-            &mut report.items,
+            on_item,
             &mut report.warnings,
         )?
     };
@@ -324,7 +331,7 @@ fn start(
         let name = &service.resource.name;
         down::stop_service(supervisor, name, &service.record)
             .with_context(|| format!("service {name:?}"))?;
-        up::start_service(&endpoint, &service.plan, &mut journal, &mut report.items)?;
+        up::start_service(&endpoint, &service.plan, &mut journal, on_item)?;
     }
     Ok(())
 }
@@ -339,7 +346,7 @@ mod tests {
     use crate::pod;
     use crate::proc::ProcId;
     use crate::test_support::{Reaper, git_ok, long_running, reap_pod, wait_for_log};
-    use crate::up::tests::{Repo, echo, repo, resources, run};
+    use crate::up::tests::{Ran, Repo, echo, repo, resources, run};
 
     /// A command line that adds to the file `started` of the worktree; before that, it runs `hook` if
     /// that is there.
@@ -399,7 +406,7 @@ mod tests {
     }
 
     /// Brings the pod up; what is recorded by then is killed at the end of the test.
-    fn up(r: &Repo, config: &str) -> (Result<Report>, Reaper) {
+    fn up(r: &Repo, config: &str) -> (Result<Ran>, Reaper) {
         let report = run(r, config);
         (report, reap_pod(&r.store, &id(r)))
     }
@@ -446,7 +453,7 @@ mod tests {
         let config = config(&["web"]);
         let (first, _reaper) = up(&r, &config);
         let first = first.unwrap();
-        assert_eq!((first.outcome, starts(&r)), (Outcome::Created, 0));
+        assert_eq!((first.report.outcome, starts(&r)), (Outcome::Created, 0));
         let (sup, web) = (process(&r, "supervisor"), process(&r, "web"));
         // From then on it writes nothing, so on Unix it outlives its supervisor.
         wait_for_service(&r, "web");
@@ -457,19 +464,19 @@ mod tests {
 
         let (again, _reaper) = up(&r, &config);
         let again = again.unwrap();
-        assert_eq!((again.outcome, starts(&r)), (Outcome::Restarted, 1));
+        assert_eq!((again.report.outcome, starts(&r)), (Outcome::Restarted, 1));
         assert!(!proc::is_running(web), "it was stopped first");
         let (new_sup, new_web) = (process(&r, "supervisor"), process(&r, "web"));
         assert!(new_sup != sup && proc::is_running(new_sup));
         assert!(new_web != web && proc::is_running(new_web));
         assert_eq!(fs::read_to_string(r.linked.join(".env")).unwrap(), "edited");
-        let item = |kind: Kind, report: &Report| {
+        let item = |kind: Kind, report: &Ran| {
             let found = report.items.iter().find(|i| i.kind == kind);
             found.unwrap().detail.clone()
         };
         assert_eq!(item(Kind::Port, &again), item(Kind::Port, &first));
         assert!(resources(&r).iter().all(|s| s.status == Status::Live));
-        assert_eq!(again.pod.unfinished, None);
+        assert_eq!(again.report.pod.unfinished, None);
 
         down(&r);
         assert!(!proc::is_running(new_web) && !proc::is_running(new_sup));
@@ -484,7 +491,7 @@ mod tests {
         wait_for_service(&r, "web");
         let before = (ledger(&r), process(&r, "supervisor"), process(&r, "web"));
         let report = run(&r, &config).unwrap();
-        assert_eq!(report.outcome, Outcome::AlreadyUp);
+        assert_eq!(report.report.outcome, Outcome::AlreadyUp);
         let after = (ledger(&r), process(&r, "supervisor"), process(&r, "web"));
         assert_eq!(after, before);
         assert!(proc::is_running(before.1) && proc::is_running(before.2));
@@ -520,7 +527,7 @@ mod tests {
         }
 
         let (again, _reaper) = up(&r, &config);
-        assert_eq!(again.unwrap().outcome, Outcome::Restarted);
+        assert_eq!(again.unwrap().report.outcome, Outcome::Restarted);
         assert_eq!((process(&r, "supervisor"), process(&r, "two")), (sup, two));
         assert!(proc::is_running(two));
         assert!(process(&r, "one") != one && proc::is_running(process(&r, "one")));
@@ -550,13 +557,11 @@ mod tests {
             let (report, _reaper) = up(&r, &config);
             if lost == 3 {
                 // The supervisor answers, but its process was not recorded.
-                let err = format!("{:#}", report.unwrap_err());
-                assert!(
-                    err.contains("cannot be used") && err.contains("bp down"),
-                    "{err}"
-                );
+                let err = report.unwrap_err();
+                assert!(up::needs_down(&err), "{err:#}");
+                assert!(format!("{err:#}").contains("cannot be used"), "{err:#}");
             } else {
-                assert_eq!(report.unwrap().outcome, Outcome::Restarted);
+                assert_eq!(report.unwrap().report.outcome, Outcome::Restarted);
                 assert!(proc::is_running(process(&r, "web")));
                 assert!(!proc::is_running(started[0]), "two of them");
                 assert_eq!(process(&r, "supervisor"), started[1]);
@@ -579,17 +584,19 @@ mod tests {
         end([process(&r, "supervisor"), process(&r, "web")]);
         let before = ledger(&r);
         let hook = failing_hook(&r);
-        let err = format!("{:#}", run(&r, &good).unwrap_err());
+        let err = run(&r, &good).unwrap_err();
+        assert!(!up::needs_down(&err), "{err:#}");
+        let err = format!("{err:#}");
         assert!(
             err.contains("\"app\": start") && err.contains("boom"),
             "{err}"
         );
-        assert!(err.contains("bp up") && err.contains("bp down"), "{err}");
+        assert!(err.contains("branchpod down"), "{err}");
         assert_eq!(ledger(&r), before);
 
         fs::remove_file(hook).unwrap();
         let (again, _reaper) = up(&r, &good);
-        assert_eq!(again.unwrap().outcome, Outcome::Restarted);
+        assert_eq!(again.unwrap().report.outcome, Outcome::Restarted);
 
         // So can a service that was not started: no reason either, whatever its status.
         let mut journal = Ledger::open(&r.store.ledger_path(&id(&r))).unwrap();
@@ -598,7 +605,7 @@ mod tests {
         journal.record(Kind::Service, "web", failed).unwrap();
         drop(journal);
         let (again, _reaper) = up(&r, &good);
-        assert_eq!(again.unwrap().outcome, Outcome::Restarted);
+        assert_eq!(again.unwrap().report.outcome, Outcome::Restarted);
         down(&r);
     }
 
@@ -685,11 +692,11 @@ mod tests {
         let before = ledger(&r);
         let refused = |config: &str, reason: &str| {
             let started = starts(&r);
-            let err = format!("{:#}", run(&r, config).unwrap_err());
+            let err = run(&r, config).unwrap_err();
+            assert!(up::needs_down(&err), "{reason}: {err:#}");
+            let err = format!("{err:#}");
             assert!(
-                err.contains("already has resources recorded")
-                    && err.contains(reason)
-                    && err.contains("bp down"),
+                err.contains("already has resources recorded") && err.contains(reason),
                 "{reason}: {err}"
             );
             assert_eq!(starts(&r), started, "{reason}");
@@ -704,7 +711,7 @@ mod tests {
             refused(&changed, "the config has changed");
         }
         let same = format!("# Nothing new.\n{}", good.replace('\'', "\""));
-        assert_eq!(run(&r, &same).unwrap().outcome, Outcome::AlreadyUp);
+        assert_eq!(run(&r, &same).unwrap().report.outcome, Outcome::AlreadyUp);
 
         let meta = r.store.meta(&id(&r)).unwrap().unwrap();
         for (other, reason) in [
@@ -791,7 +798,7 @@ mod tests {
         let hook = format!("kill -9 {}; sleep 1\n", web.pid);
         fs::write(r.linked.join("hook"), hook).unwrap();
         let (again, _reaper) = up(&r, &config);
-        assert_eq!(again.unwrap().outcome, Outcome::Restarted);
+        assert_eq!(again.unwrap().report.outcome, Outcome::Restarted);
         assert!(process(&r, "web") != web && proc::is_running(process(&r, "web")));
         down(&r);
     }
@@ -811,6 +818,6 @@ mod tests {
             .map(|i| (i.name.as_str(), i.detail.as_str()))
             .collect();
         assert_eq!(items, [("app", "left as it is (no `start`)")]);
-        assert!(report.warnings.is_empty());
+        assert!(report.report.warnings.is_empty());
     }
 }
