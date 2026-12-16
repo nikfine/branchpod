@@ -118,13 +118,17 @@ pub(crate) fn teardown(store: &Store, meta: &PodMeta) -> Result<Report> {
                     Some(prev) => format!("{prev}; {e:#}"),
                 });
             }
-            let created_nothing = r.kind == Kind::Command
-                && data::<commands::Record>(r).is_ok_and(|c| c.created_nothing);
+            let notice = match r.kind {
+                Kind::Command if error.is_none() => {
+                    data(r).ok().and_then(|record| commands::notice(&record))
+                }
+                _ => None,
+            };
             steps.push(Step {
                 kind: r.kind,
                 name: r.name.clone(),
                 nothing_to_undo: !undone,
-                notice: created_nothing.then_some(commands::CREATED_NOTHING),
+                notice,
                 error,
                 stuck,
             });

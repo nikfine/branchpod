@@ -369,13 +369,15 @@ a short secret gives it away. What is in `saved` already stays there: it is the 
 - **A `create` that fails** may have made something. Where `destroy` needs its output, what
   it printed decides, and the ledger records that with the failure:
   - a single line that would do after a success: `destroy` is rendered with it. `docker run -d` prints the id of a
-    container that it could not start. The output is recorded only as a part of `destroy`;
+    container that it could not start. The output is recorded only as a part of `destroy`. The line may also be an error
+    message, with which a `destroy` finds nothing and may still succeed, so `down` adds a notice;
   - nothing, or it could not be started at all: there is nothing to undo, and `down` says so in a notice (`notice` of the
     resource in `--json`). Accepted risk: a script that makes something, fails and prints nothing is not listed as left.
     A path that is taken for good is worse;
   - anything else is left for good, as something may exist that cannot be named: `bp` was killed meanwhile (the intent is
-    all there is), several lines, not UTF-8, or success without output. Also a line printed by a command that a signal
-    ended: it may be cut short, and the start of an id can be the id of something else. Windows does not tell that;
+    all there is), several lines, not UTF-8, or success without output. Also any command that a signal
+    ended, with output or without: it may have made something and not have come to its id, and the start of an id can be
+    the id of something else. Windows does not tell that, and an exit code above 128 is not taken for it;
   - records of 0.2 do not say what was printed, and are left as before.
   - Rejected: an option that makes `down` forget what is left. Callers would use it by habit and lose containers.
 - A program given as a relative path with a directory part (`./scripts/up.sh`) is resolved against the

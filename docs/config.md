@@ -228,11 +228,12 @@ built-in variables, ports, the output of earlier commands, and its own output. `
 - If it uses its own `stdout`, `create` must print exactly one line: the id of what it made, and nothing else, also when
   it fails.
   - If `create` fails and printed one line, `destroy` is run with that, as after a success. `docker run -d` prints the
-    id of a container that it created but could not start.
+    id of a container that it created but could not start. The line may be something else, such as an error message, so
+    `down` adds a notice.
   - If it fails and printed nothing, or could not be started, `down` runs nothing for it and says so in a notice. A
     script that makes something and then fails should therefore print what it made, or clean up itself.
-  - If `up` was killed while it ran, if it printed several lines or not UTF-8, if a signal ended it after it had printed
-    something, or if it succeeded and printed nothing, something may exist that cannot be named: `down` exits with 3
+  - If `up` was killed while it ran, if a signal ended it (Windows does not tell that), if it printed several lines or
+    not UTF-8, or if it succeeded and printed nothing, something may exist that cannot be named: `down` exits with 3
     each time.
 
   A name that is known beforehand, such as `example-{{pod.id}}`, or `output = "file"` does not have this problem.

@@ -154,8 +154,10 @@ stderr: errors and notices as without `--json`, and for `up` and `down` also the
 | `no_pod` | `0` | There was none for `path`: `pod` is `null`, `resources` is empty. Is the path right? |
 | `left` | `3` | Something is left; `hint` says what to run. If `state_error` is there, the pod's own records could not be removed, and there may be no resource that is `left`. |
 
-A resource may have a `notice`, although it is not left: its `create` had failed and printed nothing. Nothing is known
-that could be undone, but whoever wrote the command may want to look.
+A resource may have a `notice`, although it is not left: its `create` had failed. Either that printed nothing, so nothing
+is known that could be undone (`nothing_to_undo`), or `destroy` was run with what it had printed (`destroyed`), which
+need not have been the id of what it made. Whoever wrote the command may want to look. The notice is given once, by the
+`down` that is done with the resource.
 
 A command whose [`destroy`](config.md#command) needs the output of `create` stays `left`, however often `down` is run, if
 that output is not known or cannot be used: `up` was killed while `create` ran, or it printed several lines, say. `up`
@@ -199,7 +201,7 @@ what to do next:
 | `not_a_worktree` | Pass another path: this one is not in a git worktree, not the root of one where that is needed, holds a variable that was not expanded, or is the main checkout, where `up` has no use for file rules. |
 | `no_config` | Nothing: the project does not use `branchpod`. |
 | `config_invalid` | Correct the configuration. The message names the file. |
-| `down_first` | `up` refused, and created and destroyed nothing. Run `down`, then `up`. `down` deletes edited copies: look at them first. |
+| `down_first` | `up` refused, and created and destroyed nothing. Run `down`, then `up`. `down` deletes edited copies: look at them first. If the supervisor of the pod hangs, `down` waits for it. |
 | `incomplete` | `up` stopped midway. Fix the cause, then run `down`, then `up`. If `down` says that it cannot finish the pod, see [`left`](#json). |
 | `failed` | Anything else: read the message. Nothing has to be taken down first. If the supervisor of the pod hangs, `hint` names the process to end before `up` is run again. |
 

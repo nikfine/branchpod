@@ -458,11 +458,22 @@ fn what_a_failed_command_printed_is_used_to_destroy_what_it_left() {
     assert_eq!((code, &down["outcome"]), (3, &json!("left")), "{stderr}");
     let hint = format!("fix the cause and run it again: {}", s.command("down"));
     assert_eq!(down["hint"], hint);
+    let app = &down["resources"][0];
+    assert_eq!(keys(app), ["error", "kind", "name", "outcome"]);
     fs::remove_file(s.worktree.join("made").join("file")).unwrap();
     let (code, down, stderr) = s.json("down");
     assert_eq!((code, &down["outcome"]), (0, &json!("clean")), "{stderr}");
-    let app = json!([{ "kind": "command", "name": "app", "outcome": "destroyed" }]);
-    assert_eq!(down["resources"], app);
+    // It need not have been an id. What it was is not shown.
+    let app = &down["resources"][0];
+    assert_eq!(keys(app), ["kind", "name", "notice", "outcome"]);
+    assert_eq!(app["outcome"], "destroyed");
+    let notice = app["notice"].as_str().unwrap();
+    assert!(
+        notice.contains("run with what it had printed") && !notice.contains("made"),
+        "{notice}"
+    );
+    let line = format!("\nbranchpod: command app: {notice}\n");
+    assert!(stderr.contains(&line), "{stderr}");
     assert!(!s.worktree.join("made").exists());
 }
 
@@ -480,7 +491,7 @@ fn a_failed_command_that_printed_nothing_is_nothing_to_undo_but_said_so() {
         assert_eq!(keys(app), ["kind", "name", "notice", "outcome"]);
         assert_eq!(app["outcome"], "nothing_to_undo");
         let notice = app["notice"].as_str().unwrap();
-        assert!(notice.contains("`create` had failed"), "{notice}");
+        assert!(notice.contains("printed nothing on stdout"), "{notice}");
         let line = format!("\nbranchpod: command app: {notice}\n");
         assert!(stderr.contains(&line), "{stderr}");
         assert!(!s.worktree.join("destroyed").exists());

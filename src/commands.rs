@@ -56,10 +56,11 @@ pub(crate) struct Record {
     /// references was never captured (an interrupted or failed creation) or could not be used.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) destroy_unresolved: Option<Vec<String>>,
-    /// `create` failed and printed nothing, or never ran: nothing is known that the
-    /// `destroy_unresolved` could be for.
+    /// `create` failed, and what it printed decided about a `destroy` that needs it
+    /// ([`after_failure`]): that is in `destroy`, or there is nothing to undo. Not set if `create`
+    /// failed in a way that leaves it open what exists.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub(crate) created_nothing: bool,
+    pub(crate) create_failed: bool,
 }
 
 /// A rendered command resource, ready to be created.
@@ -261,7 +262,7 @@ fn plan_inner(spec: &CommandSpec, cwd: &Path, vars: &Vars, pod_dir: &Path) -> Re
         },
         destroy: None,
         destroy_unresolved: None,
-        created_nothing: false,
+        create_failed: false,
     };
 
     // Its own `destroy` may reference the file, whose path is known already.
@@ -356,21 +357,20 @@ fn render_own_destroy(plan: &Plan, argv: &[String], stdout: &str) -> Result<Vec<
 pub(crate) fn after_failure(plan: &Plan, error: &anyhow::Error) -> Option<Record> {
     let argv = plan.record.destroy_unresolved.as_ref()?;
     let mut record = plan.record.clone();
+    record.create_failed = true;
     if error.is::<NotStarted>() {
-        record.created_nothing = true;
         return Some(record);
     }
     // Any other error is not about a command that failed: it could not be waited for, or it
     // succeeded with output that is no use.
     let failed = error.downcast_ref::<Failed>()?;
+    // Killed by a signal: what it printed may be cut short. It may have made something and not have
+    // come to its id, and the start of an id can be the id of something else.
+    failed.status.code()?;
     let stdout = decode_stdout(failed.stdout.clone()).ok()?;
     if stdout.is_empty() {
-        record.created_nothing = true;
         return Some(record);
     }
-    // Killed by a signal: what it printed may be cut short, and the start of an id can be the id
-    // of something else.
-    failed.status.code()?;
     record.destroy = Some(render_own_destroy(plan, argv, &stdout).ok()?);
     record.destroy_unresolved = None;
     Some(record)
@@ -409,19 +409,34 @@ message_error!(
     NeverCaptured
 );
 
-/// What to tell the user if [`destroy`] had nothing to undo because `create` had failed.
-pub(crate) const CREATED_NOTHING: &str = "`create` had failed without printing anything, so there is \
-    nothing known to undo; if it made something all the same, remove it by hand";
+/// What to tell the user once [`destroy`] is done with a resource whose `create` had failed: what
+/// that printed need not have been an id, or all there was to tell.
+pub(crate) fn notice(record: &Record) -> Option<&'static str> {
+    if !record.create_failed {
+        None
+    } else if record.destroy.is_some() {
+        Some(
+            "`create` had failed, and `destroy` was run with what it had printed; if something is \
+             still there, remove it by hand",
+        )
+    } else {
+        Some(
+            "`create` failed or could not be started, and printed nothing on stdout, so there is \
+             nothing known to undo; if it made something all the same, remove it by hand",
+        )
+    }
+}
 
 /// Runs the recorded `destroy` in `cwd`: the worktree root while it exists, otherwise any
-/// directory of `bp`'s own. Returns `false` for a resource without a `destroy` command, or one that
-/// was never created ([`Record::created_nothing`]): as far as `bp` knows, there is nothing to undo.
+/// directory of `bp`'s own. Returns `false` for a resource without a `destroy` command, or whose
+/// `create` failed and named nothing ([`Record::create_failed`]): as far as `bp` knows, there is
+/// nothing to undo.
 ///
 /// Fails when `destroy` depends on output that was never captured: the resource may exist and
 /// is left for `bp gc`.
 pub(crate) fn destroy(record: &Record, cwd: &Path) -> Result<bool> {
     let Some(argv) = &record.destroy else {
-        if record.created_nothing {
+        if record.create_failed {
             return Ok(false);
         }
         if let Some(argv) = &record.destroy_unresolved {
@@ -845,7 +860,7 @@ mod tests {
             file: None,
             destroy: None,
             destroy_unresolved: None,
-            created_nothing: false,
+            create_failed: false,
         };
         export("net", &empty, &mut vars);
         let dir = tempfile::tempdir().unwrap();
@@ -1003,7 +1018,7 @@ mod tests {
             file: None,
             destroy: Some(strings(&["docker", "version"])),
             destroy_unresolved: None,
-            created_nothing: false,
+            create_failed: false,
         };
         let err = format!("{:#}", destroy(&record, &gone).unwrap_err());
         assert!(err.contains("does not exist"), "{err}");
@@ -1086,8 +1101,8 @@ mod tests {
         let destroy = strings(&["rm", "feature-x-1a2b3c4d", "abc"]);
         assert_eq!(record.destroy, Some(destroy));
         assert_eq!(
-            (record.destroy_unresolved, record.created_nothing),
-            (None, false)
+            (record.destroy_unresolved, record.create_failed),
+            (None, true)
         );
         // Only as a part of `destroy`.
         assert_eq!(record.stdout, None);
@@ -1097,7 +1112,7 @@ mod tests {
     fn a_create_that_failed_and_printed_nothing_has_nothing_to_undo() {
         for blank in ["", " \r\n\n", "\u{feff}\n"] {
             let record = fail_with(blank.as_bytes(), "exit 3").unwrap();
-            assert!(record.created_nothing && record.destroy.is_none());
+            assert!(record.create_failed && record.destroy.is_none());
             assert!(!destroy(&record, Path::new("unused")).unwrap());
             let json = serde_json::to_value(&record).unwrap();
             assert_eq!(serde_json::from_value::<Record>(json).unwrap(), record);
@@ -1121,7 +1136,8 @@ mod tests {
     #[test]
     fn output_that_a_signal_may_have_cut_short_does_not_reach_destroy() {
         assert_eq!(fail_with(b"abc", "kill -9 $$"), None);
-        assert!(fail_with(b"", "kill -9 $$").unwrap().created_nothing);
+        // Nothing at all is the extreme case of that.
+        assert_eq!(fail_with(b"", "kill -9 $$"), None);
     }
 
     #[test]
@@ -1142,7 +1158,7 @@ mod tests {
         ] {
             let plan = plan(&spec, &cwd, &vars()).unwrap();
             let err = create(&plan).unwrap_err();
-            let found = after_failure(&plan, &err).map(|r| r.created_nothing);
+            let found = after_failure(&plan, &err).map(|r| r.create_failed);
             assert_eq!(found, expected.then_some(true), "{err:#}");
         }
     }
@@ -1226,7 +1242,7 @@ mod tests {
             file: None,
             destroy: Some(cat(&out)),
             destroy_unresolved: None,
-            created_nothing: false,
+            create_failed: false,
         };
         // The worktree is gone: any existing directory will do.
         let elsewhere = tempfile::tempdir().unwrap();
@@ -1249,7 +1265,7 @@ mod tests {
             file: None,
             destroy: None,
             destroy_unresolved: None,
-            created_nothing: false,
+            create_failed: false,
         };
         assert!(!destroy(&nothing, dir.path()).unwrap());
 
@@ -1274,11 +1290,11 @@ mod tests {
             file: None,
             destroy: Some(strings(&["docker", "rm", "-f", "-v", "abc"])),
             destroy_unresolved: None,
-            created_nothing: false,
+            create_failed: false,
         };
         let json = serde_json::to_value(&record).unwrap();
         assert!(json.get("destroy_unresolved").is_none(), "{json}");
-        assert!(json.get("created_nothing").is_none(), "{json}");
+        assert!(json.get("create_failed").is_none(), "{json}");
         // Written and read as before `output = "file"`.
         assert!(json.get("file").is_none(), "{json}");
         assert_eq!(serde_json::from_value::<Record>(json).unwrap(), record);

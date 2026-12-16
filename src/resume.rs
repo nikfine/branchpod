@@ -150,11 +150,15 @@ pub(crate) fn resume(
         warnings: Vec::new(),
     };
     if let Err(e) = start(store, wt, launcher, plan, resources, &mut report, on_item) {
-        return Err(e.context(format!(
-            "pod {} is not up again (`branchpod down {}` removes it)",
-            report.pod.id,
-            up::quote(&wt.root)
-        )));
+        let id = &report.pod.id;
+        let text = if e.is::<Hangs>() {
+            // `down` would wait for the supervisor.
+            format!("pod {id} is not up again")
+        } else {
+            let path = up::quote(&wt.root);
+            format!("pod {id} is not up again (`branchpod down {path}` removes it)")
+        };
+        return Err(e.context(text));
     }
     Ok(report)
 }
@@ -896,6 +900,34 @@ mod tests {
             assert_eq!(fs::read_to_string(r.linked.join(".env")).unwrap(), "edited");
             down(&r);
         }
+    }
+
+    /// Found only once the commands were started: no `down` is advised then either.
+    #[cfg(unix)]
+    #[test]
+    fn a_supervisor_that_hangs_after_the_commands_is_to_be_ended_too() {
+        let r = setup();
+        let config = config(&["web"]);
+        let (first, _reaper) = up(&r, &config);
+        first.unwrap();
+        wait_for_service(&r, "web");
+        let sup = process(&r, "supervisor");
+        let hook = r.linked.join("hook");
+        fs::write(&hook, format!("kill -STOP {}; sleep 1\n", sup.pid)).unwrap();
+        let failure = Failure::of_up(&run(&r, &config).unwrap_err(), &r.linked);
+        let hint = failure.hint.unwrap();
+        assert!(failure.message.contains("is not up again: "), "{hint}");
+        let end = format!("end process {}\n", sup.pid);
+        assert!(hint.contains(&end), "{hint}");
+        for text in [&failure.message, &hint] {
+            assert!(!text.contains("branchpod down"), "{text}");
+        }
+        fs::remove_file(hook).unwrap();
+        proc::kill(sup).unwrap();
+        assert!(proc::wait_gone(sup, Duration::from_secs(10)));
+        let (again, _reaper) = up(&r, &config);
+        assert_eq!(again.unwrap().report.outcome, Outcome::Restarted);
+        down(&r);
     }
 
     /// `start` of a command may take long.
