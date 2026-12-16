@@ -208,7 +208,9 @@ fn look_with(
         let (state, hint) = match work {
             Some(work) => (Health::Busy, Some(busy_hint(&work, &pod, hang))),
             None if good => (Health::Healthy, None),
-            None if startable(&pod, &problems) => (Health::Degraded, Some(up_hint(&pod))),
+            None if startable(&pod, &problems, hang.is_some()) => {
+                (Health::Degraded, Some(up_hint(&pod, hang)))
+            }
             None => (Health::Degraded, Some(down_hint(&pod, hang))),
         };
         return Ok(Some(Report {
@@ -373,7 +375,8 @@ fn problems(views: &[View]) -> Vec<Problem> {
         .collect()
 }
 
-/// What to do about a supervisor that hangs: `bp down` waits for its answer, however long that takes.
+/// What to do about a supervisor that hangs: `bp up` refuses to work with it, and `bp down` waits for
+/// its answer, however long that takes.
 pub(crate) fn hang(supervisor: &Supervisor, process: Option<ProcId>) -> Option<String> {
     let Supervisor::Unresponsive { hangs: true, .. } = supervisor else {
         return None;
@@ -388,13 +391,15 @@ pub(crate) fn hang(supervisor: &Supervisor, process: Option<ProcId>) -> Option<S
 }
 
 /// Whether `bp up` can deal with the problems of a pod. Not if its worktree is gone, or if an older
-/// version created it: `up` would refuse, or be about another worktree.
-fn startable(pod: &PodMeta, problems: &[Problem]) -> bool {
+/// version created it: `up` would refuse, or be about another worktree. A supervisor that `hangs` will
+/// have been ended by then.
+fn startable(pod: &PodMeta, problems: &[Problem], hangs: bool) -> bool {
     let known = pod.unfinished.is_none() && pod.mark.is_some() && pod.config_hash.is_some();
     known
         && pod.worktree.join(".git").exists()
         && problems.iter().all(|p| match (p.kind, &p.is) {
             (Kind::Service, is) => *is != Is::State(State::Unknown),
+            (Kind::Supervisor, Is::State(State::Unresponsive)) => hangs,
             (Kind::Supervisor, is) => matches!(is, Is::State(State::Gone | State::NotStarted)),
             _ => false,
         })
@@ -402,8 +407,12 @@ fn startable(pod: &PodMeta, problems: &[Problem]) -> bool {
 
 /// The next step for a pod of which only processes do not run. With the path: the caller may be in
 /// another worktree.
-fn up_hint(pod: &PodMeta) -> String {
-    format!("run `branchpod up {}`", up::quote(&pod.worktree))
+fn up_hint(pod: &PodMeta, hang: Option<String>) -> String {
+    let step = format!("run `branchpod up {}`", up::quote(&pod.worktree));
+    match hang {
+        Some(hang) => format!("{hang}, then {step}"),
+        None => step,
+    }
 }
 
 /// The same for a pod that has to be taken down. Two commands, not `a && b`, which not every shell
@@ -882,6 +891,9 @@ mod tests {
         let text = down_hint(&meta(None), hang.clone());
         assert!(text.contains("end process 7, then run"), "{text}");
         assert!(text.ends_with(&steps), "{text}");
+        let text = up_hint(&meta(None), hang.clone());
+        let step = format!("end process 7, then run `branchpod up {path}`");
+        assert!(text.ends_with(&step), "{text}");
 
         let text = busy_hint("branchpod down (pid 5)", &meta(None), None);
         assert!(
@@ -927,7 +939,7 @@ mod tests {
             },
         ] {
             fs::create_dir_all(&pod.worktree).unwrap();
-            assert!(!startable(&pod, &exited()), "{pod:?}");
+            assert!(!startable(&pod, &exited(), true), "{pod:?}");
         }
         for (problems, expected) in [
             (exited(), true),
@@ -952,8 +964,10 @@ mod tests {
                 false,
             ),
         ] {
-            assert_eq!(startable(&pod, &problems), expected, "{problems:?}");
+            assert_eq!(startable(&pod, &problems, false), expected, "{problems:?}");
         }
+        let unresponsive = p(Supervisor, Is::State(State::Unresponsive));
+        assert!(startable(&pod, &[unresponsive], true));
     }
 
     #[test]

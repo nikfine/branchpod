@@ -193,7 +193,8 @@ Anything created by one command and removed by another: a container, a volume, a
 
 **`output = "stdout"`** is UTF-8 text without surrounding whitespace, available to later commands and services as
 `{{command.<name>.stdout}}`. If `create` prints nothing, there is no such variable and a reference to it fails. The
-text is recorded and shown by `up` and `status --json`.
+text is recorded and shown by `up` and `status --json`. If `create` fails, its output is neither shown nor recorded,
+except as a part of a `destroy` that needs it.
 
 **`output = "file"`** keeps the output byte for byte in a file, whose absolute path is `{{command.<name>.file}}`;
 `{{command.<name>.stdout}}` is then not available. Use it for output that may hold secrets, such as an env file: it
@@ -224,9 +225,17 @@ built-in variables, ports, the output of earlier commands, and its own output. `
 
 - Every value in it must be a single line without a NUL character, also before filters: a warning printed next to
   an id must not become part of it. Otherwise `up` fails.
-- If it uses its own `stdout`, `create` must print exactly one line. If `create` fails or is interrupted, the output
-  is unknown: `destroy` cannot run and `down` exits with 3. A name that is known beforehand, such as
-  `example-{{pod.id}}`, or `output = "file"` does not have this problem.
+- If it uses its own `stdout`, `create` must print exactly one line: the id of what it made, and nothing else, also when
+  it fails.
+  - If `create` fails and printed one line, `destroy` is run with that, as after a success. `docker run -d` prints the
+    id of a container that it created but could not start.
+  - If it fails and printed nothing, or could not be started, `down` runs nothing for it and says so in a notice. A
+    script that makes something and then fails should therefore print what it made, or clean up itself.
+  - If `up` was killed while it ran, if it printed several lines or not UTF-8, if a signal ended it after it had printed
+    something, or if it succeeded and printed nothing, something may exist that cannot be named: `down` exits with 3
+    each time.
+
+  A name that is known beforehand, such as `example-{{pod.id}}`, or `output = "file"` does not have this problem.
 - It also runs when `create` failed, since the resource may exist in part. It should succeed if there is nothing to
   remove; otherwise `down` keeps exiting with 3. With `output = "file"` the file may then be missing.
 

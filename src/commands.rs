@@ -22,7 +22,7 @@ use std::fmt;
 use std::fs;
 use std::io;
 use std::path::{Component, Path, PathBuf};
-use std::process::{Command, ExitStatus, Stdio};
+use std::process::{Child, Command, ExitStatus, Stdio};
 
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
@@ -56,6 +56,10 @@ pub(crate) struct Record {
     /// references was never captured (an interrupted or failed creation) or could not be used.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) destroy_unresolved: Option<Vec<String>>,
+    /// `create` failed and printed nothing, or never ran: nothing is known that the
+    /// `destroy_unresolved` could be for.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) created_nothing: bool,
 }
 
 /// A rendered command resource, ready to be created.
@@ -77,11 +81,18 @@ pub(crate) struct Output {
 
 /// A command ran and exited unsuccessfully. Kept as a typed error so that the run log can
 /// write the full stderr; the message quotes only its tail.
-#[derive(Debug)]
 pub(crate) struct Failed {
     pub(crate) program: String,
     pub(crate) status: ExitStatus,
     pub(crate) stderr: String,
+    /// For [`after_failure`]. Shown nowhere, as it may be secret.
+    stdout: Vec<u8>,
+}
+
+impl fmt::Debug for Failed {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Display::fmt(self, f)
+    }
 }
 
 impl fmt::Display for Failed {
@@ -97,6 +108,18 @@ impl fmt::Display for Failed {
 }
 
 impl std::error::Error for Failed {}
+
+/// A command could not be started: nothing of it ever ran.
+#[derive(Debug)]
+struct NotStarted(anyhow::Error);
+
+impl fmt::Display for NotStarted {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{:#}", self.0)
+    }
+}
+
+impl std::error::Error for NotStarted {}
 
 /// `"; stderr:"` followed by the last lines of `stderr`, indented; empty if there is none.
 fn stderr_tail(stderr: &str) -> String {
@@ -238,6 +261,7 @@ fn plan_inner(spec: &CommandSpec, cwd: &Path, vars: &Vars, pod_dir: &Path) -> Re
         },
         destroy: None,
         destroy_unresolved: None,
+        created_nothing: false,
     };
 
     // Its own `destroy` may reference the file, whose path is known already.
@@ -310,15 +334,46 @@ fn create_inner(plan: &Plan) -> Result<Output> {
                 stderr_tail(&run.stderr)
             );
         }
-        let mut vars = plan.vars.clone();
-        vars.set(stdout_var(&plan.name), stdout.as_str());
-        match render_destroy(&vars, &argv) {
+        match render_own_destroy(plan, &argv, &stdout) {
             Ok(destroy) => record.destroy = Some(destroy),
             Err(e) => bail!("{e:#}; {MAY_EXIST}{}", stderr_tail(&run.stderr)),
         }
     }
     record.stdout = Some(stdout);
     Ok(Output { record })
+}
+
+/// The `destroy` of `plan` that needs the `stdout` of its own `create`.
+fn render_own_destroy(plan: &Plan, argv: &[String], stdout: &str) -> Result<Vec<String>> {
+    let mut vars = plan.vars.clone();
+    vars.set(stdout_var(&plan.name), stdout);
+    render_destroy(&vars, argv)
+}
+
+/// What the ledger has to know once [`create`] has failed with `error`, for a `destroy` that needs
+/// the output. `None` if that is no more than the intent: there is no such `destroy`, or something
+/// may exist that cannot be named.
+pub(crate) fn after_failure(plan: &Plan, error: &anyhow::Error) -> Option<Record> {
+    let argv = plan.record.destroy_unresolved.as_ref()?;
+    let mut record = plan.record.clone();
+    if error.is::<NotStarted>() {
+        record.created_nothing = true;
+        return Some(record);
+    }
+    // Any other error is not about a command that failed: it could not be waited for, or it
+    // succeeded with output that is no use.
+    let failed = error.downcast_ref::<Failed>()?;
+    let stdout = decode_stdout(failed.stdout.clone()).ok()?;
+    if stdout.is_empty() {
+        record.created_nothing = true;
+        return Some(record);
+    }
+    // Killed by a signal: what it printed may be cut short, and the start of an id can be the id
+    // of something else.
+    failed.status.code()?;
+    record.destroy = Some(render_own_destroy(plan, argv, &stdout).ok()?);
+    record.destroy_unresolved = None;
+    Some(record)
 }
 
 fn create_file(plan: &Plan, file: &Path) -> Result<Output> {
@@ -354,14 +409,21 @@ message_error!(
     NeverCaptured
 );
 
+/// What to tell the user if [`destroy`] had nothing to undo because `create` had failed.
+pub(crate) const CREATED_NOTHING: &str = "`create` had failed without printing anything, so there is \
+    nothing known to undo; if it made something all the same, remove it by hand";
+
 /// Runs the recorded `destroy` in `cwd`: the worktree root while it exists, otherwise any
-/// directory of `bp`'s own. Returns `false` for a resource without a `destroy` command: as far as `bp`
-/// knows, there is nothing to undo.
+/// directory of `bp`'s own. Returns `false` for a resource without a `destroy` command, or one that
+/// was never created ([`Record::created_nothing`]): as far as `bp` knows, there is nothing to undo.
 ///
 /// Fails when `destroy` depends on output that was never captured: the resource may exist and
 /// is left for `bp gc`.
 pub(crate) fn destroy(record: &Record, cwd: &Path) -> Result<bool> {
     let Some(argv) = &record.destroy else {
+        if record.created_nothing {
+            return Ok(false);
+        }
         if let Some(argv) = &record.destroy_unresolved {
             return Err(NeverCaptured(format!(
                 "cannot run destroy {argv:?}: the output it needs was never captured or could \
@@ -398,26 +460,18 @@ struct Run {
 /// absolute: a relative program is resolved against it, and Unix would resolve the result again
 /// after changing into `cwd`.
 fn run(argv: &[String], cwd: &Path) -> Result<Run> {
-    debug_assert!(cwd.is_absolute(), "relative cwd {}", cwd.display());
     let (program, args) = argv.split_first().context("empty argument array")?;
-    if !cwd.is_dir() {
-        bail!(
-            "cannot run {program}: directory {} does not exist",
-            cwd.display()
-        );
-    }
-    let output = Command::new(resolve_program(program, cwd, &BTreeMap::new()))
-        .args(args)
-        .current_dir(cwd)
-        .stdin(Stdio::null())
-        .output()
-        .map_err(|e| spawn_error(program, args, e))?;
+    let output = spawn(program, args, cwd)
+        .map_err(NotStarted)?
+        .wait_with_output()
+        .with_context(|| format!("cannot read the output of {program}"))?;
     let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
     if !output.status.success() {
         return Err(Failed {
             program: program.clone(),
             status: output.status,
             stderr,
+            stdout: output.stdout,
         }
         .into());
     }
@@ -425,6 +479,25 @@ fn run(argv: &[String], cwd: &Path) -> Result<Run> {
         stdout: output.stdout,
         stderr,
     })
+}
+
+/// For [`run`]. An error means that the program did not run.
+fn spawn(program: &str, args: &[String], cwd: &Path) -> Result<Child> {
+    debug_assert!(cwd.is_absolute(), "relative cwd {}", cwd.display());
+    if !cwd.is_dir() {
+        bail!(
+            "cannot run {program}: directory {} does not exist",
+            cwd.display()
+        );
+    }
+    Command::new(resolve_program(program, cwd, &BTreeMap::new()))
+        .args(args)
+        .current_dir(cwd)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| spawn_error(program, args, e))
 }
 
 /// A program given as a relative path with a directory part (`./scripts/up.sh`,
@@ -772,6 +845,7 @@ mod tests {
             file: None,
             destroy: None,
             destroy_unresolved: None,
+            created_nothing: false,
         };
         export("net", &empty, &mut vars);
         let dir = tempfile::tempdir().unwrap();
@@ -929,6 +1003,7 @@ mod tests {
             file: None,
             destroy: Some(strings(&["docker", "version"])),
             destroy_unresolved: None,
+            created_nothing: false,
         };
         let err = format!("{:#}", destroy(&record, &gone).unwrap_err());
         assert!(err.contains("does not exist"), "{err}");
@@ -988,12 +1063,110 @@ mod tests {
         );
     }
 
+    /// Runs a `create` that fails, with the contents of `printed` as its output, for a `destroy`
+    /// that needs it (with a filter, which must not hide what cannot be used).
+    fn fail_with(printed: &[u8], unix_end: &str) -> Option<Record> {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("out.txt"), printed).unwrap();
+        let script = if cfg!(windows) {
+            strings(&["cmd", "/d", "/c", "type out.txt& exit 3"])
+        } else {
+            strings(&["sh", "-c", &format!("cat out.txt; {unix_end}")])
+        };
+        let destroy = strings(&["rm", "{{pod.id}}", "{{command.app.stdout | json}}"]);
+        let plan = plan(&spec("app", script, Some(destroy)), dir.path(), &vars()).unwrap();
+        let err = create(&plan).unwrap_err();
+        assert!(err.is::<Failed>(), "{err:#}");
+        after_failure(&plan, &err)
+    }
+
+    #[test]
+    fn a_single_line_of_a_failed_create_is_used_for_destroy() {
+        let record = fail_with(b"\xef\xbb\xbf abc \r\n", "exit 3").unwrap();
+        let destroy = strings(&["rm", "feature-x-1a2b3c4d", "abc"]);
+        assert_eq!(record.destroy, Some(destroy));
+        assert_eq!(
+            (record.destroy_unresolved, record.created_nothing),
+            (None, false)
+        );
+        // Only as a part of `destroy`.
+        assert_eq!(record.stdout, None);
+    }
+
+    #[test]
+    fn a_create_that_failed_and_printed_nothing_has_nothing_to_undo() {
+        for blank in ["", " \r\n\n", "\u{feff}\n"] {
+            let record = fail_with(blank.as_bytes(), "exit 3").unwrap();
+            assert!(record.created_nothing && record.destroy.is_none());
+            assert!(!destroy(&record, Path::new("unused")).unwrap());
+            let json = serde_json::to_value(&record).unwrap();
+            assert_eq!(serde_json::from_value::<Record>(json).unwrap(), record);
+        }
+    }
+
+    #[test]
+    fn unusable_output_of_a_failed_create_does_not_reach_destroy() {
+        for output in [
+            &b"abc\nWARNING\n"[..],
+            b"abc\rx\n",
+            b"a\0b\n",
+            b"\0",
+            b"\xa8\xa4\n",
+        ] {
+            assert_eq!(fail_with(output, "exit 3"), None, "{output:?}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn output_that_a_signal_may_have_cut_short_does_not_reach_destroy() {
+        assert_eq!(fail_with(b"abc", "kill -9 $$"), None);
+        assert!(fail_with(b"", "kill -9 $$").unwrap().created_nothing);
+    }
+
+    #[test]
+    fn a_create_that_never_ran_has_nothing_to_undo() {
+        let dir = tempfile::tempdir().unwrap();
+        let own = || Some(strings(&["rm", "{{command.app.stdout}}"]));
+        let missing = strings(&["bp-no-such-program-7f3a"]);
+        for (spec, cwd, expected) in [
+            (spec("app", missing.clone(), own()), dir.path().into(), true),
+            // The worktree went meanwhile.
+            (
+                spec("app", missing.clone(), own()),
+                dir.path().join("gone"),
+                true,
+            ),
+            // Nothing more to know.
+            (spec("app", missing, None), dir.path().into(), false),
+        ] {
+            let plan = plan(&spec, &cwd, &vars()).unwrap();
+            let err = create(&plan).unwrap_err();
+            let found = after_failure(&plan, &err).map(|r| r.created_nothing);
+            assert_eq!(found, expected.then_some(true), "{err:#}");
+        }
+    }
+
+    #[test]
+    fn a_create_that_succeeded_without_usable_output_may_have_made_something() {
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("out.txt");
+        for output in ["", "a\nb\n"] {
+            fs::write(&out, output).unwrap();
+            let destroy = strings(&["rm", "{{command.app.stdout}}"]);
+            let plan = plan(&spec("app", cat(&out), Some(destroy)), dir.path(), &vars()).unwrap();
+            let err = create(&plan).unwrap_err();
+            assert_eq!(after_failure(&plan, &err), None, "{err:#}");
+        }
+    }
+
     #[test]
     fn stderr_in_the_message_is_limited_to_its_tail() {
         let failed = Failed {
             program: "x".into(),
             status: fail_status(),
             stderr: (1..=50).map(|i| format!("line {i}\n")).collect(),
+            stdout: Vec::new(),
         };
         let message = failed.to_string();
         assert!(!message.contains("line 30\n") && message.contains("line 31\n"));
@@ -1053,6 +1226,7 @@ mod tests {
             file: None,
             destroy: Some(cat(&out)),
             destroy_unresolved: None,
+            created_nothing: false,
         };
         // The worktree is gone: any existing directory will do.
         let elsewhere = tempfile::tempdir().unwrap();
@@ -1075,6 +1249,7 @@ mod tests {
             file: None,
             destroy: None,
             destroy_unresolved: None,
+            created_nothing: false,
         };
         assert!(!destroy(&nothing, dir.path()).unwrap());
 
@@ -1099,9 +1274,11 @@ mod tests {
             file: None,
             destroy: Some(strings(&["docker", "rm", "-f", "-v", "abc"])),
             destroy_unresolved: None,
+            created_nothing: false,
         };
         let json = serde_json::to_value(&record).unwrap();
         assert!(json.get("destroy_unresolved").is_none(), "{json}");
+        assert!(json.get("created_nothing").is_none(), "{json}");
         // Written and read as before `output = "file"`.
         assert!(json.get("file").is_none(), "{json}");
         assert_eq!(serde_json::from_value::<Record>(json).unwrap(), record);
@@ -1236,9 +1413,15 @@ mod tests {
         let plan = plan(&file_spec("env", script, None), dir.path(), &vars()).unwrap();
         let err = create(&plan).unwrap_err();
         assert!(err.downcast_ref::<Failed>().is_some(), "{err:#}");
-        for text in [format!("{err:#}"), format!("{err:?}")] {
+        let failed = err.downcast_ref::<Failed>().unwrap();
+        for text in [
+            format!("{err:#}"),
+            format!("{err:?}"),
+            format!("{failed:?}"),
+        ] {
             assert!(text.contains("boom") && !text.contains("s3cr3t"), "{text}");
         }
+        assert_eq!(after_failure(&plan, &err), None);
         assert!(!dir.path().join("outputs").join("env").exists());
     }
 

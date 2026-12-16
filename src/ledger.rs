@@ -71,8 +71,13 @@ pub(crate) enum Event {
     Moved { data: Value },
     /// Released by teardown or gc.
     Destroyed,
-    /// Creation or teardown failed; the resource may exist partially.
-    Failed { error: String },
+    /// Creation or teardown failed; the resource may exist partially. `data`, if there is any,
+    /// replaces the recorded data: what a failed creation told about the resource.
+    Failed {
+        error: String,
+        #[serde(default, skip_serializing_if = "Value::is_null")]
+        data: Value,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -135,6 +140,14 @@ impl Event {
     /// An intent without data.
     pub(crate) fn intent() -> Event {
         Event::Intent { data: Value::Null }
+    }
+
+    /// A failure that told nothing about the resource.
+    pub(crate) fn failed(error: &str) -> Event {
+        Event::Failed {
+            error: error.to_owned(),
+            data: Value::Null,
+        }
     }
 }
 
@@ -253,9 +266,13 @@ pub(crate) fn state(entries: &[Entry]) -> Vec<ResourceState> {
                 resources[pos].status = Status::Destroyed;
                 resources[pos].error = None;
             }
-            (Event::Failed { error }, Some(pos)) => {
-                resources[pos].status = Status::Failed;
-                resources[pos].error = Some(error.clone());
+            (Event::Failed { error, data }, Some(pos)) => {
+                let r = &mut resources[pos];
+                r.status = Status::Failed;
+                r.error = Some(error.clone());
+                if !data.is_null() {
+                    r.data = data.clone();
+                }
             }
             // An event without a preceding intent can only come from a damaged file; keep it
             // visible rather than drop it.
@@ -268,11 +285,13 @@ pub(crate) fn state(entries: &[Entry]) -> Vec<ResourceState> {
                     _ => Status::Failed,
                 },
                 data: match event {
-                    Event::Created { data } | Event::Moved { data } => data.clone(),
+                    Event::Created { data }
+                    | Event::Moved { data }
+                    | Event::Failed { data, .. } => data.clone(),
                     _ => Value::Null,
                 },
                 error: match event {
-                    Event::Failed { error } => Some(error.clone()),
+                    Event::Failed { error, .. } => Some(error.clone()),
                     _ => None,
                 },
             }),
@@ -314,13 +333,7 @@ mod tests {
             .unwrap();
         ledger.record(Kind::File, ".env", Event::intent()).unwrap();
         ledger
-            .record(
-                Kind::File,
-                ".env",
-                Event::Failed {
-                    error: "denied".into(),
-                },
-            )
+            .record(Kind::File, ".env", Event::failed("denied"))
             .unwrap();
         drop(ledger);
 
@@ -349,22 +362,28 @@ mod tests {
             )
             .unwrap();
         ledger
-            .record(
-                Kind::File,
-                ".env",
-                Event::Failed {
-                    error: "disk full".into(),
-                },
-            )
+            .record(Kind::File, ".env", Event::failed("disk full"))
             .unwrap();
-        drop(ledger);
 
         let s = state(&read(&path).unwrap());
         assert_eq!(s[0].status, Status::Failed);
         assert_eq!(s[0].data, planned);
-        // An intent without data is written exactly as before.
+        // An event without data is written exactly as before.
         let text = fs::read_to_string(&path).unwrap();
         assert!(!text.contains("\"data\":null"), "{text}");
+
+        // A failure that told more; one of `bp down` later does not undo that.
+        let known = json!({"path": "/wt/.env", "more": 1});
+        let failed = Event::Failed {
+            error: "x".into(),
+            data: known.clone(),
+        };
+        ledger.record(Kind::File, ".env", failed).unwrap();
+        ledger
+            .record(Kind::File, ".env", Event::failed("y"))
+            .unwrap();
+        let s = state(&read(&path).unwrap());
+        assert_eq!((&s[0].data, s[0].error.as_deref()), (&known, Some("y")));
     }
 
     #[test]

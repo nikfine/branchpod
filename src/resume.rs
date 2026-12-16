@@ -30,8 +30,6 @@ pub(crate) struct DownFirst {
     pub(crate) reason: String,
     /// The resources that are recorded, for the text.
     pub(crate) listing: Option<String>,
-    /// What to do before that, as `down` would not end otherwise.
-    pub(crate) before: Option<String>,
 }
 
 impl fmt::Display for DownFirst {
@@ -45,6 +43,23 @@ impl fmt::Display for DownFirst {
 }
 
 impl std::error::Error for DownFirst {}
+
+/// The supervisor of the pod hangs. Nothing has to be taken down: once its process is gone, `up`
+/// starts another one.
+#[derive(Debug)]
+pub(crate) struct Hangs {
+    reason: String,
+    /// From [`status::hang`]; `up` comes after it.
+    pub(crate) way_out: String,
+}
+
+impl fmt::Display for Hangs {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.reason)
+    }
+}
+
+impl std::error::Error for Hangs {}
 
 pub(crate) fn down_first(reason: impl Into<String>) -> anyhow::Error {
     DownFirst {
@@ -103,7 +118,6 @@ pub(crate) fn resume(
                     meta.id, refusal.reason
                 ),
                 listing: Some(up::listing(resources).trim_end().to_owned()),
-                ..refusal
             }
             .into());
         }
@@ -228,7 +242,7 @@ struct Supervision {
 }
 
 impl Supervision {
-    /// Fails with [`DownFirst`] if it neither works nor is gone.
+    /// Fails with [`Hangs`] or [`DownFirst`] if it neither works nor is gone.
     fn find(meta: &PodMeta, resources: &[ResourceState]) -> Result<Supervision> {
         use status::Supervisor::{Gone, NotStarted, Running};
         let record = status::supervisor_record(resources);
@@ -248,12 +262,10 @@ impl Supervision {
             }),
             _ => {
                 let reason = format!("the supervisor of pod {} cannot be used as it is", meta.id);
-                Err(DownFirst {
-                    reason,
-                    listing: None,
-                    before: status::hang(&observed, process),
-                }
-                .into())
+                Err(match status::hang(&observed, process) {
+                    Some(way_out) => Hangs { reason, way_out }.into(),
+                    None => down_first(reason),
+                })
             }
         }
     }
@@ -623,9 +635,9 @@ mod tests {
 
         // So can a service that was not started: no reason either, whatever its status.
         let mut journal = Ledger::open(&r.store.ledger_path(&id(&r))).unwrap();
-        let error = "no".to_owned();
-        let failed = Event::Failed { error };
-        journal.record(Kind::Service, "web", failed).unwrap();
+        journal
+            .record(Kind::Service, "web", Event::failed("no"))
+            .unwrap();
         drop(journal);
         let (again, _reaper) = up(&r, &good);
         assert_eq!(again.unwrap().report.outcome, Outcome::Restarted);
@@ -771,14 +783,14 @@ mod tests {
         fs::write(&path, &before).unwrap();
 
         let mut journal = Ledger::open(&path).unwrap();
-        let error = "no".to_owned();
-        let failed = Event::Failed { error };
-        journal.record(Kind::Command, "app", failed).unwrap();
+        journal
+            .record(Kind::Command, "app", Event::failed("no"))
+            .unwrap();
         refused(&good, "command \"app\" is failed");
     }
 
-    /// It takes the request and does not answer: `bp down` would wait for it, and a second one must
-    /// not be started beside it.
+    /// It takes the request and does not answer: a second one must not be started beside it. Once it
+    /// is gone, `up` alone is enough.
     #[test]
     fn a_supervisor_that_hangs_is_neither_used_nor_replaced() {
         let r = setup();
@@ -802,19 +814,68 @@ mod tests {
             .unwrap();
         let before = ledger(&r);
         let failure = Failure::of_up(&run(&r, &config).unwrap_err(), &r.linked);
-        assert_eq!(failure.code, Code::DownFirst);
+        // Not `down_first`: whoever goes by that would run `down`, which waits for the answer.
+        assert_eq!(failure.code, Code::Failed);
         assert!(failure.message.contains("cannot be used"), "{failure:?}");
-        // `down` would wait for the supervisor, so its end comes first.
         let path = up::quote(&r.linked);
         let hint = format!(
             "the supervisor does not answer; if that does not change, end process {}\n\
-             then take the pod down: branchpod down {path}\n\
              and then run it again: branchpod up {path}",
             std::process::id()
         );
         assert_eq!(failure.hint.unwrap(), hint);
         assert_eq!((ledger(&r), starts(&r)), (before, 0));
         drop(server);
+    }
+
+    /// A real one, stopped by a signal. What it ran goes on, or has ended like it.
+    #[cfg(unix)]
+    #[test]
+    fn up_is_enough_once_a_supervisor_that_hung_was_ended() {
+        for survives in [true, false] {
+            let r = setup();
+            let config = config(&["web"]);
+            let (first, _reaper) = up(&r, &config);
+            first.unwrap();
+            wait_for_service(&r, "web");
+            fs::write(r.linked.join(".env"), "edited").unwrap();
+            let (sup, web) = (process(&r, "supervisor"), process(&r, "web"));
+            // SAFETY: plain system call on a process of ours, which the reaper kills.
+            assert_eq!(unsafe { libc::kill(sup.pid as _, libc::SIGSTOP) }, 0);
+            // The signal takes effect a moment after that.
+            let endpoint = status::supervisor_record(&resources(&r)).unwrap().endpoint;
+            let wait = Duration::from_millis(200);
+            while supervisor::services_within(&endpoint, wait).is_ok() {}
+
+            let err = run(&r, &config).unwrap_err();
+            let hint = Failure::of_up(&err, &r.linked).hint.unwrap();
+            assert!(
+                hint.contains(&format!("end process {}\n", sup.pid)) && !hint.contains("down"),
+                "{hint}"
+            );
+            let recorded = || status::Recorded {
+                meta: r.store.meta(&id(&r)).unwrap().unwrap(),
+                resources: resources(&r),
+            };
+            let pod_dir = r.store.pod_dir(&id(&r));
+            let report = status::look(&pod_dir, || Ok(Some(recorded())), |_| None);
+            let health = serde_json::to_value(report.unwrap().unwrap().health).unwrap();
+            let path = up::quote(&r.linked);
+            let steps = format!("end process {}, then run `branchpod up {path}`", sup.pid);
+            let hint = health["hint"].as_str().unwrap();
+            assert!(hint.ends_with(&steps), "{hint}");
+            proc::kill(sup).unwrap();
+            assert!(proc::wait_gone(sup, Duration::from_secs(10)));
+            if !survives {
+                end([web, web]);
+            }
+            let (again, _reaper) = up(&r, &config);
+            assert_eq!(again.unwrap().report.outcome, Outcome::Restarted);
+            assert!(!proc::is_running(web), "two of them");
+            assert!(proc::is_running(process(&r, "web")));
+            assert_eq!(fs::read_to_string(r.linked.join(".env")).unwrap(), "edited");
+            down(&r);
+        }
     }
 
     /// `start` of a command may take long.

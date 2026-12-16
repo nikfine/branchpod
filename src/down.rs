@@ -11,6 +11,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use serde::de::DeserializeOwned;
+use serde_json::Value;
 
 use crate::files::{self, EntryType};
 use crate::ledger::{Event, Kind, Ledger, ResourceState, Status};
@@ -27,9 +28,12 @@ pub(crate) const DYING_WAIT: Duration = Duration::from_secs(1);
 pub(crate) struct Step {
     pub(crate) kind: Kind,
     pub(crate) name: String,
-    /// Nothing was done, and the resource does not count as left: a command without `destroy`, or a file
-    /// that went with its worktree, with another worktree at the path now.
+    /// Nothing was done, and the resource does not count as left: a command without `destroy` or whose
+    /// `create` made nothing that is known of, or a file that went with its worktree, with another
+    /// worktree at the path now.
     pub(crate) nothing_to_undo: bool,
+    /// For the user, although the resource is not left.
+    pub(crate) notice: Option<&'static str>,
     /// `None` when the resource is gone.
     pub(crate) error: Option<String>,
     /// Left for good: another `bp down` cannot do better.
@@ -101,7 +105,10 @@ pub(crate) fn teardown(store: &Store, meta: &PodMeta) -> Result<Report> {
                 };
             let event = match &error {
                 None => Event::Destroyed,
-                Some(e) => Event::Failed { error: e.clone() },
+                Some(e) => Event::Failed {
+                    error: e.clone(),
+                    data: Value::Null,
+                },
             };
             // Unrecorded, a destroyed resource is still live in the ledger: the next `bp down`
             // visits it again, which is harmless because every step is idempotent.
@@ -111,10 +118,13 @@ pub(crate) fn teardown(store: &Store, meta: &PodMeta) -> Result<Report> {
                     Some(prev) => format!("{prev}; {e:#}"),
                 });
             }
+            let created_nothing = r.kind == Kind::Command
+                && data::<commands::Record>(r).is_ok_and(|c| c.created_nothing);
             steps.push(Step {
                 kind: r.kind,
                 name: r.name.clone(),
                 nothing_to_undo: !undone,
+                notice: created_nothing.then_some(commands::CREATED_NOTHING),
                 error,
                 stuck,
             });
@@ -543,6 +553,24 @@ mod tests {
         let state = s.store.resources(&s.meta.id).unwrap();
         let image = state.iter().find(|r| r.name == "image").unwrap();
         assert_eq!(image.status, Status::Destroyed);
+    }
+
+    /// As 0.2 left them: a `create` that failed, and one that was interrupted.
+    #[test]
+    fn a_command_whose_output_was_never_recorded_is_left() {
+        let s = setup(true);
+        let data =
+            json!({ "create": ["x"], "destroy_unresolved": ["rm", "{{command.app.stdout}}"] });
+        let intent = || Event::Intent { data: data.clone() };
+        s.record(Kind::Command, "killed", vec![intent()]);
+        s.record(Kind::Command, "failed", vec![intent(), Event::failed("x")]);
+        for _ in 0..2 {
+            let report = s.teardown().unwrap();
+            assert_eq!(report.leftovers().count(), 2);
+            for step in &report.steps {
+                assert!(step.stuck && step.notice.is_none(), "{step:?}");
+            }
+        }
     }
 
     #[test]

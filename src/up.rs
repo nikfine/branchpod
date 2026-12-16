@@ -324,9 +324,18 @@ fn provision(
         let started = Instant::now();
         let plan = commands::plan(spec, &wt.root, vars, &pod_dir)?;
         let intent = serde_json::to_value(&plan.record)?;
-        let record = step(journal, Kind::Command, &spec.name, intent, || {
-            commands::create(&plan).map(|out| out.record)
-        })?;
+        let record = step_or(
+            journal,
+            Kind::Command,
+            &spec.name,
+            intent,
+            || commands::create(&plan).map(|out| out.record),
+            // Not known, it stays what the intent says.
+            |error| {
+                let record = commands::after_failure(&plan, error);
+                record.map_or(Value::Null, |r| serde_json::to_value(r).unwrap_or_default())
+            },
+        )?;
         commands::export(&spec.name, &record, vars);
         on_item(&Item {
             kind: Kind::Command,
@@ -433,6 +442,19 @@ fn step<T: Serialize>(
     intent: Value,
     create: impl FnOnce() -> Result<T>,
 ) -> Result<T> {
+    step_or(journal, kind, name, intent, create, |_| Value::Null)
+}
+
+/// The same; `left` tells from the error what is known of the resource now, if that is more than the
+/// intent has.
+fn step_or<T: Serialize>(
+    journal: &mut Journal,
+    kind: Kind,
+    name: &str,
+    intent: Value,
+    create: impl FnOnce() -> Result<T>,
+    left: impl FnOnce(&anyhow::Error) -> Value,
+) -> Result<T> {
     // Set before the write: a failed write may still have reached the file.
     journal.wrote = true;
     let ledger = &mut journal.ledger;
@@ -447,6 +469,7 @@ fn step<T: Serialize>(
         Err(error) => {
             let failed = Event::Failed {
                 error: format!("{error:#}"),
+                data: left(&error),
             };
             if let Err(e) = ledger.record(kind, name, failed) {
                 return Err(error.context(format!("the failure was not recorded either: {e:#}")));

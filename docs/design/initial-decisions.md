@@ -106,7 +106,8 @@ Rules:
 - **Why not a run log for that.** A log of every invocation (#9) tells more: runs refused before the first
   resource, `start` of commands. It is also much more to build, and the ledger has the times already.
 - Known limitation until `gc` exists: a resource that cannot be undone from the ledger (a command whose
-  `destroy` needs output never captured, kinds without teardown yet) keeps `bp down` at exit code `3`;
+  `destroy` needs output that is not known or cannot be used, see "A `create` that fails", kinds without teardown yet)
+  keeps `bp down` at exit code `3`;
   there is no way to forget it. For the command `down` says so, and advises a worktree at another path instead of
   another `down`.
 
@@ -365,6 +366,18 @@ a short secret gives it away. What is in `saved` already stays there: it is the 
   become part of it. Nor may it contain a NUL (UTF-16 output), which no process can be given. Both hold for
   the values it uses before filters too, since `json` would turn these characters into escapes. Output that
   no `destroy` depends on is kept whole.
+- **A `create` that fails** may have made something. Where `destroy` needs its output, what
+  it printed decides, and the ledger records that with the failure:
+  - a single line that would do after a success: `destroy` is rendered with it. `docker run -d` prints the id of a
+    container that it could not start. The output is recorded only as a part of `destroy`;
+  - nothing, or it could not be started at all: there is nothing to undo, and `down` says so in a notice (`notice` of the
+    resource in `--json`). Accepted risk: a script that makes something, fails and prints nothing is not listed as left.
+    A path that is taken for good is worse;
+  - anything else is left for good, as something may exist that cannot be named: `bp` was killed meanwhile (the intent is
+    all there is), several lines, not UTF-8, or success without output. Also a line printed by a command that a signal
+    ended: it may be cut short, and the start of an id can be the id of something else. Windows does not tell that;
+  - records of 0.2 do not say what was printed, and are left as before.
+  - Rejected: an option that makes `down` forget what is left. Callers would use it by habit and lose containers.
 - A program given as a relative path with a directory part (`./scripts/up.sh`) is resolved against the
   command's working directory on every platform; Windows would otherwise resolve it against `bp`'s own.
   A bare name is searched on `PATH`.
@@ -480,8 +493,9 @@ destroy = ["docker", "rm", "-f", "-v", "bp-{{pod.id}}"]
   the resource took: planning, creating and recording it. The output of commands is not streamed.
 - Whatever fails once the worktree is known, stderr ends with what to do next. That is the `branchpod up <path>` to
   run again, as a hook that calls `up` often does not show the path. If `up` would be refused until `down` has run,
-  `branchpod down <path>` comes on a line before it, and before that the process to end if `down` would wait for a
-  supervisor that hangs. No command is given where repeating it is no use: without a configuration there is nothing to
+  `branchpod down <path>` comes on a line before it. If the supervisor hangs, the process to end does, and no `down`: once
+  it is gone `up` starts another one, while `down` would delete edited copies (and wait for the supervisor, if it is run
+  too early). No command is given where repeating it is no use: without a configuration there is nothing to
   do (a hook may call `up` in every worktree, and an agent must not make a configuration up for that), and in the main
   checkout with file rules another path is needed. These lines and the error code of `--json` are decided in one place, so they agree.
 - Output that nobody reads any more (a closed pipe) does not stop `up`.
@@ -512,7 +526,8 @@ that deletes copied directories with what was changed in them, and the data of c
 - **Services.** One that runs is not touched. One that does not is stopped, as `down` would, for what is left of
   its tree, and started again: under its supervisor if that answers, otherwise under a new one with an endpoint
   of its own. A supervisor that neither answers nor is gone is refused, before anything is started. It is asked
-  again after the commands, which take their time.
+  again after the commands, which take their time. One that hangs is not killed by `up`, which cannot tell it from
+  a slow one: the user is told which process to end.
 - **Ports** are not checked: the pod's own container may hold them, and `bp` could not tell it from a stranger.
   Who needs a port that is taken fails and says so; another one takes `down` and `up`.
 - **Interruption.** Services and their supervisor are recorded as in a first `up`, so `down` works at any point
@@ -580,7 +595,8 @@ The ledger says what was created; `bp status` adds what has become of it. It onl
 - **The hint** names the worktree, as the caller may be in another one. It is `bp up` if all that is wrong is that
   processes do not run and `up` would know the worktree, otherwise `bp down` and `bp up`: two commands, not `a && b`, which Windows PowerShell does
   not have. For a supervisor that took the request and does not answer it says to end
-  that process first, also while the pod is busy: `bp down` waits for the answer.
+  that process first, also while the pod is busy: `bp down` waits for the answer, and `bp up` refuses. If nothing else is
+  wrong, `bp up` is all that comes after it.
 - **The end of the log** of a service that is not running: 10 lines, at most 4 KB, also in the text output.
   Bytes that are not UTF-8 are replaced (`lossy`), and in the text control characters too; `bp logs` has the
   bytes. A service may have printed secrets: they are shown like the rest, nothing is masked, and whoever
@@ -667,7 +683,7 @@ The documents are in [commands.md](../commands.md#json). The rules behind them:
   | `config_invalid` | correct the configuration |
   | `down_first` | `down`, then `up`: refused, nothing was created |
   | `incomplete` | fix the cause, then `down`, then `up`: stopped midway |
-  | `failed` | read the message |
+  | `failed` | read the message; also for a supervisor that hangs, as `down` would wait for it and is not needed |
 
   `down_first` and `incomplete` are two codes, as without the fix the second would go round in circles.
 - Rejected codes: a busy pod (never an error, `up` and `down` wait); no free port (it happens midway, so the next step
