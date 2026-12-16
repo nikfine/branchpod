@@ -26,18 +26,18 @@ use crate::{commands, control, down, ports, proc, services, status};
 
 /// Why a pod cannot be resumed and has to be taken down first.
 #[derive(Debug)]
-struct Mismatch(String);
+pub(crate) struct DownFirst(String);
 
-impl fmt::Display for Mismatch {
+impl fmt::Display for DownFirst {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(&self.0)
     }
 }
 
-impl std::error::Error for Mismatch {}
+impl std::error::Error for DownFirst {}
 
-fn mismatch(reason: impl Into<String>) -> anyhow::Error {
-    Mismatch(reason.into()).into()
+fn down_first(reason: impl Into<String>) -> anyhow::Error {
+    DownFirst(reason.into()).into()
 }
 
 /// What to do about a command of the pod.
@@ -81,12 +81,13 @@ pub(crate) fn resume(
     let vars = up::builtin_vars(&meta.id, wt);
     let plan = match plan(config, wt, vars, &store.pod_dir(&meta.id), &meta, resources) {
         Ok(plan) => plan,
-        Err(e) if e.is::<Mismatch>() => bail!(
-            "pod {} already has resources recorded, and {e}:\n{}run `branchpod down {}` first",
-            meta.id,
-            up::listing(resources),
-            up::quote(&wt.root)
-        ),
+        Err(e) if e.is::<DownFirst>() => {
+            return Err(down_first(format!(
+                "pod {} already has resources recorded, and {e}:\n{}",
+                meta.id,
+                up::listing(resources).trim_end()
+            )));
+        }
         Err(e) => return Err(e),
     };
 
@@ -110,7 +111,7 @@ pub(crate) fn resume(
     Ok(report)
 }
 
-/// Renders what is to be started from the config and what is recorded. Fails with [`Mismatch`] if
+/// Renders what is to be started from the config and what is recorded. Fails with [`DownFirst`] if
 /// the pod is not of this config or not of this worktree, or is not complete. Nothing is changed.
 fn plan(
     config: &Config,
@@ -122,25 +123,28 @@ fn plan(
 ) -> Result<Plan> {
     match meta.unfinished {
         None => {}
-        Some(Unfinished::Up) => return Err(mismatch("`bp up` did not finish")),
-        Some(Unfinished::Down) => return Err(mismatch("`bp down` did not finish")),
-        Some(Unfinished::Other) => return Err(mismatch("another `bp` command did not finish")),
+        Some(Unfinished::Up) => return Err(down_first("`bp up` did not finish")),
+        Some(Unfinished::Down) => return Err(down_first("`bp down` did not finish")),
+        Some(Unfinished::Other) => return Err(down_first("another `bp` command did not finish")),
     }
     same_worktree(meta, wt)?;
     if meta.config_hash.as_ref() != Some(&config.hash) {
-        return Err(mismatch("the config has changed since `bp up`"));
+        return Err(down_first("the config has changed since `bp up`"));
     }
     for r in resources {
         // Services and their supervisor can be started again, whatever came of them.
         let startable = matches!(r.kind, Kind::Service | Kind::Supervisor);
         if r.status != Status::Live && !startable {
-            return Err(mismatch(format!("{} {:?} is {}", r.kind, r.name, r.status)));
+            return Err(down_first(format!(
+                "{} {:?} is {}",
+                r.kind, r.name, r.status
+            )));
         }
     }
 
     let find = |kind, name: &str| {
         let found = resources.iter().find(|r| r.kind == kind && r.name == name);
-        found.ok_or_else(|| mismatch(format!("{kind} {name:?} is not recorded")))
+        found.ok_or_else(|| down_first(format!("{kind} {name:?} is not recorded")))
     };
     let mut ports = Vec::new();
     for name in config.port.keys() {
@@ -183,11 +187,11 @@ fn plan(
 /// Whether this is the worktree the pod was created for, not a new one at the same path.
 fn same_worktree(meta: &PodMeta, wt: &Worktree) -> Result<()> {
     match &meta.mark {
-        None => Err(mismatch(
+        None => Err(down_first(
             "it was created by a version of bp that did not mark its worktree",
         )),
         Some(mark) if mark.is_on(wt)? => Ok(()),
-        Some(_) => Err(mismatch(
+        Some(_) => Err(down_first(
             "the worktree does not have the mark of the pod: it is probably a new one at the same path",
         )),
     }
@@ -203,7 +207,7 @@ struct Supervision {
 }
 
 impl Supervision {
-    /// Fails if it neither works nor is gone.
+    /// Fails with [`DownFirst`] if it neither works nor is gone.
     fn find(meta: &PodMeta, resources: &[ResourceState]) -> Result<Supervision> {
         use status::Supervisor::{Gone, NotStarted, Running};
         let record = status::supervisor_record(resources);
@@ -221,11 +225,14 @@ impl Supervision {
                 observed,
                 alive,
             }),
-            _ => bail!(
-                "the supervisor of pod {} cannot be used as it is: {}",
-                meta.id,
-                status::down_hint(meta, status::hang(&observed, process))
-            ),
+            _ => {
+                let hang = status::hang(&observed, process);
+                Err(down_first(format!(
+                    "the supervisor of pod {} cannot be used as it is{}",
+                    meta.id,
+                    hang.map(|hang| format!(": {hang}")).unwrap_or_default()
+                )))
+            }
         }
     }
 
@@ -550,11 +557,9 @@ mod tests {
             let (report, _reaper) = up(&r, &config);
             if lost == 3 {
                 // The supervisor answers, but its process was not recorded.
-                let err = format!("{:#}", report.unwrap_err());
-                assert!(
-                    err.contains("cannot be used") && err.contains("bp down"),
-                    "{err}"
-                );
+                let err = report.unwrap_err();
+                assert!(up::needs_down(&err), "{err:#}");
+                assert!(format!("{err:#}").contains("cannot be used"), "{err:#}");
             } else {
                 assert_eq!(report.unwrap().report.outcome, Outcome::Restarted);
                 assert!(proc::is_running(process(&r, "web")));
@@ -579,7 +584,9 @@ mod tests {
         end([process(&r, "supervisor"), process(&r, "web")]);
         let before = ledger(&r);
         let hook = failing_hook(&r);
-        let err = format!("{:#}", run(&r, &good).unwrap_err());
+        let err = run(&r, &good).unwrap_err();
+        assert!(!up::needs_down(&err), "{err:#}");
+        let err = format!("{err:#}");
         assert!(
             err.contains("\"app\": start") && err.contains("boom"),
             "{err}"
@@ -683,11 +690,11 @@ mod tests {
         let before = ledger(&r);
         let refused = |config: &str, reason: &str| {
             let started = starts(&r);
-            let err = format!("{:#}", run(&r, config).unwrap_err());
+            let err = run(&r, config).unwrap_err();
+            assert!(up::needs_down(&err), "{reason}: {err:#}");
+            let err = format!("{err:#}");
             assert!(
-                err.contains("already has resources recorded")
-                    && err.contains(reason)
-                    && err.contains("branchpod down"),
+                err.contains("already has resources recorded") && err.contains(reason),
                 "{reason}: {err}"
             );
             assert_eq!(starts(&r), started, "{reason}");

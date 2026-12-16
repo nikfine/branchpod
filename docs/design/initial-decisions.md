@@ -479,8 +479,8 @@ destroy = ["docker", "rm", "-f", "-v", "bp-{{pod.id}}"]
   only creation yields (the first port of each range, a placeholder for command output): a typo in the
   last command or a missing source fails before any port is allocated. Only what creation itself reveals
   (a command failing, empty output a `destroy` needs) fails midway.
-- On failure nothing is rolled back: what was created stays recorded, and the error lists it with the
-  `bp down` command to run. A resource rejected while planning records nothing.
+- On failure nothing is rolled back: what was created stays recorded, and the error lists it and asks
+  for `down`. A resource rejected while planning records nothing.
 - `up` in the main checkout is refused when the config has file rules: files are carried over from the
   main checkout into linked worktrees, so there every destination is its own source.
 - Ports are allocated afresh: a registration the pod still holds in the registry with nothing live in its
@@ -492,8 +492,9 @@ destroy = ["docker", "rm", "-f", "-v", "bp-{{pod.id}}"]
 - The text output is printed while `up` works: the pod and its worktree before the config is even read, a line
   per resource as soon as it is done, the outcome (`up`, `up again`, `already up`) last. The line tells how long
   the resource took: planning, creating and recording it. The output of commands is not streamed.
-- Whatever fails once the worktree is known, the last line on stderr is the `branchpod up <path>` to run again: a
-  hook that calls `up` often does not show the path. If `down` has to come first, the error above it says so.
+- Whatever fails once the worktree is known, stderr ends with the `branchpod up <path>` to run again: a hook that
+  calls `up` often does not show the path. If `up` would be refused until `down` has run, `branchpod down <path>`
+  comes on a line before it.
 - Output that nobody reads any more (a closed pipe) does not stop `up`.
 
 ### A pod that is there already

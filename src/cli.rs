@@ -65,10 +65,18 @@ pub fn up(path: Option<&OsStr>) -> Result<ExitCode> {
         }
         Err(e) => {
             notice(format_args!("{e:#}"));
-            notice(format_args!(
-                "fix the cause and run it again: branchpod up {}",
-                up::quote(&wt.root)
-            ));
+            let path = up::quote(&wt.root);
+            if up::needs_down(&e) {
+                // Two commands, not `a && b`, which not every shell has.
+                notice(format_args!(
+                    "take the pod down first: branchpod down {path}"
+                ));
+                notice(format_args!("and then run it again: branchpod up {path}"));
+            } else {
+                notice(format_args!(
+                    "fix the cause and run it again: branchpod up {path}"
+                ));
+            }
             Ok(ExitCode::FAILURE)
         }
     }

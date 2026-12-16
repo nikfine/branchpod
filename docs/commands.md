@@ -24,8 +24,8 @@ the pod is already gone.
 `up`, `up again` or `already up`.
 
 When `up` fails before creating anything, there is nothing to clean up. When it fails midway, what was created
-stays, and the message lists it with the `down` command to run first. Either way the last line is the `up` command to
-run again once the cause is fixed.
+stays, and the message lists it. Either way the message ends with what to run once the cause is fixed: `up`, or `down`
+and then `up` if something was left.
 
 One `up` or `down` runs at a time for a pod. A second one says whom it waits for, and waits without a limit.
 

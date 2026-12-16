@@ -20,7 +20,7 @@
 //! with a changed config is a different feature.
 
 use std::fmt;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
@@ -67,7 +67,8 @@ pub(crate) struct Item {
     pub(crate) took: Option<Duration>,
 }
 
-/// `up` failed after recording resources. They may exist and are left for `bp down`.
+/// `up` failed after recording resources. They may exist and are left for `bp down`, which has to come
+/// before another `up` ([`needs_down`]).
 ///
 /// The cause is `error`, not a `source()`: the message already includes it, and a source would
 /// print it twice in an error chain. A typed cause (such as [`commands::Failed`] with the full
@@ -76,7 +77,6 @@ pub(crate) struct Item {
 pub(crate) struct Failed {
     pub(crate) error: anyhow::Error,
     pub(crate) pod: String,
-    pub(crate) worktree: PathBuf,
     /// Every resource of the pod that is not destroyed, as the ledger has it now. Empty if the
     /// ledger could not be read back.
     pub(crate) recorded: Vec<ResourceState>,
@@ -86,28 +86,28 @@ impl fmt::Display for Failed {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{:#}\n\n", self.error)?;
         if self.recorded.is_empty() {
-            writeln!(
+            write!(
                 f,
                 "resources may have been created for pod {} (the ledger could not be read back)",
                 self.pod
-            )?;
+            )
         } else {
             write!(
                 f,
                 "resources recorded for pod {} (they may exist):\n{}",
                 self.pod,
-                listing(&self.recorded)
-            )?;
+                listing(&self.recorded).trim_end()
+            )
         }
-        write!(
-            f,
-            "run `branchpod down {}` to remove them first",
-            quote(&self.worktree)
-        )
     }
 }
 
 impl std::error::Error for Failed {}
+
+/// Whether `up` failed in a way that `bp down` has to come before the next one.
+pub(crate) fn needs_down(error: &anyhow::Error) -> bool {
+    error.is::<Failed>() || error.is::<resume::DownFirst>()
+}
 
 /// The ledger, remembering whether this run wrote anything to it.
 pub(crate) struct Journal {
@@ -210,7 +210,6 @@ pub(crate) fn up(
             Err(Failed {
                 error,
                 pod: id,
-                worktree: wt.root.clone(),
                 recorded,
             }
             .into())
@@ -517,7 +516,8 @@ pub(crate) fn name_width<S: AsRef<str>>(names: impl IntoIterator<Item = S>) -> u
 /// [`name_width`] of the resources that `config` describes, known before the first of them is done.
 pub(crate) fn planned_width(config: &Config) -> usize {
     let ports = config.port.keys().cloned();
-    let files = config.file.iter().map(|f| f.name());
+    let files = config.file.iter().filter(|f| f.mode != FileMode::Ignore);
+    let files = files.map(|f| f.name());
     let commands = config.command.iter().map(|c| c.name.clone());
     let services = config.service.iter().map(|s| s.name.clone());
     name_width(ports.chain(files).chain(commands).chain(services))
@@ -541,6 +541,7 @@ pub(crate) mod tests {
     use super::*;
     use crate::test_support::{fail, git_ok, launcher, long_running, reap_pod, wait_for_log};
     use std::fs;
+    use std::path::PathBuf;
 
     pub(crate) struct Repo {
         _tmp: tempfile::TempDir,
@@ -746,7 +747,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn a_failure_keeps_what_was_created_and_points_to_down() {
+    fn a_failure_keeps_what_was_created_for_down() {
         let r = repo();
         fs::write(r.main.join(".env"), "A=1\n").unwrap();
         let extra = format!(
@@ -775,11 +776,7 @@ pub(crate) mod tests {
         );
         let message = format!("{err:#}");
         assert!(message.contains("boom"), "{message}");
-        assert!(message.contains("branchpod down"), "{message}");
-        assert!(
-            message.contains(&r.linked.display().to_string()),
-            "{message}"
-        );
+        assert!(needs_down(&err), "{message}");
         // Nothing was rolled back.
         assert!(r.linked.join(".env").exists());
 
@@ -794,7 +791,7 @@ pub(crate) mod tests {
         // The source is missing: the file is rejected while planning, before its intent.
         let text = "version = 1\n[[file]]\npath = '.env'\nmode = 'copy'\n";
         let err = run(&r, text).unwrap_err();
-        assert!(err.downcast_ref::<Failed>().is_none(), "{err:#}");
+        assert!(!needs_down(&err), "{err:#}");
         assert!(format!("{err:#}").contains("does not exist"), "{err:#}");
         assert!(resources(&r).is_empty());
     }
@@ -1086,7 +1083,10 @@ pub(crate) mod tests {
         assert_eq!(name_width(["web"]), 24);
         assert_eq!(name_width(["web", &"\u{e9}".repeat(30)]), 30);
         let path = "config/local/settings.local.php";
-        let text = format!("version = 1\n[[file]]\npath = '{path}'\nmode = 'copy'\n");
+        let text = format!(
+            "version = 1\n[[file]]\npath = '{path}'\nmode = 'copy'\n\
+             [[file]]\npath = 'not/printed/{path}'\nmode = 'ignore'\n"
+        );
         assert_eq!(planned_width(&Config::parse(&text).unwrap()), path.len());
     }
 
