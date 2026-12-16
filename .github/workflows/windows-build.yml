@@ -33,7 +33,7 @@ jobs:
       CARGO_TERM_COLOR: always
       # Pinned, so that a release does not depend on the day it is built; installed by the rustup of the
       # runner image. Raise it to the current stable, which CI tests with, before a release.
-      RUSTUP_TOOLCHAIN: 1.100.0
+      RUSTUP_TOOLCHAIN: 1.100.1
       TARGET: x86_64-pc-windows-msvc
       EXE: target/x86_64-pc-windows-msvc/release/branchpod.exe
     steps:
