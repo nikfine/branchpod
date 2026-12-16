@@ -49,7 +49,7 @@ Lessons from running it on Windows, which the new tool must handle by design:
 | Kind | Create | Destroy | Example |
 |---|---|---|---|
 | `git` | `git worktree add` (optional thin wrapper) | unlink links, then `git worktree remove`, `prune` | the worktree |
-| `file` | copy / reflink / link / template | delete, edited copies kept; links removed **as links** | `.env`, `node_modules` |
+| `file` | copy / reflink / link / template | delete, edited or not; links removed **as links** | `.env`, `node_modules` |
 | `port` | allocate from a range, verify by binding | release in the registry | web, dev server |
 | `command` | `create` command, stdout captured into a variable or a file; `start` later | `destroy` with those variables, `gc` query | container, volume, sync session |
 | `service` | long-running process under the supervisor | the whole process tree dies | dev server |
@@ -86,6 +86,9 @@ Rules:
 - Every resource that is not destroyed is visited, pending and failed ones included. Each outcome is
   recorded (`destroyed`, or `failed` with the error and the data kept for the next attempt); a failure
   never stops the other steps.
+- A command without `destroy` is recorded as `destroyed`, too, and is no leftover: most of them only capture
+  output. `down` calls it `nothing to undo`, so that a forgotten `destroy` does not look like a teardown. No
+  warning at `up`: `bp` cannot tell the two apart.
 - Order: the reverse of creation, except that services stop first, then their supervisor, and file
   links are removed before anything else.
 - Exit code: `0` nothing is left, `3` resources are left behind (run it again once the cause is fixed),
@@ -229,6 +232,9 @@ One supervisor process per worktree, no global daemon; control over a local sock
   by the pod lock (and its holder not being `down`), and only for such a service: a busy lock is not
   touched, a free one is held for a moment (shared), in which a starting `up` / `down` reports that it
   waits, and goes on.
+- **Without a name** `bp logs` means the only service; several are an error that lists them. One record proves
+  nothing while `bp up` runs, so `-f` waits for the end of `up` or for a second record, and without `-f` a line
+  on stderr says that `up` is running. For this the pod lock is looked at even if the service has started.
 
 ### Services on Windows
 
@@ -291,8 +297,8 @@ Rules for file resources:
   undone from the ledger alone.
 - Teardown removes a path only while it is still what was created (file, directory, link) and is reached
   without passing through a link; otherwise it is left in place and reported. A copied directory is removed
-  with whatever was written into it; parent directories created for it are removed while empty. A single file
-  whose content changed is kept, see "Edited copies".
+  with whatever was written into it, and a file whatever its content is now, see "Edited copies"; parent
+  directories created for them are removed while empty.
 - A directory is copied on 8 threads, whatever the number of CPUs; not configurable. One thread lists the
   source, creates directories and links, and passes files on through a short queue, so that little time passes
   between listing a file and copying it. The first error stops all threads, and they are waited for before the
@@ -300,7 +306,7 @@ Rules for file resources:
 - On Windows the files of a copied directory are copied by the system (`CopyFile2`), not read and written by
   `bp`: an antivirus that scans files on open scans every file a process opens, but lets the system copy
   through (a `node_modules` of 28 000 files: 30 s cold before, 7 s now). A single file is still copied by
-  `bp`, which hashes it while writing (see "Edited copies").
+  `bp`: its directory may be anybody's, so the exception below must not apply to it.
   - The one exception to "nothing is created through a link": a link to nothing that appears at the place of
     a file in the copy is followed and its target created (documented for `COPY_FILE_FAIL_IF_EXISTS`, and so
     with `COPY_FILE_COPY_SYMLINK` too, against the documentation). It would have to be made in a directory
@@ -322,45 +328,24 @@ Rules for file resources:
 
 ### Edited copies
 
-A file that `copy`, `reflink` or `template` made and somebody changed since is not deleted by `bp down`: it is
-moved to `saved/<pod id>/<time of the teardown, Unix ms>/<path in the worktree>` in the `bp` home, the step is
-shown as `saved`, its new path printed on stderr, and the exit code stays `0`.
+`bp down` removes a file that `copy`, `reflink` or `template` made like any other resource, whatever its content is
+now, as long as it is still a file (not a link, not a directory) at the recorded path, and the worktree is not another
+one (see "The mark").
 
-- **Why not leave it in place with exit code `3`.** Teardown is run by hooks and agents, and tools edit their
-  settings file in nearly every session. `3` would then be the normal outcome and a switch that discards the
-  edits would end up in every hook. Nor would it protect the file: `git worktree remove` deletes ignored files
-  without asking. Deleting the file and saying so loses the edit.
-- Edits are never carried back to the main checkout.
-- **What counts as changed** is the content: size and SHA-256 of what was written, taken while it is written
-  (for a template, when it is rendered). Permissions, attributes and times do not count; other line endings
-  do. A file that was really cloned copy-on-write is told by its size and modification time instead, as reading
-  it would cost what cloning saved: one that was only touched is kept needlessly, and an edit that keeps both
-  is missed.
-- **Directories are not checked**: caches and logs written into one would make nearly every directory count as
-  changed, and telling which file was edited would take a record of every file in the ledger. List a file
-  that matters in a rule of its own.
-- **Keeping.** The new path is recorded in the ledger (`moved`) before the file is moved. On the same volume
-  that is a rename. Otherwise the file is copied under another name, flushed, renamed, and the original
-  removed unless it was written to meanwhile. Nothing in `saved` is ever overwritten.
-- **Telling.** The path is printed as soon as the file is kept and before the ledger counts it as destroyed, so
-  a run that is killed is made up for by the next one. The run that leaves nothing behind prints once more
-  what earlier runs of this teardown kept: their output may have been lost.
-- If the file cannot be kept (a full disk, a file in use), it stays and the exit code is `3`; a later `down`
-  tries again. To give the edit up, delete the file.
-- An unchanged file is looked at again (size, modification time) right before each attempt to remove it. What
-  is left is the moment in between.
-- A template whose `up` was interrupted while writing it differs from what was to be written, so it is kept, too.
-- A record without a fingerprint (from an older `bp`, or a copy that was interrupted) is removed as before,
-  whatever its content. An older `bp` ignores the fingerprint and deletes edited copies.
-- **Secrets.** Contents are never printed. The fingerprint stays in the ledger and is left out of `bp status
-  --json`: the hash of a short secret gives it away. (A `bp` from before the fingerprint prints all of a
-  newer record, hash included.) The ledger has mode 0600 on Unix, for the same reason. The directories in
-  `saved` have mode 0700 on Unix and inherit the permissions of the `bp` home on Windows. A file moved
-  within a volume keeps its own permissions, on Windows also those it inherited in the worktree (tried on
-  NTFS); a copy from another volume gets the mode of the file on Unix and the permissions of `saved` on
-  Windows.
-- `down` never cleans `saved` up, not even by age: that would be the loss of the edits put off. It is a task
-  for `gc` (#20).
+Version 0.2 compared the content with a fingerprint taken at `up`, moved an edited file to `saved` in the `bp` home
+and printed where. That was dropped:
+
+- A worktree is disposable. What is worth keeping is committed, or belongs in the main checkout, which the copy is
+  made from. Edits are never carried back there.
+- The protection was partial: files that a tool creates in the worktree, and changes in a copied directory, were
+  lost all the same. Nobody can rely on that.
+- It invited the wrong flow: an agent in the main checkout picks up what `down` reports and applies it there. Agents
+  that want to share a change should tell each other.
+- It cost a lot of code for that, and nothing cleaned `saved` up.
+
+Ledgers of 0.2 are still torn down: the fingerprint and the recorded new path (`moved`) are ignored, and the file is
+removed if it is still at its original path. The fingerprint is still left out of `bp status --json`, as the hash of
+a short secret gives it away. What is in `saved` already stays there: it is the user's.
 
 ## Command resources
 
@@ -543,6 +528,14 @@ So `up` writes a file with a random id, `.branchpod`, into the git directory of 
 - The id and the path are recorded before the file is written, and an earlier mark of the pod is removed before
   that, so no mark is left that its pod does not know. `down` removes it last but for the state, at the recorded
   path as the worktree may be gone, and only with its own id.
+- `down` leaves the files and directories of another worktree alone: what `bp` made went with the old one, and what
+  is there now `bp` did not create. They count as gone (`nothing to undo`), not as left: otherwise somebody would have
+  to delete their own file to get rid of the old pod. A link at the path of a recorded link is still removed, as
+  leaving one into the main checkout is the dangerous side; anything else there is left alone. So are the parent
+  directories. The rest of the pod is torn down as ever.
+- That takes certainty: the directory has a `.git` of its own, git names the directory as the root of a worktree, and
+  the mark there is missing or another one. Otherwise (no mark recorded, what a failed `git worktree remove` left)
+  the files are removed as usual.
 - A name with a leading dot cannot be a ref, which git looks for in this directory too. `GIT_DIR`, `GIT_WORK_TREE`
   and `GIT_COMMON_DIR`, which git sets for hooks, are not passed on when the directory is looked up.
 - Rejected: looking whether the recorded files exist (there may be none, and deleting one is no reason to refuse);

@@ -5,9 +5,8 @@
 //! ones included (they may exist partially). Each step is idempotent and its outcome is recorded;
 //! a failure does not stop the others, and what is left is reported at the end. Once nothing is
 //! left, the pod's state is removed as well, except for the ledger, which is moved to the history.
-//! Copies edited in the worktree are kept in the `bp` home instead of being deleted.
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
@@ -17,7 +16,6 @@ use crate::files::{self, EntryType};
 use crate::ledger::{Event, Kind, Ledger, ResourceState, Status};
 use crate::mark::Mark;
 use crate::pod::{PodMeta, Store, Unfinished};
-use crate::saved::Saved;
 use crate::supervisor::{self, Request};
 use crate::{commands, control, ports, proc, services};
 
@@ -29,8 +27,9 @@ pub(crate) const DYING_WAIT: Duration = Duration::from_secs(1);
 pub(crate) struct Step {
     pub(crate) kind: Kind,
     pub(crate) name: String,
-    /// Files only: an edited copy was kept.
-    pub(crate) kept: bool,
+    /// Nothing was done, and the resource does not count as left: a command without `destroy`, or a file
+    /// that went with its worktree, with another worktree at the path now.
+    pub(crate) nothing_to_undo: bool,
     /// `None` when the resource is gone.
     pub(crate) error: Option<String>,
 }
@@ -55,17 +54,9 @@ impl Report {
 
 /// Tears down pod `meta`. The caller holds the pod lock.
 ///
-/// `on_kept` gets the name of a file and each path where an edited copy of it was kept, before the
-/// file counts as destroyed: if teardown is killed, the next run tells again. The run that leaves
-/// nothing behind also tells what earlier ones kept, as their output may have been lost.
-///
 /// Fails only when teardown cannot start (the ledger cannot be read or opened); everything
 /// after that is collected in the report.
-pub(crate) fn teardown(
-    store: &Store,
-    meta: &PodMeta,
-    mut on_kept: impl FnMut(&str, &Path),
-) -> Result<Report> {
+pub(crate) fn teardown(store: &Store, meta: &PodMeta) -> Result<Report> {
     let resources = store.resources(&meta.id)?;
     let todo = order(&resources);
     // Services are stopped through the supervisor that runs them.
@@ -73,23 +64,24 @@ pub(crate) fn teardown(
         .iter()
         .rfind(|r| r.kind == Kind::Supervisor)
         .and_then(|r| data::<supervisor::Record>(r).ok());
-    let saved = Saved::new(store.home(), &meta.id);
-    saved.discard_unfinished();
     let mut steps = Vec::new();
     if !todo.is_empty() {
         let mut ledger = Ledger::open(&store.ledger_path(&meta.id))?;
         // For `bp status` only: failing to say so is no reason not to tear down.
         let _ = store.write_meta(&meta.with(Some(Unfinished::Down)));
+        // The mark is removed last, so a `bp down` that is repeated finds the same.
+        let replaced = meta
+            .mark
+            .as_ref()
+            .is_some_and(|mark| mark.is_replaced_at(&meta.worktree));
         for i in todo {
             let r = &resources[i];
             let supervisor = supervisor.as_ref();
-            let mut kept = Vec::new();
-            let mut error = destroy(store, meta, r, supervisor, &saved, &mut kept, &mut ledger)
-                .err()
-                .map(|e| format!("{e:#}"));
-            for path in &kept {
-                on_kept(&r.name, path);
-            }
+            let (undone, mut error) =
+                match destroy(store, meta, r, supervisor, replaced, &mut ledger) {
+                    Ok(undone) => (undone, None),
+                    Err(e) => (true, Some(format!("{e:#}"))),
+                };
             let event = match &error {
                 None => Event::Destroyed,
                 Some(e) => Event::Failed { error: e.clone() },
@@ -105,7 +97,7 @@ pub(crate) fn teardown(
             steps.push(Step {
                 kind: r.kind,
                 name: r.name.clone(),
-                kept: !kept.is_empty(),
+                nothing_to_undo: !undone,
                 error,
             });
         }
@@ -115,15 +107,6 @@ pub(crate) fn teardown(
         state_error: None,
     };
     if report.is_clean() {
-        for r in &resources {
-            // The others have just been visited.
-            if r.kind == Kind::File && r.status == Status::Destroyed {
-                let record = data::<files::Record>(r);
-                for path in record.iter().flat_map(|f| files::kept_files(f, &saved)) {
-                    on_kept(&r.name, &path);
-                }
-            }
-        }
         // The mark first: later it would not be known any more.
         let mark = meta.mark.as_ref().map_or(Ok(()), Mark::remove);
         let removed = mark.and_then(|()| store.remove_pod(&meta.id));
@@ -154,16 +137,16 @@ fn phase(r: &ResourceState) -> u8 {
     }
 }
 
-/// `kept` becomes where an edited copy was moved to instead of being deleted.
+/// Returns whether there was something to undo, see [`Step::nothing_to_undo`]. `replaced`: the worktree is
+/// another one than the pod was made in.
 fn destroy(
     store: &Store,
     meta: &PodMeta,
     r: &ResourceState,
     supervisor: Option<&supervisor::Record>,
-    saved: &Saved,
-    kept: &mut Vec<PathBuf>,
+    replaced: bool,
     ledger: &mut Ledger,
-) -> Result<()> {
+) -> Result<bool> {
     match r.kind {
         Kind::Service => {
             let record: services::Record = data(r)?;
@@ -173,7 +156,10 @@ fn destroy(
         Kind::Supervisor => stop_supervisor(&data(r)?)?,
         Kind::File => {
             let record: files::Record = data(r)?;
-            files::remove(&record, saved, kept, |moved| {
+            if replaced {
+                return files::remove_from_another(&record);
+            }
+            files::remove(&record, |moved| {
                 let data = serde_json::to_value(moved)?;
                 ledger.record(r.kind, &r.name, Event::Moved { data })
             })?;
@@ -183,14 +169,14 @@ fn destroy(
         }
         Kind::Command => {
             let record: commands::Record = data(r)?;
-            commands::destroy(&record, &command_cwd(store, meta)?)
-                .with_context(|| format!("command {:?}", r.name))?;
+            return commands::destroy(&record, &command_cwd(store, meta)?)
+                .with_context(|| format!("command {:?}", r.name));
         }
         Kind::Git => {
             bail!("teardown of {} resources is not supported yet", r.kind)
         }
     }
-    Ok(())
+    Ok(true)
 }
 
 /// Asks the supervisor to stop the service. When it is gone, the service's process tree is
@@ -273,6 +259,7 @@ fn command_cwd(store: &Store, meta: &PodMeta) -> Result<PathBuf> {
 #[cfg(test)]
 mod tests {
     use std::fs;
+    use std::path::Path;
     use std::time::Duration;
 
     use serde_json::{Value, json};
@@ -316,17 +303,7 @@ mod tests {
 
     impl Setup {
         fn teardown(&self) -> Result<Report> {
-            teardown(&self.store, &self.meta, |_, _| ())
-        }
-
-        /// With the contents of the files it says were kept.
-        fn teardown_kept(&self) -> (Report, Vec<String>) {
-            let mut kept = Vec::new();
-            let report = teardown(&self.store, &self.meta, |name, path| {
-                assert_eq!(name, ".env");
-                kept.push(fs::read_to_string(path).unwrap());
-            });
-            (report.unwrap(), kept)
+            teardown(&self.store, &self.meta)
         }
 
         fn record(&self, kind: Kind, name: &str, events: Vec<Event>) {
@@ -475,96 +452,78 @@ mod tests {
         assert!(!trash.exists());
     }
 
-    /// An edited file in `s`, recorded as `bp up` would have with other content.
-    fn edited(s: &Setup) -> PathBuf {
-        let path = s.meta.worktree.join(".env");
-        fs::write(&path, "A=2").unwrap();
-        let mut data = file_record(&s.meta.worktree, ".env", "file");
-        data["fingerprint"] = json!({ "size": 3, "sha256": "00" });
-        s.live(Kind::File, ".env", data);
-        path
-    }
-
+    /// With what the ledgers of 0.2 have: the fingerprint of other content and, if `down` had begun,
+    /// where the file was to be kept. That was interrupted before the move, after it, or between a copy
+    /// to another volume and the removal.
     #[test]
-    fn an_edited_file_is_kept_and_the_pod_is_clean() {
-        let s = setup(true);
-        let path = edited(&s);
-        let (report, kept) = s.teardown_kept();
-        assert!(report.is_clean(), "{report:?}");
-        assert!(report.steps[0].kept);
-        assert_eq!(kept, ["A=2"]);
-        assert!(!path.exists());
-        assert!(!s.store.pod_dir(&s.meta.id).exists());
-    }
-
-    #[test]
-    fn an_edited_file_that_cannot_be_kept_is_left_until_it_can() {
-        let s = setup(true);
-        let path = edited(&s);
-        s.live(Kind::Port, "web", Value::Null);
-        let saved = s.store.home().join("saved");
-        fs::write(&saved, "in the way").unwrap();
-        for _ in 0..2 {
-            let (report, kept) = s.teardown_kept();
-            let left: Vec<&str> = report.leftovers().map(|s| s.name.as_str()).collect();
-            assert_eq!(left, [".env"]);
-            assert!(kept.is_empty());
-            assert_eq!(fs::read_to_string(&path).unwrap(), "A=2");
-        }
-        fs::remove_file(&saved).unwrap();
-        let (report, kept) = s.teardown_kept();
-        assert!(report.is_clean(), "{report:?}");
-        assert_eq!(kept, ["A=2"]);
-    }
-
-    /// Killed before anybody read its output, at any point: the run that finishes tells.
-    #[test]
-    fn a_kept_file_is_told_until_the_pod_is_gone() {
-        for destroyed in [false, true] {
+    fn an_edited_file_of_an_older_version_is_removed() {
+        // At its place, recorded as moved, at its new place.
+        let cases = [
+            (true, false, false),
+            (true, true, false),
+            (false, true, true),
+            (true, true, true),
+        ];
+        for (in_place, moving, moved) in cases {
             let s = setup(true);
+            let path = s.meta.worktree.join(".env");
             let pod = s.store.home().join("saved").join(&s.meta.id);
-            let target = pod.join("1").join(".env");
-            fs::create_dir_all(target.parent().unwrap()).unwrap();
-            fs::write(&target, "A=2").unwrap();
-            fs::write(pod.join("unfinished"), "A").unwrap();
+            let kept = pod.join("1").join(".env");
             let mut data = file_record(&s.meta.worktree, ".env", "file");
+            data["fingerprint"] = json!({ "size": 3, "sha256": "00" });
             s.live(Kind::File, ".env", data.clone());
-            data["saved"] = json!([target]);
-            s.record(Kind::File, ".env", vec![Event::Moved { data }]);
-            if destroyed {
-                s.record(Kind::File, ".env", vec![Event::Destroyed]);
+            if in_place {
+                fs::write(&path, "A=2").unwrap();
             }
-            // Not finished yet: only what the run itself deals with.
-            s.live(
-                Kind::Command,
-                "app",
-                json!({ "create": ["x"], "destroy": fail(3, "boom") }),
-            );
-            let (report, kept) = s.teardown_kept();
-            assert!(!report.is_clean());
-            assert_eq!(kept.len(), if destroyed { 0 } else { 1 });
-
-            s.record(Kind::Command, "app", vec![Event::Destroyed]);
-            let (report, kept) = s.teardown_kept();
+            if moving {
+                data["saved"] = json!([kept]);
+                s.record(Kind::File, ".env", vec![Event::Moved { data }]);
+            }
+            if moved {
+                fs::create_dir_all(kept.parent().unwrap()).unwrap();
+                fs::write(&kept, "A=2").unwrap();
+            }
+            let report = s.teardown().unwrap();
             assert!(report.is_clean(), "{report:?}");
-            assert_eq!(kept, ["A=2"]);
-            assert!(!pod.join("unfinished").exists());
+            assert!(!path.exists());
+            assert!(!s.store.pod_dir(&s.meta.id).exists());
+            // What an earlier version kept is the user's.
+            assert_eq!(kept.exists(), moved);
         }
     }
 
-    /// A kept file is told before the ledger says that it is done.
+    /// Only the report tells them apart: to the ledger both are destroyed.
     #[test]
-    fn a_kept_file_is_told_before_it_counts_as_destroyed() {
+    fn a_command_without_destroy_has_nothing_to_undo() {
         let s = setup(true);
-        edited(&s);
-        let mut told = 0;
-        teardown(&s.store, &s.meta, |_, _| {
-            told += 1;
-            let state = s.store.resources(&s.meta.id).unwrap();
-            assert_eq!(state[0].status, Status::Live);
-        })
-        .unwrap();
-        assert_eq!(told, 1);
+        let marker = s.tmp.join("container");
+        fs::write(&marker, "").unwrap();
+        s.live(Kind::Command, "image", json!({ "create": ["x"] }));
+        let app = json!({ "create": ["x"], "destroy": delete(&marker) });
+        s.live(Kind::Command, "app", app);
+        s.live(Kind::Port, "web", Value::Null);
+        // Fails, so the ledger stays in place.
+        let broken = json!({ "create": ["x"], "destroy": fail(3, "boom") });
+        s.live(Kind::Command, "broken", broken);
+
+        let report = s.teardown().unwrap();
+        let found: Vec<_> = report
+            .steps
+            .iter()
+            .map(|s| (s.name.as_str(), s.nothing_to_undo, s.error.is_some()))
+            .collect();
+        assert_eq!(
+            found,
+            [
+                ("broken", false, true),
+                ("web", false, false),
+                ("app", false, false),
+                ("image", true, false),
+            ]
+        );
+        let state = s.store.resources(&s.meta.id).unwrap();
+        let image = state.iter().find(|r| r.name == "image").unwrap();
+        assert_eq!(image.status, Status::Destroyed);
     }
 
     #[test]

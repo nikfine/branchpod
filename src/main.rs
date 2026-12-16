@@ -48,8 +48,8 @@ enum Cmd {
     },
     /// Tear down everything recorded for a worktree's pod, in reverse order.
     ///
-    /// A copied file that was edited since `bp up` is moved to `saved` in the `bp` home instead of being
-    /// deleted, and its new path is printed.
+    /// Copied files are deleted, also those that were edited since `bp up`. If the worktree
+    /// is a new one at the same path, its files are left alone.
     ///
     /// Works when the worktree is already gone. Exits with 0 when nothing is left, 3 when some
     /// resources are left behind (run it again once their cause is fixed), 1 when teardown could
@@ -63,9 +63,13 @@ enum Cmd {
     /// The bytes are printed as the service wrote them, stdout and stderr together. Reading never
     /// affects the service. With --follow, ends with 0 once the service has exited or its pod is
     /// torn down.
+    ///
+    /// Without a name, prints the only service of the pod; if there are several, fails and lists them.
+    /// With --follow and no name, a running `bp up` is waited for first, as it may start more services.
     Logs {
-        /// Name of the service.
-        service: String,
+        /// Name of the service; may be left out if the pod has only one. A single argument is always a
+        /// name, never a path.
+        service: Option<String>,
         /// Root of the worktree; by default the one the current directory is in.
         path: Option<OsString>,
         /// Keep printing what the service writes.
@@ -104,7 +108,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
             path,
             follow,
             lines,
-        } => cli::logs(&service, path.as_deref(), follow, lines),
+        } => cli::logs(service.as_deref(), path.as_deref(), follow, lines),
         Cmd::Supervise { endpoint } => cli::supervise(&endpoint),
     }
 }

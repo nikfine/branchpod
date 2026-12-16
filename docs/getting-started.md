@@ -107,11 +107,11 @@ git worktree remove ../demo-feature
 
 ```
 pod demo-feature-1a2b3c4d (/work/demo-feature)
-  destroyed service    web
-  destroyed supervisor supervisor
-  destroyed command    base
-  destroyed file       .env
-  destroyed port       web
+  destroyed       service    web
+  destroyed       supervisor supervisor
+  destroyed       command    base
+  destroyed       file       .env
+  destroyed       port       web
 clean
 ```
 

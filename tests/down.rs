@@ -220,3 +220,29 @@ fn a_damaged_ledger_means_teardown_could_not_run() {
     assert_eq!(code, 1, "{stderr}");
     assert!(dir.join("pod.json").exists());
 }
+
+#[test]
+fn a_command_without_destroy_is_not_called_destroyed() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path().join("home");
+    let worktree = tmp.path().join("gone");
+    let image = serde_json::json!({ "create": ["x"], "stdout": "abc" });
+    let app = serde_json::json!({ "create": ["x"], "destroy": ["git", "--version"] });
+    let mut ledger = Vec::new();
+    for (name, data) in [("image", image), ("app", app)] {
+        ledger.push(entry("command", name, "intent", serde_json::Value::Null));
+        ledger.push(entry("command", name, "created", data));
+    }
+    pod(&home, &worktree, &ledger);
+    let (code, stdout, stderr) = bp(&home, &["down".as_ref(), worktree.as_os_str()]);
+    assert_eq!((code, stderr.as_str()), (0, ""), "{stdout}");
+    let lines: Vec<&str> = stdout.lines().skip(1).collect();
+    assert_eq!(
+        lines,
+        [
+            "  destroyed       command    app",
+            "  nothing to undo command    image",
+            "clean",
+        ]
+    );
+}
