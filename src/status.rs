@@ -1233,13 +1233,13 @@ mod tests {
     #[test]
     fn a_killed_supervisor_is_gone_and_its_service_orphaned_or_gone_with_it() {
         let pod = pod(long_running("web-up"));
-        // From then on it writes nothing, so on Unix it outlives the supervisor.
+        // No more writes: a broken log pipe cannot kill it.
         wait_for_log(&pod.tmp.path().join("web.log"), "web-up");
         proc::kill(pod.supervisor.process.unwrap()).unwrap();
         // Looked at at once: it may still be dying.
         let (supervisor, _, health) = pod.states_after_signal();
         assert_eq!((supervisor, health), (State::Gone, Health::Degraded));
-        if cfg!(unix) {
+        if cfg!(all(unix, not(target_os = "linux"))) {
             assert_eq!(
                 pod.states(),
                 (State::Gone, State::Orphaned, Health::Degraded)

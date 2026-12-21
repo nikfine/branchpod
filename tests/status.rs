@@ -45,7 +45,7 @@ struct Pod {
     _tmp: tempfile::TempDir,
     home: PathBuf,
     worktree: PathBuf,
-    /// A service that may outlive its supervisor (Unix), for as long as it is known to run. Killed on
+    /// A service that may outlive its supervisor (macOS), for as long as it is known to run. Killed on
     /// drop.
     orphan: Option<u64>,
 }
@@ -299,10 +299,10 @@ fn a_killed_supervisor_degrades_the_pod() {
     pod.wait_for_log("started");
     let (_, status) = pod.json();
     let service = pid(resource(&status, "service"));
-    pod.orphan = cfg!(unix).then_some(service);
+    pod.orphan = cfg!(all(unix, not(target_os = "linux"))).then_some(service);
     kill(pid(resource(&status, "supervisor")));
 
-    if cfg!(unix) {
+    if let Some(service) = pod.orphan {
         // It writes nothing, so it outlives its supervisor.
         let (code, status) = pod.wait_for("orphaned");
         assert_eq!(code, DEGRADED);

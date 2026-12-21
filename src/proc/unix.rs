@@ -15,7 +15,36 @@ pub(crate) struct Tree(Child);
 
 impl Tree {
     pub(crate) fn spawn(cmd: &mut Command) -> io::Result<Tree> {
-        cmd.process_group(0).spawn().map(Tree)
+        #[cfg(target_os = "linux")]
+        {
+            let supervisor = std::process::id() as libc::pid_t;
+            // SAFETY: setsid and getppid are async-signal-safe; prctl here is just a Linux
+            // system call with integer arguments. No allocation or locks after fork.
+            unsafe {
+                cmd.pre_exec(move || {
+                    // setsid also creates the group. Making it a group leader first would fail.
+                    if libc::setsid() == -1
+                        || libc::prctl(
+                            libc::PR_SET_PDEATHSIG,
+                            libc::SIGKILL as libc::c_ulong,
+                            0 as libc::c_ulong,
+                            0 as libc::c_ulong,
+                            0 as libc::c_ulong,
+                        ) == -1
+                    {
+                        return Err(io::Error::last_os_error());
+                    }
+                    // No signal if the supervisor died between fork and prctl.
+                    if libc::getppid() != supervisor {
+                        return Err(io::Error::from_raw_os_error(libc::ESRCH));
+                    }
+                    Ok(())
+                });
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        cmd.process_group(0);
+        cmd.spawn().map(Tree)
     }
 
     pub(crate) fn child(&mut self) -> &mut Child {
@@ -79,7 +108,7 @@ pub(crate) fn collect_exits() -> io::Result<()> {
     Ok(())
 }
 
-/// Not yet: #15 (Linux), #16 (macOS).
+/// No supervisor-wide containment. Linux ties each service leader to its parent at spawn.
 pub(crate) fn contain() -> io::Result<()> {
     Ok(())
 }

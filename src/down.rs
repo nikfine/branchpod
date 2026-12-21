@@ -670,7 +670,7 @@ mod tests {
     }
 
     /// Starts a supervisor running one long service; records both as `bp up` would.
-    fn supervised(s: &Setup) -> (supervisor::Record, services::Record, Reaper) {
+    fn supervised(s: &Setup, run: Vec<String>) -> (supervisor::Record, services::Record, Reaper) {
         let endpoint = control::new_endpoint(&s.meta.id).unwrap();
         let process = launcher()
             .launch(&endpoint, &s.tmp, &s.tmp.join("supervisor.log"))
@@ -683,7 +683,7 @@ mod tests {
         };
         let start = supervisor::Start {
             name: "web".into(),
-            run: long_running("web"),
+            run,
             cwd: s.meta.worktree.clone(),
             env: Default::default(),
             log: s.tmp.join("web.log"),
@@ -697,7 +697,6 @@ mod tests {
             boot: proc::boot_id(),
         };
         reaper.0.extend(web.process);
-        // From then on it writes nothing, so on Unix it outlives a killed supervisor.
         wait_for_log(&start.log, "web");
         s.live(
             Kind::Supervisor,
@@ -711,7 +710,7 @@ mod tests {
     #[test]
     fn services_are_stopped_through_the_supervisor() {
         let s = setup(true);
-        let (sup, web, _reaper) = supervised(&s);
+        let (sup, web, _reaper) = supervised(&s, long_running("web"));
         let report = s.teardown().unwrap();
         assert!(report.is_clean(), "{report:?}");
         assert!(!proc::is_running(web.process.unwrap()));
@@ -722,12 +721,12 @@ mod tests {
     #[test]
     fn services_are_stopped_when_the_supervisor_is_gone() {
         let s = setup(true);
-        let (sup, web, _reaper) = supervised(&s);
+        let (sup, web, _reaper) = supervised(&s, long_running("web"));
         let sup_process = sup.process.unwrap();
         proc::kill(sup_process).unwrap();
         assert!(proc::wait_gone(sup_process, supervisor::EXIT_WAIT));
         let web_process = web.process.unwrap();
-        if cfg!(unix) {
+        if cfg!(all(unix, not(target_os = "linux"))) {
             assert!(
                 proc::is_running(web_process),
                 "a service outlives a killed supervisor"
@@ -737,6 +736,36 @@ mod tests {
         let report = s.teardown().unwrap();
         assert!(report.is_clean(), "{report:?}");
         assert!(proc::wait_gone(web_process, Duration::from_secs(5)));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_killed_supervisor_takes_the_leader_and_down_stops_the_remaining_group() {
+        let s = setup(true);
+        let run = ["sh", "-c", "sleep 300 & echo $! web; wait"].map(String::from);
+        let (sup, web, _reaper) = supervised(&s, run.into());
+        let log = crate::test_support::read_log(&s.tmp.join("web.log"));
+        let pid = log.split_whitespace().next().unwrap().parse().unwrap();
+        let child = proc::identify(pid).unwrap();
+        let leader = web.process.unwrap();
+        // A short-lived spawning thread would already have killed the shell. Neither it nor
+        // sleep writes again, so a broken log pipe cannot account for either exit.
+        supervisor::request(&sup.endpoint, &Request::Status).unwrap();
+        assert!(proc::is_running(leader));
+        // SAFETY: both calls only query the child's session and group.
+        let ids = unsafe { (libc::getsid(pid as _), libc::getpgid(pid as _)) };
+        let group = leader.pid as libc::pid_t;
+        assert_eq!(ids, (group, group));
+
+        let supervisor = sup.process.unwrap();
+        proc::kill(supervisor).unwrap();
+        assert!(proc::wait_gone(supervisor, supervisor::EXIT_WAIT));
+        assert!(proc::wait_gone(leader, Duration::from_secs(5)));
+        assert!(proc::is_running(child));
+
+        let report = s.teardown().unwrap();
+        assert!(report.is_clean(), "{report:?}");
+        assert!(proc::wait_gone(child, Duration::from_secs(5)));
     }
 
     /// After a reboot the process group with the recorded id may be anybody's. Within one boot a
