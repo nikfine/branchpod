@@ -24,6 +24,24 @@ pub(crate) struct Worktree {
     pub(crate) main_checkout: Option<PathBuf>,
 }
 
+/// Do not let a Git hook redirect discovery or a program to another repository or index.
+pub(crate) fn clear_git_env(cmd: &mut Command) {
+    for key in [
+        "GIT_DIR",
+        "GIT_WORK_TREE",
+        "GIT_COMMON_DIR",
+        "GIT_INDEX_FILE",
+    ] {
+        cmd.env_remove(key);
+    }
+}
+
+pub(crate) fn git() -> Command {
+    let mut cmd = Command::new("git");
+    clear_git_env(&mut cmd);
+    cmd
+}
+
 impl Worktree {
     /// Resolves `path` (or the current directory) to the enclosing worktree.
     pub(crate) fn resolve(path: Option<&OsStr>) -> Result<Worktree> {
@@ -98,11 +116,7 @@ impl Worktree {
 
     /// The path that `git rev-parse` prints for `what`, asked from the root only.
     fn rev_parse(&self, what: &str) -> Result<PathBuf> {
-        let mut command = Command::new("git");
-        for name in ["GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR"] {
-            command.env_remove(name);
-        }
-        let out = run_git(command, &self.root, &["rev-parse", what])?;
+        let out = run_git(git(), &self.root, &["rev-parse", what])?;
         canonical(Path::new(out.trim_end_matches(['\r', '\n'])))
     }
 
@@ -112,7 +126,7 @@ impl Worktree {
         // `symbolic-ref -q` exits with 1 and prints nothing when HEAD is not a branch. Not
         // `--short`: it abbreviates to a name unambiguous among all refs, so a tag with the same
         // name as the branch turns `feature` into `heads/feature`.
-        let output = Command::new("git")
+        let output = git()
             .arg("-C")
             .arg(&self.root)
             .args(["symbolic-ref", "-q", "HEAD"])

@@ -608,7 +608,7 @@ destroy = ["docker", "rm", "-f", "-v", "bp-{{pod.id}}"]
 
 ## Pod lock
 
-- One `up` / `down` at a time per pod: IDE hooks may fire both for a worktree in quick succession, and the
+- One `up` / `down` / `exec` at a time per pod: IDE hooks may fire `up` and `down` for a worktree in quick succession, and the
   second one waits for the first.
 - The lock is an OS file lock (`flock` / `LockFileEx`), not a pid file. The OS releases it when the holder
   exits, crashes or is killed, so a lock is never stale and nothing detects or takes one over. Child
@@ -732,6 +732,34 @@ So `up` writes a file with a random id, `.branchpod`, into the git directory of 
   a hash of the copied directories (caches and package managers change the copies, the sources do not show a new
   worktree, and reading them after a reboot is slow).
 
+## `bp exec`
+
+- `exec [PATH] -- PROGRAM [ARG...]` runs one foreground command, not a resource. No implicit `up`,
+  supervisor, service health check or ledger writes. Share the resume checks for a finished pod, mark,
+  config hash and recorded resources. Restore variables without rendering `start` or service plans:
+  their inputs may be unavailable and they will not run.
+- An explicit path must resolve to the exact root. From the current directory, do not cross a recorded
+  worktree to reach an enclosing pod if Git no longer recognizes the nested worktree. As in `doctor`,
+  clear `GIT_DIR`, `GIT_WORK_TREE`, `GIT_COMMON_DIR` and `GIT_INDEX_FILE` for discovery, branch lookup,
+  the hook and program: a caller in a Git hook may be operating on another repository.
+- Render each UTF-8 word separately as for readiness, then run that hook once if configured, including on
+  pods with no services. Use the same program lookup and worktree root as commands, inherit the caller's
+  environment and all three streams. No service is selected, so no service `env`. Do not export template
+  values: command output may be secret.
+- Keep the pod lock through the direct child's exit so `down` cannot remove its files or containers.
+  A descendant asking for the same lock would wait for itself. Pass a private environment variable per
+  pod to the hook and child. Append to a chain: another home can have a pod of the same id. Only on
+  contention, refuse to wait if any entry matches the exec holder's PID and acquisition time, or the marker
+  is present but the holder cannot be read. A different holder can be waited for; a free lock always
+  wins over a stale marker.
+  Require `exec` to write its holder before spawn. This is a deadlock check, not authorization: it never
+  bypasses a lock and cannot help if the environment is cleared or independent callers form a cycle.
+- Catch Ctrl+C in `bp` before spawn without changing the child's handling (a caught signal resets on
+  Unix exec; Windows console handlers are process-local). A child may ignore it or need time to stop.
+  `logs -f` must not wait for `exec` to add services: only `up` can do that.
+- Return the child's status unchanged (Unix signal: 128 plus its number). Release the lock and remove
+  the holder before exiting with the full Windows status. No JSON: stdout belongs to the child.
+
 ## `bp status`
 
 The ledger says what was created; `bp status` adds what has become of it. It only looks.
@@ -748,7 +776,7 @@ The ledger says what was created; `bp status` adds what has become of it. It onl
   `status` stays the status in the ledger.
 - **`health`** of the pod: `healthy`; `degraded` when a process is not `running`, whatever its exit code (there
   are no one-shot services), a resource is pending or failed in the ledger, or the pod is `unfinished`; `busy`
-  while `bp up`, `bp down` or `bp gc` holds the pod lock, whatever the rest looks like. `problems` lists what is wrong
+  while `bp up`, `bp down`, `bp exec` or `bp gc` holds the pod lock, whatever the rest looks like. `problems` lists what is wrong
   (with `state` for a process, `status` for the rest), `hint` is the next step. Before a pod counts as degraded
   what is recorded is read again: the `bp down` that took it apart may just have ended.
 - **`unfinished`** (`up` or `down`) in `pod.json` is set by `bp up` before the first resource and by `bp down`
@@ -828,7 +856,9 @@ Docker Desktop's built-in synchronized file shares require a paid subscription; 
   | `2` | usage error | all |
   | `3` | resources are left behind | `down`, `gc` |
   | `4` | the pod is degraded: act on the hint | `status` |
-  | `5` | the pod is busy: `up`, `down` or `gc` is at work, wait | `status` |
+  | `5` | the pod is busy: `up`, `down`, `exec` or `gc` is at work, wait | `status` |
+
+  Once `exec` runs its program, the program determines the exit code instead.
 
   `4` and `5` differ because whoever sees `4` acts on the pod, possibly taking it down, which would be wrong in the
   middle of somebody else's `up`.

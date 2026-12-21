@@ -17,7 +17,7 @@ Exit codes, the same with and without --json:
   5  status: the pod is busy, wait
 
 With --json, stdout has one document, also for an error (exit code 1), and everything else is on stderr.
-Nothing ever asks for input.";
+exec returns the child status instead. Only the child of exec may ask for input.";
 
 #[derive(Parser)]
 #[command(
@@ -65,12 +65,24 @@ enum Cmd {
         #[arg(long)]
         json: bool,
     },
+    /// Run a program in an existing pod after its readiness hook, without starting services.
+    ///
+    /// PATH must be a worktree root. Without it, use the worktree around the current directory.
+    /// PROGRAM and its arguments must be UTF-8. Each is rendered separately. The program inherits
+    /// the terminal and runs at the worktree root. Returns its exit code, or 1 if branchpod could not run it.
+    Exec {
+        /// Worktree path; defaults to the current directory.
+        path: Option<OsString>,
+        /// Program and arguments, including any flags for the program.
+        #[arg(last = true, required = true, num_args = 1.., value_name = "PROGRAM")]
+        argv: Vec<String>,
+    },
     /// Show the pod of a worktree, its resources and what its services are doing now.
     ///
     /// Only looks. For a service that is not running it shows the end of its log, which may hold
     /// whatever the service printed, secrets included. Exits with 0 when the pod is healthy or there
     /// is none, 4 when it is degraded (a hint says what to do), 5 when it is busy (`branchpod up`,
-    /// `branchpod down` or `branchpod gc` is at work: wait), 1 when its state cannot be read.
+    /// `branchpod down`, `branchpod exec` or `branchpod gc` is at work: wait), 1 when its state cannot be read.
     Status {
         /// Root of the worktree; by default the one the current directory is in.
         path: Option<OsString>,
@@ -160,7 +172,7 @@ fn main() -> ExitCode {
         | Cmd::Prune { json, .. }
         | Cmd::Down { json, .. }
         | Cmd::Gc { json } => json,
-        Cmd::Logs { .. } | Cmd::Supervise { .. } => false,
+        Cmd::Exec { .. } | Cmd::Logs { .. } | Cmd::Supervise { .. } => false,
     };
     if matches!(cli.command, Cmd::Supervise { .. }) {
         return run(cli).unwrap_or_else(|e| cli::fail(&e, false));
@@ -170,6 +182,11 @@ fn main() -> ExitCode {
 
 fn run(cli: Cli) -> Result<ExitCode> {
     match cli.command {
+        Cmd::Exec { path, argv } => {
+            // cli::exec has dropped the lock and removed the holder. ExitCode::from(u8)
+            // would truncate a Windows process status.
+            std::process::exit(cli::exec(path.as_deref(), &argv)?)
+        }
         Cmd::Doctor { path, json } => cli::doctor(path.as_deref(), json),
         Cmd::Config { path, json } => cli::config(path.as_deref(), json),
         Cmd::Up { path, json } => cli::up(path.as_deref(), json),
