@@ -158,18 +158,7 @@ pub(crate) fn up(
     let id = pod::pod_id(&wt.root);
     let _lock = store.lock_pod(&id, "up", on_wait)?;
 
-    let mut existing = store.resources(&id)?;
-    // A service collected by gc still belongs to this pod. Never revive a
-    // closed ledger or carry unrelated services over from an older config.
-    let supervised = existing
-        .iter()
-        .any(|r| r.kind == Kind::Supervisor && r.status != Status::Destroyed);
-    existing.retain(|r| {
-        r.status != Status::Destroyed
-            || (supervised
-                && r.kind == Kind::Service
-                && config.service.iter().any(|spec| spec.name == r.name))
-    });
+    let existing = live(store.resources(&id)?);
     if !existing.is_empty() {
         let report = resume::resume(store, wt, config, launcher, &id, &existing, &mut on_item)?;
         return Ok(Report {

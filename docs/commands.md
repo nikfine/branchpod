@@ -57,8 +57,8 @@ On Linux and macOS, `gc` also checks services in existing worktrees. It stops on
 whose supervisor has exited. A missing socket does not count. A plain process group needs a matching
 leader (boot, pid, start time and group); a Linux scope needs its recorded systemd invocation, even
 if the leader has exited. If ownership is uncertain, `gc` leaves the service for inspection and retry.
-It does not run commands, release ports or remove files from these pods. `up` can start the services
-again. Windows uses Job Objects and skips this pass.
+It does not run commands, release ports or remove files from these pods. Collected services remain
+`pending` in `status` until `up` starts them again. Windows uses Job Objects and skips this pass.
 
 After teardown, `gc` also releases port registrations whose entire pod directory is gone from the
 branchpod home. Even an empty directory keeps its registrations. If registrations exist but the parent
@@ -242,7 +242,8 @@ pod id, omitting occupied paths and candidates that disappeared or changed befor
 The optional `service_gc` array reports work on existing pods separately. Each result has `id` (pod
 id) and `outcome`: `destroyed` with `name` (the service was stopped or already gone), `left` with
 `error` (exit code `3`, with `name` if specific to a service), `busy` (skipped), or `failed` with
-`error` (exit code `1`). A running supervisor produces no entry.
+`error` (exit code `1`). If a ledger write fails, `failed` names the service in `name`; earlier results
+are retained and the rest of that pod is skipped. A running supervisor produces no entry.
 
 The separate registry sweep adds `port_gc` only when it has results. Each item has `id` (pod id) and
 `outcome`: `released` with `ports` (an array of port numbers), `busy` (skipped), or `failed` with

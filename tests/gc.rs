@@ -109,6 +109,78 @@ fn service_gc_reports_separately_and_never_kills_a_reused_group() {
     child.wait().unwrap();
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn a_failed_service_append_preserves_earlier_results_and_stops_this_ledger() {
+    use std::os::unix::process::CommandExt;
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("occupied");
+    let home = tmp.path().join("home");
+    let pod = gone(&home, &root);
+    fs::rename(root.with_extension("old"), &root).unwrap();
+    let path = pod.join("ledger.jsonl");
+    let mut text = fs::read_to_string(&path).unwrap();
+    let process = json!({"pid":std::process::id(), "start":u64::MAX});
+    let mut add = |kind, name, data: Value| {
+        let entry = json!({"v":1,"ts_ms":0,"op":"created","kind":kind,"name":name,"data":data});
+        text.push_str(&format!("{entry}\n"));
+    };
+    add(
+        "supervisor",
+        "supervisor",
+        json!({"endpoint":"unused","process":process}),
+    );
+    for name in ["first", "second", "third"] {
+        let arg = if name == "second" {
+            "x".repeat(4096)
+        } else {
+            String::new()
+        };
+        add(
+            "service",
+            name,
+            json!({"run":["test",arg],"cwd":"/","process":process,"boot":"previous-boot"}),
+        );
+    }
+    fs::write(&path, &text).unwrap();
+    // Enough room for the first plan, but only part of the second. Limit
+    // only this child; SIGXFSZ ignored turns the short write into EFBIG.
+    let limit = text.len() as libc::rlim_t + 1024;
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_branchpod"));
+    cmd.env("BRANCHPOD_HOME", &home).args(["gc", "--json"]);
+    // SAFETY: only signal disposition and rlimit syscalls before exec.
+    unsafe {
+        cmd.pre_exec(move || {
+            let size = libc::rlimit {
+                rlim_cur: limit,
+                rlim_max: limit,
+            };
+            if libc::signal(libc::SIGXFSZ, libc::SIG_IGN) == libc::SIG_ERR
+                || libc::setrlimit(libc::RLIMIT_FSIZE, &size) != 0
+            {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let out = cmd.output().unwrap();
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    let doc: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let results = doc["service_gc"].as_array().unwrap();
+    assert_eq!(results.len(), 2);
+    assert_eq!(results[0]["name"], "first");
+    assert_eq!(results[0]["outcome"], "destroyed");
+    assert_eq!(results[1]["name"], "second");
+    assert_eq!(results[1]["outcome"], "failed");
+    assert!(results[1]["error"].is_object());
+    let retry = bp(&home, &["gc"], 0);
+    let results = retry["service_gc"].as_array().unwrap();
+    assert_eq!(results.len(), 2);
+    assert_eq!(results[0]["name"], "second");
+    assert_eq!(results[1]["name"], "third");
+    assert_eq!(bp(&home, &["gc"], 0), json!({"schema":1,"pods":[]}));
+}
+
 #[test]
 fn sweeps_only_missing_pod_directories_and_retries_busy_owners() {
     let tmp = tempfile::tempdir().unwrap();

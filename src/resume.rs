@@ -92,10 +92,10 @@ struct Plan {
 struct Service {
     plan: services::Plan,
     resource: ResourceState,
-    record: Option<services::Record>,
+    record: services::Record,
 }
 
-/// Brings pod `id` up again. `resources` includes collected services. The caller holds the pod
+/// Brings pod `id` up again. `resources` are those that are not destroyed. The caller holds the pod
 /// lock. `on_item` is called as in [`up::up`].
 pub(crate) fn resume(
     store: &Store,
@@ -231,10 +231,7 @@ fn plan(
         let resource = find(Kind::Service, &spec.name)?.clone();
         services.push(Service {
             plan: services::plan(spec, &wt.root, &vars, pod_dir)?,
-            // Never replay the identity or receipt of a collected service.
-            record: (resource.status != Status::Destroyed)
-                .then(|| down::data(&resource))
-                .transpose()?,
+            record: down::data(&resource)?,
             resource,
         });
     }
@@ -301,10 +298,10 @@ impl Supervision {
 
     /// Whether the service runs, and all that is needed to stop it is recorded.
     fn runs(&self, service: &Service) -> bool {
+        let runtime = status::service_runtime(&service.resource, &self.observed, proc::is_running);
         self.alive
             && service.resource.status == Status::Live
-            && status::service_runtime(&service.resource, &self.observed, proc::is_running).state
-                == status::State::Running
+            && runtime.state == status::State::Running
     }
 }
 
@@ -381,7 +378,7 @@ fn start(
         // Do not replace a supervisor that could still release a gated start.
         #[cfg(any(target_os = "macos", target_os = "linux"))]
         for service in &stopped {
-            if let Some(attempt) = service.record.as_ref().and_then(|r| r.receipt.as_ref()) {
+            if let Some(attempt) = &service.record.receipt {
                 attempt.require_gone()?;
             }
         }
@@ -399,10 +396,8 @@ fn start(
     for service in stopped {
         // What is left of it: children, or all of it if it outlived its supervisor (Unix).
         let name = &service.resource.name;
-        if let Some(record) = &service.record {
-            down::stop_service(store, id, supervisor, name, record)
-                .with_context(|| format!("service {name:?}"))?;
-        }
+        down::stop_service(store, id, supervisor, name, &service.record)
+            .with_context(|| format!("service {name:?}"))?;
         up::start_service(store, id, &in_charge, &service.plan, &mut journal, on_item)?;
     }
     Ok(())
@@ -600,6 +595,12 @@ mod tests {
             matches!(sweep(&r), Checked(v) if matches!(&v[..], [(name, Ok(()))] if name == "web"))
         );
         assert!(!proc::is_running(web));
+        let state = resources(&r);
+        let pending = state.iter().find(|r| r.kind == Kind::Service).unwrap();
+        assert_eq!(pending.status, Status::Pending);
+        for field in ["process", "boot", "receipt", "scope"] {
+            assert!(pending.data.get(field).is_none());
+        }
         let after = ledger(&r);
         assert!(matches!(sweep(&r), Checked(v) if v.is_empty()));
         assert_eq!(ledger(&r), after);
@@ -621,6 +622,76 @@ mod tests {
         assert_eq!(again.unwrap().report.outcome, Outcome::Restarted);
         assert_eq!(fs::read_to_string(r.linked.join(".env")).unwrap(), "edited");
         assert!(proc::is_running(process(&r, "web")));
+        // A direct down after gc also accepts the pending service.
+        end([process(&r, "supervisor"), process(&r, "web")]);
+        assert!(matches!(sweep(&r), Checked(v) if matches!(&v[..], [(_, Ok(()))])));
+        down(&r);
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn gc_service_stays_degraded_if_resume_only_started_the_supervisor() {
+        let r = setup();
+        let config = config(&["web"]);
+        let (first, _reaper) = up(&r, &config);
+        let meta = first.unwrap().report.pod;
+        let id = id(&r);
+        wait_for_service(&r, "web");
+        let sup = status::supervisor_record(&resources(&r)).unwrap();
+        end([sup.process.unwrap(), process(&r, "web")]);
+        assert!(
+            matches!(sweep(&r), crate::gc::ServiceSweep::Checked(v) if matches!(&v[..], [(_, Ok(()))]))
+        );
+        control::remove_stale(&sup.endpoint).unwrap();
+        up::start_supervisor(
+            &r.store,
+            &id,
+            &crate::test_support::launcher(),
+            &mut Journal::open(&r.store, &id).unwrap(),
+            &mut |_| {},
+            &mut Vec::new(),
+        )
+        .unwrap();
+        let _new = reap_pod(&r.store, &id);
+        let report = status::look(
+            &r.store.pod_dir(&id),
+            || {
+                Ok(Some(status::Recorded {
+                    meta: meta.clone(),
+                    resources: resources(&r),
+                }))
+            },
+            |_| None,
+        )
+        .unwrap()
+        .unwrap();
+        let health = serde_json::to_value(report.health).unwrap();
+        assert_eq!(health["state"], "degraded");
+        assert_eq!(health["problems"][0]["name"], "web");
+        assert_eq!(health["problems"][0]["state"], "not_started");
+        down(&r);
+    }
+
+    #[test]
+    fn a_destroyed_service_requires_down_even_without_the_teardown_flag() {
+        let r = setup();
+        let config = config(&["web"]);
+        let (first, _reaper) = up(&r, &config);
+        assert_eq!(first.unwrap().report.pod.unfinished, None);
+        let sup = status::supervisor_record(&resources(&r)).unwrap();
+        supervisor::ask(
+            &id(&r),
+            &sup,
+            &supervisor::Request::Stop { name: "web".into() },
+        )
+        .unwrap();
+        Ledger::open(&r.store.ledger_path(&id(&r)))
+            .unwrap()
+            .record(Kind::Service, "web", Event::Destroyed)
+            .unwrap();
+        let before = ledger(&r);
+        assert!(run(&r, &config).unwrap_err().is::<DownFirst>());
+        assert_eq!(ledger(&r), before);
         down(&r);
     }
 

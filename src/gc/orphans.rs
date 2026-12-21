@@ -3,7 +3,7 @@
 
 use anyhow::{Context, Result, ensure};
 
-use super::{PodMeta, ServiceSweep, Store, check_ledger, metadata, read_meta};
+use super::{PodMeta, ServiceError, ServiceSweep, Store, check_ledger, metadata, read_meta};
 use crate::ledger::{Event, Kind, Ledger, ResourceState, Status};
 use crate::{down, proc, services, supervisor, worktree};
 
@@ -20,10 +20,7 @@ pub(super) fn collect(store: &Store, meta: &PodMeta) -> Result<ServiceSweep> {
     }
     check_ledger(store, id)?;
     let resources = store.resources(id)?;
-    let mut services = resources
-        .iter()
-        .filter(|r| r.kind == Kind::Service && r.status != Status::Destroyed)
-        .peekable();
+    let mut services = resources.iter().filter(|r| candidate(r)).peekable();
     if services.peek().is_none() {
         return Ok(ServiceSweep::Checked(results));
     }
@@ -34,13 +31,30 @@ pub(super) fn collect(store: &Store, meta: &PodMeta) -> Result<ServiceSweep> {
     }
     let mut ledger = Ledger::open(&store.ledger_path(id))?;
     for service in services {
-        let result = stop(store, id, service);
-        if result.is_ok() {
-            ledger.record(Kind::Service, &service.name, Event::Destroyed)?;
-        }
+        let result = match stop(store, id, service) {
+            Err(e) => Err(ServiceError::Left(e)),
+            Ok(intent) => ledger
+                .record(Kind::Service, &service.name, intent)
+                .map_err(ServiceError::Failed),
+        };
+        let failed = matches!(result, Err(ServiceError::Failed(_)));
         results.push((service.name.clone(), result));
+        // A partial append must be repaired on reopen before any further writes.
+        if failed {
+            break;
+        }
     }
     Ok(ServiceSweep::Checked(results))
+}
+
+fn candidate(r: &ResourceState) -> bool {
+    if r.kind != Kind::Service || r.status == Status::Destroyed {
+        return false;
+    }
+    // A pending plan without a start attempt has nothing left to collect.
+    r.status != Status::Pending
+        || !down::data::<services::Record>(r)
+            .is_ok_and(|record| record.process.is_none() && record.receipt.is_none())
 }
 
 fn eligible(meta: &PodMeta, resources: &[ResourceState]) -> Result<bool> {
@@ -71,7 +85,7 @@ fn eligible(meta: &PodMeta, resources: &[ResourceState]) -> Result<bool> {
     Ok(true)
 }
 
-fn stop(store: &Store, id: &str, service: &ResourceState) -> Result<()> {
+fn stop(store: &Store, id: &str, service: &ResourceState) -> Result<Event> {
     let record: services::Record = down::data(service)?;
     if let Some(process) = record.process {
         proc::receipt::stop_verified(
@@ -82,9 +96,24 @@ fn stop(store: &Store, id: &str, service: &ResourceState) -> Result<()> {
             supervisor::GRACE,
         )?;
     } else {
-        let attempt = record.receipt.context("unknown service identity")?;
+        let attempt = record
+            .receipt
+            .as_ref()
+            .context("unknown service identity")?;
         attempt.require_gone()?;
         proc::receipt::recover(&attempt.path(store, id), supervisor::GRACE)?;
     }
-    Ok(())
+    // Keep the plan pending until up starts the service again. Destroyed is
+    // reserved for teardown; neither down nor resume may replay this identity.
+    let plan = services::Record {
+        process: None,
+        boot: None,
+        receipt: None,
+        #[cfg(target_os = "linux")]
+        scope: None,
+        ..record
+    };
+    Ok(Event::Intent {
+        data: serde_json::to_value(plan)?,
+    })
 }

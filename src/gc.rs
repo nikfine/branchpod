@@ -116,10 +116,17 @@ fn read_meta(store: &Store, id: &str) -> Result<Option<PodMeta>> {
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
+#[derive(Debug)]
+pub(crate) enum ServiceError {
+    Left(anyhow::Error),
+    Failed(anyhow::Error),
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(crate) enum ServiceSweep {
     Busy,
     Left(anyhow::Error),
-    Checked(Vec<(String, Result<()>)>),
+    Checked(Vec<(String, Result<(), ServiceError>)>),
 }
 
 pub(crate) enum Outcome {

@@ -346,13 +346,25 @@ pub fn gc(json: bool) -> Result<ExitCode> {
                     }
                     Ok(gc::ServiceSweep::Checked(results)) => {
                         for (name, result) in results {
-                            let item = if let Err(e) = result {
-                                left = true;
-                                notice(format_args!("service {name} of {id}: {e:#}"));
-                                json!({"id":id,"name":name,"outcome":"left","error":Failure::new(&e)})
-                            } else {
-                                say(json, format_args!("service {name} of {id}: destroyed"));
-                                json!({"id":id,"name":name,"outcome":"destroyed"})
+                            let item = match result {
+                                Err(error) => {
+                                    let (outcome, e) = match error {
+                                        gc::ServiceError::Left(e) => {
+                                            left = true;
+                                            ("left", e)
+                                        }
+                                        gc::ServiceError::Failed(e) => {
+                                            failed = true;
+                                            ("failed", e)
+                                        }
+                                    };
+                                    notice(format_args!("service {name} of {id}: {e:#}"));
+                                    json!({"id":id,"name":name,"outcome":outcome,"error":Failure::new(&e)})
+                                }
+                                Ok(()) => {
+                                    say(json, format_args!("service {name} of {id}: destroyed"));
+                                    json!({"id":id,"name":name,"outcome":"destroyed"})
+                                }
                             };
                             service_gc.push(item);
                         }

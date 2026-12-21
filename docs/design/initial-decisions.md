@@ -128,8 +128,12 @@ Rules:
   original worktree mark; skip unfinished teardown. Require proof the recorded supervisor exited
   (pid and start token), never just a failed connection. Apply the strict receipt checks below even
   to committed identities. A leaderless process group without a verified scope is not a target.
-  Record `Destroyed` only for services known gone, leaving the rest of the pod intact. With a recorded,
-  non-destroyed supervisor, `up` can resume those services without reusing their old identities.
+  When a service is known gone, write a fresh `Intent` with only its plan, not a process, boot,
+  scope or receipt. This leaves it pending (and health degraded) even if `up` starts a new supervisor
+  and is interrupted before starting the service. Further sweeps skip that plan. `Destroyed` remains
+  a teardown result: `up` must not resume a partially torn-down pod even if `down` could not write
+  its unfinished flag. On a ledger write error, report the failed service and earlier results, then
+  stop processing that ledger until the next run.
   Windows Job Objects already cover supervisor exit. Report the separate pass in `service_gc`.
 - After recorded teardown, sweep the port registry. A registration is orphaned only when the entire
   `pods/<id>` entry is missing under an accessible, unlinked `pods` directory. Even an empty pod
