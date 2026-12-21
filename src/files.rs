@@ -809,7 +809,7 @@ fn remove_tree(record: &Record, on_moved: impl FnOnce(&Record) -> Result<()>) ->
 
 /// Deletes a trash directory left by `remove_tree`. Gone is fine; anything other than a directory
 /// is not ours and is left in place.
-fn remove_trash(trash: &Path) -> Result<()> {
+pub(crate) fn remove_trash(trash: &Path) -> Result<()> {
     match fs::symlink_metadata(trash) {
         Ok(meta) if meta.is_dir() => {}
         Ok(_) => bail!(
@@ -828,7 +828,7 @@ fn remove_trash(trash: &Path) -> Result<()> {
 }
 
 /// A unique sibling of `path` (same directory, so the same volume: the rename never copies).
-fn trash_path(path: &Path) -> PathBuf {
+pub(crate) fn trash_path(path: &Path) -> PathBuf {
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_nanos())
@@ -839,12 +839,12 @@ fn trash_path(path: &Path) -> PathBuf {
 }
 
 #[cfg(unix)]
-fn remove_link(path: &Path, _meta: &Metadata) -> io::Result<()> {
+pub(crate) fn remove_link(path: &Path, _meta: &Metadata) -> io::Result<()> {
     fs::remove_file(path)
 }
 
 #[cfg(windows)]
-fn remove_link(path: &Path, meta: &Metadata) -> io::Result<()> {
+pub(crate) fn remove_link(path: &Path, meta: &Metadata) -> io::Result<()> {
     use std::os::windows::fs::FileTypeExt;
     // A directory link (junction or symlink) is removed with RemoveDirectory, which deletes
     // the link itself and never touches its target.

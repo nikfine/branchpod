@@ -223,7 +223,7 @@ pub(crate) fn git(cwd: &Path, args: &[&str]) -> Result<String> {
     run_git(Command::new("git"), cwd, args)
 }
 
-fn run_git(mut command: Command, cwd: &Path, args: &[&str]) -> Result<String> {
+pub(crate) fn run_git(mut command: Command, cwd: &Path, args: &[&str]) -> Result<String> {
     let output = command
         .arg("-C")
         .arg(cwd)

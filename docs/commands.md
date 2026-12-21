@@ -1,6 +1,6 @@
 # Commands
 
-The path is the root of a worktree. Without one, the worktree around the current directory is meant. `status`, `down`
+Except for `prune`, the path is the root of a worktree. Without one, the worktree around the current directory is meant. `status`, `down`
 and `logs` refuse a directory inside a worktree that has a pod, with code `1`.
 
 | Command | What it does | Exit codes |
@@ -9,6 +9,8 @@ and `logs` refuse a directory inside a worktree that has a pod, with code `1`.
 | `branchpod status [PATH] [--json]` | Shows what is recorded for the pod and whether it still runs, see [Status](#status). Only looks. | `0` healthy, or there is no pod; `4` degraded; `5` busy; `1` failed, for example without a path outside a git worktree |
 | `branchpod down [PATH] [--json]` | Tears down everything recorded, in reverse order. | `0` nothing is left, or there is no pod (see below); `3` something is left: fix the cause and run it again; `1` could not run |
 | `branchpod logs [SERVICE [PATH]] [-f] [-n N]` | Prints the output of a service: the last 200 lines, `-n N` or `-n all`. `-f` follows it until the service is gone. The name may be left out, see [Logs without a name](#logs-without-a-name). | `0`; `1` no such pod, service or log, several services and no name, or failed |
+| `branchpod prune PATH [--force] [--yes] [--json]` | Inspects one leftover directory. Only `--yes` removes it. | `0` inspected or removed; `1` refused or failed |
+| `branchpod prune --scan DIR [--json]` | Lists candidates directly under DIR. Never removes anything. | `0` scanned; `1` failed |
 | `branchpod config [PATH] [--json]` | Prints the effective configuration. Does not render or check variables. Creates nothing. | `0`; `1` no configuration, or it is invalid |
 
 A usage error exits with `2`. Exit codes are the same with and without `--json`, see [JSON](#json). No command asks for
@@ -35,6 +37,33 @@ fixed, or `down` and then `up` if something was left.
 
 One `up` or `down` runs at a time for a pod. A second one says whom it waits for, and waits without a limit. So do both
 when the supervisor of the pod has not answered for 10 seconds, which it may need to stop a service.
+
+## Prune
+
+Run from the owning repository so `branchpod` can check its worktree list. Git has no global list:
+if `.git` is gone, a registration in an unrelated repository cannot be detected. Stop other writers first.
+
+```text
+branchpod prune --scan worktrees
+branchpod prune worktrees/old
+branchpod prune worktrees/old --yes
+```
+
+A candidate has either a `.git` file pointing to a missing worktree entry in a verified repository,
+or only directories and at least one symlink or junction. **Check the path:** unrelated collections of
+links qualify too. Links are removed as links, not their targets. For links alone directories are only
+removed while empty. With a dead gitfile **all contents go, including edits**.
+
+`--force` allows an ordinary directory without evidence, including all its files. It still needs `--yes`
+and cannot override repository, pod or protected path checks. Use `down` for a pod. Unreadable Git
+registrations, a `..` after a directory name in a gitfile, and Unix mount boundaries block removal.
+On Linux the kernel must report mount IDs through `statx`. If removal fails
+after the move, inspect the reported trash directory for what remains. Git registrations are not cleaned up.
+
+With `--json`, success has `schema`, `outcome` (`scan`, `dry_run` or `removed`) and `candidates`, an array
+of objects with `path` and `reason` (`links_only`, `dead_gitfile` with `gitdir`, or `forced`). A single
+path gives one entry. A scan skips unproven, protected or unreadable candidates and cannot be combined
+with a path, `--yes` or `--force`.
 
 ## Logs without a name
 
@@ -115,7 +144,7 @@ may have printed secrets, and nothing is masked. The supervisor gets 3 seconds t
 
 ## JSON
 
-With `--json`, `up`, `down`, `status` and `config` print one document on stdout, at the end. Everything else is on
+With `--json`, `up`, `down`, `status`, `prune` and `config` print one document on stdout, at the end. Everything else is on
 stderr: errors and notices as without `--json`, and for `up` and `down` also the text that is on stdout otherwise.
 `logs` has no `--json`: its stdout is what the service wrote. Nor is there a document for a usage error (exit code
 `2`), or if `branchpod` is killed: then ask `status`.

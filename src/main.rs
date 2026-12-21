@@ -85,6 +85,24 @@ enum Cmd {
         #[arg(long)]
         json: bool,
     },
+    /// Inspect a dead worktree directory. Only --yes removes it, including any edits.
+    Prune {
+        /// One explicit directory to inspect or remove.
+        #[arg(required_unless_present = "scan")]
+        path: Option<std::path::PathBuf>,
+        /// List candidates directly under DIR. Never removes anything.
+        #[arg(long, value_name = "DIR", conflicts_with_all = ["path", "yes", "force"])]
+        scan: Option<std::path::PathBuf>,
+        /// Delete instead of reporting what would go.
+        #[arg(long)]
+        yes: bool,
+        /// Allow a directory without proof, including ordinary files. Does not imply --yes.
+        #[arg(long)]
+        force: bool,
+        /// Print JSON instead of text.
+        #[arg(long)]
+        json: bool,
+    },
     /// Print the output of a service.
     ///
     /// The bytes are printed as the service wrote them, stdout and stderr together. Reading never
@@ -120,6 +138,7 @@ fn main() -> ExitCode {
         Cmd::Config { json, .. }
         | Cmd::Up { json, .. }
         | Cmd::Status { json, .. }
+        | Cmd::Prune { json, .. }
         | Cmd::Down { json, .. } => json,
         Cmd::Logs { .. } | Cmd::Supervise { .. } => false,
     };
@@ -132,6 +151,13 @@ fn run(cli: Cli) -> Result<ExitCode> {
         Cmd::Up { path, json } => cli::up(path.as_deref(), json),
         Cmd::Status { path, json } => cli::status(path.as_deref(), json),
         Cmd::Down { path, json } => cli::down(path.as_deref(), json),
+        Cmd::Prune {
+            path,
+            scan,
+            yes,
+            force,
+            json,
+        } => cli::prune(path.as_deref(), scan.as_deref(), yes, force, json),
         Cmd::Logs {
             service,
             path,
