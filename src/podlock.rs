@@ -1,4 +1,4 @@
-//! The pod lock: one `bp up` / `bp down` at a time per worktree.
+//! The pod lock: one `bp up` / `bp down` / `bp exec` at a time per worktree.
 //!
 //! IDE hooks may fire `up` and `down` for the same worktree in quick succession; the second one waits
 //! for the first instead of racing it over the ledger and the resources.
@@ -71,9 +71,29 @@ impl fmt::Display for Holder {
 #[derive(Debug)]
 pub(crate) struct PodLock {
     holder: PathBuf,
+    since: u64,
     // Kept open for the lifetime of the lock; closing the handle unlocks it.
     _file: File,
     _claim: Claim,
+}
+
+// One variable per pod so exec A -> exec B -> down A still sees A. Pod ids contain only
+// ASCII letters, digits and hyphens. A marker can only refuse a wait, never grant a lock.
+fn marker(id: &str) -> String {
+    format!("BRANCHPOD_EXEC_{}", id.replace('-', "_"))
+}
+
+impl PodLock {
+    pub(crate) fn mark_child(&self, id: &str, cmd: &mut std::process::Command) {
+        // The same worktree may be targeted through several BRANCHPOD_HOME directories.
+        let key = marker(id);
+        let mut chain = std::env::var(&key).unwrap_or_default();
+        if !chain.is_empty() {
+            chain.push(',');
+        }
+        chain.push_str(&format!("{}:{}", std::process::id(), self.since));
+        cmd.env(key, chain);
+    }
 }
 
 impl Drop for PodLock {
@@ -137,7 +157,18 @@ impl Store {
         match file.try_lock() {
             Ok(()) => {}
             Err(TryLockError::WouldBlock) => {
-                on_wait(self.holder(id).as_ref());
+                let holder = self.holder(id);
+                if let Ok(value) = std::env::var(marker(id)) {
+                    // A descendant can outlive exec. Wait normally for a different holder;
+                    // without a readable record we cannot rule out waiting for our parent.
+                    if holder.as_ref().is_none_or(|h| {
+                        let owner = format!("{}:{}", h.pid, h.since);
+                        h.command == "exec" && value.split(',').any(|entry| entry == owner)
+                    }) {
+                        bail!("cannot wait for pod {id} from inside its own `branchpod exec`");
+                    }
+                }
+                on_wait(holder.as_ref());
                 // `flock` is not restarted after a signal handler installed without `SA_RESTART`.
                 loop {
                     match file.lock() {
@@ -194,6 +225,7 @@ impl Store {
         check_locks(&holder)?;
         let lock = PodLock {
             holder,
+            since: now(),
             _file: file,
             _claim: claim,
         };
@@ -201,11 +233,10 @@ impl Store {
             v: HOLDER_VERSION,
             pid: std::process::id(),
             command: command.to_owned(),
-            since: now(),
+            since: lock.since,
         };
-        // The record only improves a waiting process's message, so it is written plainly: neither
-        // atomic nor flushed to disk (a torn record reads as none), and failing to write it does not
-        // fail the command that now holds the lock.
+        // Diagnostic, not durable. Only exec needs the record before starting a child:
+        // failure to replace a stale holder could make a nested command wait for itself.
         let written = serde_json::to_vec(&holder)
             .map_err(std::io::Error::from)
             .and_then(|bytes| {
@@ -214,6 +245,9 @@ impl Store {
                 File::create_new(&lock.holder)?.write_all(&bytes)
             });
         if let Err(e) = written {
+            if command == "exec" {
+                return Err(e).context("cannot record exec lock holder");
+            }
             // Not `eprintln!`, which panics if stderr cannot be written to.
             let _ = writeln!(
                 std::io::stderr(),

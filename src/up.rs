@@ -572,7 +572,7 @@ fn command_detail(stdout: &str) -> String {
     }
 }
 
-fn live(resources: Vec<ResourceState>) -> Vec<ResourceState> {
+pub(crate) fn live(resources: Vec<ResourceState>) -> Vec<ResourceState> {
     resources
         .into_iter()
         .filter(|r| r.status != Status::Destroyed)
