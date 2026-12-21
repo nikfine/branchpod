@@ -1,4 +1,4 @@
-//! macOS only: a service may outlive its supervisor even before Start has replied.
+//! A service may outlive its supervisor even before Start has replied.
 //! Keep the child on the safe side of exec until its identity is recoverable.
 
 use std::io::{self, Read, Write};
@@ -21,6 +21,9 @@ use crate::fsutil;
 struct Receipt {
     process: ProcId,
     boot: String,
+    #[cfg(target_os = "linux")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    scope: Option<super::scope::Scope>,
 }
 
 fn boot() -> io::Result<String> {
@@ -29,18 +32,46 @@ fn boot() -> io::Result<String> {
 
 pub(crate) fn spawn(cmd: Command, path: &Path) -> io::Result<Tree> {
     let boot = boot()?;
-    gated(cmd, |pid| {
+    #[cfg(target_os = "linux")]
+    let mut scope = None;
+    let tree = gated(cmd, |pid| {
         // XNU kern_fork.c keeps p_start across exec, so this is also the
         // identity observed by the supervisor once spawn returns.
         let process = identify(pid).ok_or_else(|| io::Error::other("cannot identify service"))?;
-        let bytes = serde_json::to_vec(&Receipt { process, boot })?;
+        #[cfg(target_os = "linux")]
+        {
+            let token = path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .and_then(|s| s.strip_prefix("start-"))
+                .ok_or_else(|| io::Error::other("invalid service receipt name"))?;
+            scope = super::scope::attach(pid, token)
+                .map_err(|e| io::Error::other(format!("cannot create service scope: {e}")))?;
+        }
+        let bytes = serde_json::to_vec(&Receipt {
+            process,
+            boot,
+            #[cfg(target_os = "linux")]
+            scope: scope.clone(),
+        })?;
         fsutil::write_atomic_private(path, &bytes)
-    })
+    })?;
+    #[cfg(target_os = "linux")]
+    let tree = {
+        let mut tree = tree;
+        tree.0.scope = scope;
+        tree
+    };
+    Ok(tree)
 }
 
 // Command::spawn waits for exec or an error from pre_exec. The other end must
 // therefore run concurrently. Consume the command: its hook borrows raw fds.
-fn gated(mut cmd: Command, save: impl FnOnce(u32) -> io::Result<()> + Send) -> io::Result<Tree> {
+pub(super) fn gated(
+    mut cmd: Command,
+    save: impl FnOnce(u32) -> io::Result<()> + Send,
+) -> io::Result<Tree> {
+    super::unix::Tree::prepare(&mut cmd);
     let (child, mut writer) = UnixStream::pair()?;
     let fd = child.as_raw_fd();
     let peer = writer.as_raw_fd();
@@ -64,7 +95,7 @@ fn gated(mut cmd: Command, save: impl FnOnce(u32) -> io::Result<()> + Send) -> i
             save(u32::from_ne_bytes(pid))?;
             writer.write_all(&[1])
         })?;
-        let spawned = Tree::spawn(cmd);
+        let spawned = super::unix::Tree::spawn_prepared(&mut cmd).map(Tree);
         // Even when there was no fork, release the last sender before joining.
         drop(child);
         helper
@@ -92,16 +123,13 @@ fn permit(fd: RawFd, peer: RawFd) -> io::Result<()> {
     Ok(())
 }
 
-/// The intent, unlike a committed service, does not establish that exec ever
-/// happened. Never infer ownership from a missing leader. Keep the receipt on
-/// error for the next down; on success it can be removed with the pod.
-pub(crate) fn recover(path: &Path, grace: Duration) -> io::Result<()> {
+fn read(path: &Path) -> io::Result<Option<Receipt>> {
     let file = match std::fs::OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
         .open(path)
     {
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
         result => result?,
     };
     let metadata = file.metadata()?;
@@ -113,6 +141,41 @@ pub(crate) fn recover(path: &Path, grace: Duration) -> io::Result<()> {
         return Err(io::Error::other("service receipt has multiple links"));
     }
     let receipt: Receipt = serde_json::from_reader(file)?;
+    #[cfg(target_os = "linux")]
+    if let Some(scope) = &receipt.scope
+        && !scope.matches_receipt(path)
+    {
+        return Err(io::Error::other(
+            "scope does not belong to this start attempt",
+        ));
+    }
+    Ok(Some(receipt))
+}
+
+/// Transfer the boot and optional scope together to Created. Never infer them from
+/// a PID that could already have exited or a unit name that could be reused.
+#[cfg(target_os = "linux")]
+pub(crate) fn confirmed(
+    path: &Path,
+    process: ProcId,
+) -> io::Result<(String, Option<super::scope::Scope>)> {
+    let receipt = read(path)?.ok_or_else(|| io::Error::other("missing service receipt"))?;
+    if receipt.process != process || receipt.boot != boot()? {
+        return Err(io::Error::other(
+            "service receipt does not match the started process",
+        ));
+    }
+    Ok((receipt.boot, receipt.scope))
+}
+
+/// The intent, unlike a committed service, does not establish that exec ever
+/// happened. Never infer ownership from a missing leader. Keep the receipt on
+/// error for the next down; on success it can be removed with the pod.
+pub(crate) fn recover(path: &Path, grace: Duration) -> io::Result<()> {
+    let Some(receipt) = read(path)? else {
+        return Ok(());
+    };
+
     let leader = receipt.process;
     let group = leader.pid as libc::pid_t;
     if group <= 1 {
@@ -120,6 +183,10 @@ pub(crate) fn recover(path: &Path, grace: Duration) -> io::Result<()> {
     }
     if receipt.boot != boot()? {
         return Ok(());
+    }
+    #[cfg(target_os = "linux")]
+    if let Some(scope) = receipt.scope {
+        return scope.stop_recorded(leader);
     }
     for (signal, wait) in [
         (libc::SIGTERM, grace),
@@ -156,10 +223,15 @@ pub(crate) fn recover(path: &Path, grace: Duration) -> io::Result<()> {
 mod tests {
     use super::*;
 
+    fn test_path(dir: &tempfile::TempDir) -> std::path::PathBuf {
+        dir.path()
+            .join(format!("start-{}.json", crate::control::nonce("test")))
+    }
+
     #[test]
     fn a_receipt_link_cannot_redirect_recovery() {
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("receipt");
+        let path = test_path(&dir);
         std::os::unix::fs::symlink(dir.path().join("missing"), &path).unwrap();
         assert!(recover(&path, Duration::ZERO).is_err());
     }
@@ -168,7 +240,7 @@ mod tests {
     fn reject_a_shared_receipt_before_parsing_it() {
         let dir = tempfile::tempdir().unwrap();
         let other = dir.path().join("other-receipt");
-        let path = dir.path().join("receipt");
+        let path = test_path(&dir);
         std::fs::write(&other, b"not JSON").unwrap();
         std::fs::hard_link(&other, &path).unwrap();
         let error = recover(&path, Duration::ZERO).unwrap_err();
@@ -194,19 +266,22 @@ mod tests {
     #[test]
     fn failed_setup_and_failed_exec_both_release_the_writer() {
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("receipt");
+        let path = test_path(&dir);
         let mut cmd = Command::new("true");
         cmd.current_dir(dir.path().join("absent"));
         assert!(spawn(cmd, &path).is_err());
         assert!(!path.exists());
-        assert!(spawn(Command::new(dir.path().join("absent")), &path).is_err());
+        let Err(error) = spawn(Command::new(dir.path().join("absent")), &path) else {
+            panic!("a failed exec must not return a child");
+        };
+        assert_eq!(error.raw_os_error(), Some(libc::ENOENT));
         recover(&path, Duration::ZERO).unwrap();
     }
 
     #[test]
     fn immediate_exit_keeps_the_status_and_leaves_no_group_to_signal() {
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("receipt");
+        let path = test_path(&dir);
         let mut tree = spawn(Command::new("true"), &path).unwrap();
         let exit = tree.leader_exit().unwrap();
         exit.wait().unwrap();
@@ -218,7 +293,7 @@ mod tests {
     #[test]
     fn never_signal_a_leaderless_group_by_receipt() {
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("receipt");
+        let path = test_path(&dir);
         // Both children must be in our session so the second can join the first.
         let mut leader = Command::new("sleep")
             .arg("30")
@@ -228,6 +303,8 @@ mod tests {
         let receipt = Receipt {
             process: identify(leader.id()).unwrap(),
             boot: boot().unwrap(),
+            #[cfg(target_os = "linux")]
+            scope: None,
         };
         std::fs::write(&path, serde_json::to_vec(&receipt).unwrap()).unwrap();
         let mut member = Command::new("sleep")
@@ -247,7 +324,7 @@ mod tests {
     #[test]
     fn lost_reply_checks_identity_and_can_be_retried() {
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("receipt");
+        let path = test_path(&dir);
         let mut cmd = Command::new("sleep");
         cmd.arg("30");
         let mut tree = spawn(cmd, &path).unwrap();
@@ -255,6 +332,10 @@ mod tests {
         let mut wrong: Receipt = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(identify(tree.child().id()), Some(wrong.process));
         wrong.process.start ^= 1;
+        #[cfg(target_os = "linux")]
+        {
+            wrong.scope = None;
+        }
         fsutil::write_atomic_private(&path, &serde_json::to_vec(&wrong).unwrap()).unwrap();
         let err = recover(&path, Duration::ZERO).unwrap_err();
         assert!(err.to_string().contains("ownership"));

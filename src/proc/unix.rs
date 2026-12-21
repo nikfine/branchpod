@@ -11,10 +11,19 @@ use std::time::{Duration, Instant};
 use super::{POLL, ProcId, Program, Tether, identify};
 
 /// The leader of a process group.
-pub(crate) struct Tree(Child);
+pub(crate) struct Tree {
+    child: Child,
+    #[cfg(target_os = "linux")]
+    pub(super) scope: Option<super::scope::Scope>,
+}
 
 impl Tree {
     pub(crate) fn spawn(cmd: &mut Command) -> io::Result<Tree> {
+        Self::prepare(cmd);
+        Self::spawn_prepared(cmd)
+    }
+
+    pub(super) fn prepare(cmd: &mut Command) {
         #[cfg(target_os = "linux")]
         {
             let supervisor = std::process::id() as libc::pid_t;
@@ -44,15 +53,22 @@ impl Tree {
         }
         #[cfg(not(target_os = "linux"))]
         cmd.process_group(0);
-        cmd.spawn().map(Tree)
+    }
+
+    pub(super) fn spawn_prepared(cmd: &mut Command) -> io::Result<Tree> {
+        cmd.spawn().map(|child| Tree {
+            child,
+            #[cfg(target_os = "linux")]
+            scope: None,
+        })
     }
 
     pub(crate) fn child(&mut self) -> &mut Child {
-        &mut self.0
+        &mut self.child
     }
 
     pub(crate) fn leader_exit(&self) -> io::Result<LeaderExit> {
-        let pid = self.0.id();
+        let pid = self.child.id();
         Ok(LeaderExit {
             pid,
             #[cfg(target_os = "macos")]
@@ -63,10 +79,22 @@ impl Tree {
     /// Once the leader is reaped its pid may be reused, so what is left of its tree is then
     /// stopped by its recorded identity, never by the bare pid.
     pub(crate) fn stop(&mut self, leader: ProcId, grace: Duration) -> io::Result<()> {
-        if self.0.try_wait().ok().flatten().is_some() {
+        #[cfg(target_os = "linux")]
+        if let Some(scope) = &self.scope {
+            scope.stop()?;
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while self.child.try_wait()?.is_none() {
+                if Instant::now() >= deadline {
+                    return Err(io::Error::other("service leader survived scope stop"));
+                }
+                thread::sleep(POLL);
+            }
+            return Ok(());
+        }
+        if self.child.try_wait().ok().flatten().is_some() {
             stop_recorded_tree(leader, grace)
         } else {
-            stop_tree(&mut self.0, grace)
+            stop_tree(&mut self.child, grace)
         }
     }
 }
@@ -299,20 +327,45 @@ pub(crate) fn spawn_detached(
 /// Clock ticks since boot at which the process started (`/proc/<pid>/stat`, field 22).
 #[cfg(target_os = "linux")]
 pub(crate) fn start_token(pid: u32) -> Option<u64> {
-    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    checked_start_token(pid).ok().flatten()
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn checked_start_token(pid: u32) -> io::Result<Option<u64>> {
+    let stat = match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound && pid > 1 && pid <= i32::MAX as u32 => {
+            // A hidden /proc entry is not proof of death. Signal zero only probes.
+            // SAFETY: positive pid, no signal delivered.
+            if unsafe { libc::kill(pid as i32, 0) } < 0
+                && io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+            {
+                return Ok(None);
+            }
+            return Err(e);
+        }
+        result => result?,
+    };
+    let invalid = || io::Error::other("invalid process stat");
     // The command name (field 2) is in parentheses and may contain anything, `)` included.
-    let (_, rest) = stat.rsplit_once(')')?;
+    let (_, rest) = stat.rsplit_once(')').ok_or_else(invalid)?;
     let mut fields = rest.split_whitespace();
-    let state = fields.next()?;
+    let state = fields.next().ok_or_else(invalid)?;
     // Field 3 describes only the leader. Linux fs/proc/array.c (do_task_stat) samples it
     // before num_threads (field 20). In kernel/exit.c each exiting thread drops its files
     // and runs task work before __exit_signal takes it out of that count. A zombie leader
     // can still have live threads, even indefinitely after pthread_exit.
-    let threads: u32 = fields.nth(16)?.parse().ok()?;
+    let threads: u32 = fields
+        .nth(16)
+        .and_then(|n| n.parse().ok())
+        .ok_or_else(invalid)?;
     if state == "X" || (state == "Z" && threads <= 1) {
-        return None;
+        return Ok(None);
     }
-    fields.nth(1)?.parse().ok()
+    fields
+        .nth(1)
+        .and_then(|n| n.parse().ok())
+        .map(Some)
+        .ok_or_else(invalid)
 }
 
 /// Start time in microseconds, from `proc_pidinfo`.

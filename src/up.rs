@@ -411,7 +411,7 @@ pub(crate) fn start_service(
 ) -> Result<()> {
     let started = Instant::now();
     let name = &plan.start.name;
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     let (intent, path) = {
         let attempt = services::Attempt {
             nonce: u64::from_str_radix(&control::nonce(name), 16)?,
@@ -423,23 +423,28 @@ pub(crate) fn start_service(
         intent.receipt = Some(attempt);
         (serde_json::to_value(intent)?, path)
     };
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     let intent = serde_json::to_value(&plan.record)?;
     let record = step(journal, Kind::Service, name, intent, || {
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
         let request = Request::StartGated {
             start: plan.start.clone(),
             receipt: path.clone(),
         };
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
         let request = Request::Start(plan.start.clone());
         let data = supervisor::ask(pod, supervisor, &request)?;
-        Ok(plan.record.started(serde_json::from_value(data)?))
+        let process = serde_json::from_value(data)?;
+        Ok(plan.record.started(
+            process,
+            #[cfg(target_os = "linux")]
+            crate::proc::receipt::confirmed(&path, process)?,
+        ))
     })
     .with_context(|| format!("service {name:?}"))?;
     // Only after Created has been synced. A leftover receipt is ignored and goes
     // away with the pod directory; the next attempt has a different name.
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     let _ = crate::fsutil::remove_file_if_exists(&path);
     on_item(&Item {
         kind: Kind::Service,
