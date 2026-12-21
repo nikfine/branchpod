@@ -23,6 +23,7 @@ const EXIT_LEFTOVERS: u8 = 3;
 /// hint for a degraded pod, but wait for whoever works on a busy one.
 const EXIT_DEGRADED: u8 = 4;
 const EXIT_BUSY: u8 = 5;
+const EXIT_LIMIT: u8 = 6;
 
 /// Ends a command that failed with `error`.
 pub fn fail(error: &anyhow::Error, json: bool) -> ExitCode {
@@ -41,6 +42,36 @@ pub fn config(path: Option<&OsStr>, json: bool) -> Result<ExitCode> {
         print_document(&json!({ "schema": SCHEMA, "config": config }))?;
     } else {
         print_out(toml::to_string(&config)?.trim_end())?;
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+/// `bp usage`.
+pub fn usage(path: Option<&OsStr>, json: bool) -> Result<ExitCode> {
+    let wt = worktree::Worktree::resolve(path)?;
+    let config = config::Config::load(&wt.root, wt.main_checkout.as_deref())?;
+    let usage = crate::admission::usage(&pod::Store::open()?, &config)?;
+    if json {
+        print_document(&json!({"schema": SCHEMA, "usage": usage}))?;
+    } else {
+        let max = usage
+            .max_pods
+            .map_or_else(|| "unset".into(), |n| n.to_string());
+        let min = usage
+            .min_free_memory
+            .map_or_else(|| "unset".into(), |n| format!("{} MiB", n >> 20));
+        print_out(&format!("pods: {} (max_pods: {max})", usage.pods.len()))?;
+        print_out(&format!(
+            "available memory: {} MiB (min_free_memory: {min})",
+            usage.available_memory >> 20
+        ))?;
+        match usage.reason {
+            Some(reason) => print_out(&format!("can_up: no ({reason})"))?,
+            None => print_out("can_up: yes")?,
+        }
+        for (id, path) in usage.pods {
+            print_out(&format!("  {id} ({})", path.display()))?;
+        }
     }
     Ok(ExitCode::SUCCESS)
 }
@@ -113,6 +144,7 @@ pub fn up(path: Option<&OsStr>, json: bool) -> Result<ExitCode> {
             Ok(ExitCode::SUCCESS)
         }
         Err(e) => {
+            let refused = e.downcast_ref::<crate::admission::Refused>();
             let failure = Failure::of_up(&e, &wt.root);
             notice(format_args!("{e:#}"));
             for line in failure.hint.iter().flat_map(|hint| hint.lines()) {
@@ -125,14 +157,22 @@ pub fn up(path: Option<&OsStr>, json: bool) -> Result<ExitCode> {
                         .ok()
                         .and_then(|store| up::recorded(&store, &id)),
                 };
-                document(&json!({
+                let mut doc = json!({
                     "schema": SCHEMA,
                     "pod": pod,
                     "resources": shown(recorded.as_ref()),
                     "error": failure,
-                }));
+                });
+                if let Some(refused) = refused {
+                    doc["admission"] = json!(refused);
+                }
+                document(&doc);
             }
-            Ok(ExitCode::FAILURE)
+            Ok(if refused.is_some() {
+                ExitCode::from(EXIT_LIMIT)
+            } else {
+                ExitCode::FAILURE
+            })
         }
     }
 }

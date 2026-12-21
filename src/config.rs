@@ -37,6 +37,11 @@ pub(crate) struct Config {
     /// Config schema version. Required, so that a future format change is detected, not guessed.
     pub(crate) version: u32,
 
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) max_pods: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) min_free_memory: Option<crate::memory::Threshold>,
+
     /// Named ports, referenced as `{{port.<name>}}`.
     #[serde(default)]
     pub(crate) port: std::collections::BTreeMap<String, PortSpec>,
@@ -214,6 +219,18 @@ impl Config {
         let project_path = worktree.join(PROJECT_FILE);
         let local_path = main_checkout.map(|main| main.join(LOCAL_FILE));
         let project = read_table(&project_path)?;
+        for key in ["max_pods", "min_free_memory"] {
+            if project
+                .as_ref()
+                .is_some_and(|table| table.contains_key(key))
+            {
+                return Err(Invalid(format!(
+                    "{}: {key} belongs only in {LOCAL_FILE}",
+                    project_path.display()
+                ))
+                .into());
+            }
+        }
         let local = match &local_path {
             Some(path) => read_table(path)?.map(|table| (path, table)),
             None => None,
@@ -262,12 +279,40 @@ impl Config {
 
         // The config may come from another directory than the worktree, so every error names it.
         let invalid = || Invalid(format!("invalid configuration in {source}"));
-        Config::from_table(value).with_context(invalid)
+        Config::effective(value).with_context(invalid)
     }
 
-    fn from_table(table: toml::Table) -> Result<Config> {
+    fn effective(mut table: toml::Table) -> Result<Config> {
+        if let Some(value) = std::env::var_os("BP_MAX_PODS") {
+            let n = value
+                .to_str()
+                .and_then(|s| s.parse::<u32>().ok())
+                .context("BP_MAX_PODS must be a non-negative integer")?;
+            table.insert("max_pods".into(), toml::Value::Integer(n.into()));
+        }
+        if let Some(value) = std::env::var_os("BP_MIN_FREE_MEMORY") {
+            let value = value
+                .into_string()
+                .map_err(|_| anyhow::anyhow!("invalid BP_MIN_FREE_MEMORY"))?;
+            crate::memory::Threshold::try_from(value.clone())
+                .map_err(|why| anyhow::anyhow!("invalid BP_MIN_FREE_MEMORY: {why}"))?;
+            table.insert("min_free_memory".into(), toml::Value::String(value));
+        }
+        Config::from_table(table)
+    }
+
+    fn from_table(mut table: toml::Table) -> Result<Config> {
+        // Admission policy is not part of the pod that resume must recognize.
+        let max_pods = table.remove("max_pods");
+        let min_free_memory = table.remove("min_free_memory");
         // Comments, spelling and the order of keys are gone by now.
         let digest = Sha256::digest(serde_json::to_vec(&table)?);
+        if let Some(value) = max_pods {
+            table.insert("max_pods".into(), value);
+        }
+        if let Some(value) = min_free_memory {
+            table.insert("min_free_memory".into(), value);
+        }
         let mut config: Config = table.try_into()?;
         config.validate()?;
         config.hash = digest.iter().map(|b| format!("{b:02x}")).collect();

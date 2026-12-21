@@ -49,6 +49,24 @@ pub(crate) fn pod_id(worktree_root: &Path) -> String {
     }
 }
 
+// A registry owner supplies both a path component and a lock name. Accept only the
+// shape produced by pod_id, even if a different spelling would work on this host.
+pub(crate) fn valid_id(id: &str) -> bool {
+    id.rsplit_once('-').is_some_and(|(slug, hash)| {
+        slug.len() <= 24
+            && slug.split('-').all(|part| {
+                !part.is_empty()
+                    && part
+                        .bytes()
+                        .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit())
+            })
+            && hash.len() == 8
+            && hash
+                .bytes()
+                .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
+    })
+}
+
 /// Path form used for identity. Windows and macOS file systems are case-insensitive by default,
 /// so case differences in how a caller spells the path must not create a second pod.
 fn path_key(path: &Path) -> String {

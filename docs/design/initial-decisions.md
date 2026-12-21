@@ -659,6 +659,29 @@ destroy = ["docker", "rm", "-f", "-v", "bp-{{pod.id}}"]
   checkout with file rules another path is needed. These lines and the error code of `--json` are decided in one place, so they agree.
 - Output that nobody reads any more (a closed pipe) does not stop `up`.
 
+### Admission of a new pod
+
+- Limits are personal: `max_pods` and `min_free_memory` in the main checkout's local file only,
+  overridden by `BP_MAX_PODS` and `BP_MIN_FREE_MEMORY`. No extra config layer. The project's limits
+  apply to new pods, not resume. Nothing is evicted. `usage` reports headroom for one more pod,
+  not whether the pod at this path can resume.
+- Machine scope for pod counts means all projects sharing a `bp` home, not other users' state.
+  Count each id with any non-destroyed resource, including pending and failed ones. Use the existing
+  ledgers rather than duplicating this state in an index: pre-limit pods count and the last destroy
+  releases the slot even if cleanup crashes. The cost is a scan for `usage` and count-limited `up`.
+- Every fresh `up`, even unlimited, takes `admission.lock` after its own pod lock. Check and reserve
+  under it, then drop it before provisioning or taking the port registry lock. Never take a pod lock
+  while scanning. A reservation is a shared OS lock on `reservations/<id>`. Publish a complete
+  versioned record (id and worktree) without replacing existing files. Hold the lock through `up`,
+  including readiness before a first intent. Under the global lock, probe reservations nonblocking
+  **before** reading ledgers. Sweep only unlocked reservations, including those left by a crash;
+  verify the record and match the open file's identity against the path before removal. A busy
+  id counts once without reading its possibly partial ledger. No new reservation can begin during
+  this scan. An unreadable ledger is not evidence of a free slot.
+- Memory is sampled, not reserved. Use Linux `MemAvailable`, Windows `GlobalMemoryStatusEx` and
+  on macOS an estimate from `host_statistics64` (free plus inactive pages). The check cannot predict
+  future allocations by pods admitted together. Refuse below the threshold, not at equality.
+
 ### A pod that is there already
 
 After a reboot services and supervisors are gone and containers are stopped. `up` then starts what does not run
@@ -670,7 +693,7 @@ that deletes copied directories with what was changed in them, and the data of c
   config as it is now. Otherwise `up` refuses with `already has resources recorded` and the reason, and asks for
   `down`. A changed config has a message of its own, without the list of resources: it happens to a pod that is in use,
   so the cause comes first, and what `down` deletes is said. Files are not looked at: edited ones are the normal case, and deleted ones are not brought back.
-- **The config** is told by a hash that `up` records in `pod.json`: of the TOML, both files together, before it is
+- **The config** is told by a hash that `up` records in `pod.json`: of the TOML, both files together except admission limits, before it is
   turned into our own types, so that comments do not count and a field added by a later version does not refuse
   every pod. The price: any change, adding `start` included, takes `down` and `up`. Rejected: comparing names, ranges
   and rendered commands with the ledger. That was much more code and took an edited `env` or template rule for no
@@ -844,6 +867,7 @@ The documents are in [commands.md](../commands.md#json). The rules behind them:
   | `not_a_worktree` | pass another path; also for the main checkout, if there are file rules |
   | `no_config` | none, the project does not use `bp` |
   | `config_invalid` | correct the configuration |
+  | `limit_reached` | free capacity before creating a new pod (exit 6) |
   | `down_first` | `down`, then `up`: refused, nothing was created |
   | `incomplete` | fix the cause, then `down`, then `up`: stopped midway |
   | `failed` | read the message; also for a supervisor that hangs, as `down` would wait for it and is not needed, or that denies access |

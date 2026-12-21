@@ -15,8 +15,9 @@ Exit codes, the same with and without --json:
   3  down, gc: something is left behind
   4  status: the pod is degraded, act on the hint
   5  status: the pod is busy, wait
+  6  up: a limit prevents starting a new pod
 
-With --json, stdout has one document, also for an error (exit code 1), and everything else is on stderr.
+With --json, stdout has one document, also for an error (exit code 1 or 6), and everything else is on stderr.
 Nothing ever asks for input.";
 
 #[derive(Parser)]
@@ -49,6 +50,14 @@ enum Cmd {
         #[arg(long)]
         json: bool,
     },
+    /// Show whether another pod fits the current project's limits. Does not reserve a slot.
+    Usage {
+        /// Worktree whose configuration to use; defaults to the current directory.
+        path: Option<OsString>,
+        /// Print JSON instead of text.
+        #[arg(long)]
+        json: bool,
+    },
     /// Provision a worktree: ports, files, commands and services from its configuration.
     ///
     /// A pod that is there already is brought up again, after a reboot for example: services that do
@@ -56,8 +65,7 @@ enum Cmd {
     /// If the pod is not what the configuration describes any more, or an earlier command did not
     /// finish, it has to be taken down first.
     ///
-    /// Exits with 0 when the pod is up, 1 when it failed or was refused: the last lines say what to run
-    /// next.
+    /// Exits with 0 when the pod is up, 6 at an admission limit, 1 on other errors.
     Up {
         /// Worktree path; defaults to the current directory.
         path: Option<OsString>,
@@ -155,6 +163,7 @@ fn main() -> ExitCode {
         Cmd::Config { json, .. }
         | Cmd::Doctor { json, .. }
         | Cmd::Up { json, .. }
+        | Cmd::Usage { json, .. }
         | Cmd::Status { json, .. }
         | Cmd::Prune { json, .. }
         | Cmd::Down { json, .. }
@@ -168,6 +177,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
     match cli.command {
         Cmd::Doctor { path, json } => cli::doctor(path.as_deref(), json),
         Cmd::Config { path, json } => cli::config(path.as_deref(), json),
+        Cmd::Usage { path, json } => cli::usage(path.as_deref(), json),
         Cmd::Up { path, json } => cli::up(path.as_deref(), json),
         Cmd::Status { path, json } => cli::status(path.as_deref(), json),
         Cmd::Down { path, json } => cli::down(path.as_deref(), json),
