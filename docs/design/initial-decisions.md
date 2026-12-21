@@ -579,7 +579,9 @@ destroy = ["docker", "rm", "-f", "-v", "bp-{{pod.id}}"]
 - `up` returns once every service is started (its process exists), not once it is ready. The optional
   `[readiness]` hook checks a prerequisite of starting services, not the services. Run its `run` argument
   array once under the pod lock after the commands, before the supervisor starts. On resume run it after
-  `start` and the check for stopped services, before replacing any of them. Skip it if none need starting.
+  `start` and the check for stopped services, before replacing any of them. If none need starting, skip
+  even rendering the hook: an unused command output may be empty. Check the supervisor and services
+  again after the hook; restart any that exited during it in the same batch, without repeating the hook.
   It uses the same variables as services and must be safe to repeat. It creates no resource or ledger entry.
 - `timeout_seconds` is required and positive: a stalled sync must not hold the pod lock indefinitely.
   Reuse process trees, not supervisor state. Terminate the group or job even after normal exit, before

@@ -8,6 +8,8 @@ use std::process::Command;
 
 use serde_json::{Value, json};
 
+mod common;
+
 struct Setup {
     _tmp: tempfile::TempDir,
     base: PathBuf,
@@ -195,6 +197,7 @@ fn a_pod_from_up_to_down() {
 
 #[test]
 fn readiness_does_not_mix_output_or_arguments_into_json() {
+    common::enter_harmless_job();
     let run = if cfg!(windows) {
         r#"['cmd', '/d', '/c', 'echo private-{{port.web}} & echo blocked 1>&2 & exit 7']"#
     } else {

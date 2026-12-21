@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 
-use crate::config::Config;
+use crate::config::ReadinessSpec;
 use crate::vars::Vars;
 use crate::{commands, proc};
 
@@ -19,10 +19,7 @@ pub(crate) struct Plan {
     timeout: Duration,
 }
 
-pub(crate) fn plan(config: &Config, vars: &Vars) -> Result<Option<Plan>> {
-    let Some(spec) = &config.readiness else {
-        return Ok(None);
-    };
+pub(crate) fn plan(spec: &ReadinessSpec, vars: &Vars) -> Result<Plan> {
     let argv = spec
         .run
         .iter()
@@ -32,10 +29,10 @@ pub(crate) fn plan(config: &Config, vars: &Vars) -> Result<Option<Plan>> {
                 .with_context(|| format!("readiness.run[{i}]"))
         })
         .collect::<Result<_>>()?;
-    Ok(Some(Plan {
+    Ok(Plan {
         argv,
         timeout: Duration::from_secs(spec.timeout_seconds),
-    }))
+    })
 }
 
 const POLL: Duration = Duration::from_millis(20);
@@ -89,14 +86,17 @@ impl Plan {
     }
 
     fn poll(&self, tree: &mut proc::Tree, deadline: Instant) -> Result<()> {
-        while !tree.exited()? {
+        loop {
+            let exited = tree.exited()?;
             let left = deadline.saturating_duration_since(Instant::now());
             if left.is_zero() {
                 bail!("timed out after {}s", self.timeout.as_secs());
             }
+            if exited {
+                return Ok(());
+            }
             thread::sleep(POLL.min(left));
         }
-        Ok(())
     }
 }
 
@@ -134,6 +134,7 @@ fn tail(mut reader: io::PipeReader) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::Config;
 
     #[test]
     fn readiness_requires_an_argv_and_positive_timeout() {
@@ -152,15 +153,36 @@ mod tests {
         let config = Config::parse(
             "version = 1\n[readiness]\nrun = ['./missing-hook', 'private-{{command.app.stdout}}']\ntimeout_seconds = 5",
         ).unwrap();
+        let spec = config.readiness.unwrap();
         let mut vars = Vars::new();
-        let error = plan(&config, &vars).unwrap_err();
+        let error = plan(&spec, &vars).unwrap_err();
         assert!(!format!("{error:#}").contains("private-"));
         vars.set("command.app.stdout", "value");
-        let hook = plan(&config, &vars).unwrap().unwrap();
+        let hook = plan(&spec, &vars).unwrap();
         assert_eq!(hook.argv[1], "private-value");
         let dir = tempfile::tempdir().unwrap();
         let error = hook.run(dir.path()).unwrap_err();
         assert!(!format!("{error:#}").contains("private-"));
+    }
+
+    #[test]
+    fn an_exit_observed_after_the_deadline_is_not_success() {
+        let hook = Plan {
+            argv: vec!["git".into(), "--version".into()],
+            timeout: Duration::from_secs(1),
+        };
+        let mut cmd = Command::new(&hook.argv[0]);
+        cmd.args(&hook.argv[1..]).stdout(Stdio::null());
+        let mut tree = proc::Tree::spawn(cmd).unwrap();
+        let deadline = Instant::now();
+        tree.leader_exit().unwrap().wait().unwrap();
+        let result = hook.poll(&mut tree, deadline);
+        assert!(
+            finish(&mut tree, Instant::now() + CLEANUP)
+                .unwrap()
+                .success()
+        );
+        assert!(result.unwrap_err().to_string().contains("timed out"));
     }
 
     #[cfg(unix)]
