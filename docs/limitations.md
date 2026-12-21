@@ -32,16 +32,20 @@
   `running` does not mean that it is ready.
 - **`status` shows the end of the log of a service that does not run**, secrets that it printed included, also with
   `--json`.
-- **macOS and Linux: a service can outlive its supervisor.** If the supervisor is killed, services are not
-  ([#15](https://github.com/nikfine/branchpod/issues/15),
-  [#16](https://github.com/nikfine/branchpod/issues/16)); `down` stops them. A killed process may also still hold
+- **Linux: when the supervisor dies, only its direct children get `SIGKILL`.** For `npm run dev`, that can
+  mean `npm` dies but the dev server keeps running ([#15](https://github.com/nikfine/branchpod/issues/15)).
+  Even the direct child can clear the signal, for example by changing credentials.
+- **macOS: services can outlive a killed supervisor** ([#16](https://github.com/nikfine/branchpod/issues/16)).
+- **macOS and Linux:** a killed process may still hold
   its files and sockets, such as a port, for a moment when it already counts as `gone`
   ([#84](https://github.com/nikfine/branchpod/issues/84)).
 - **A sandbox that hides the supervisor instead of denying access to it makes it look gone**, and `branchpod` cannot
   tell. So does one that hides its process, or denies a look at it, if the supervisor does not answer. `up` may then
   start a second one, `down` may leave services running and remove what they use, and `logs -f` may end early. Run
   `branchpod` outside of such a sandbox.
-- **macOS and Linux: `down` stops the process group of a service.** A process that left it (`setsid`) survives.
+- **macOS and Linux: `down` stops the recorded process group**, even after the supervisor and service leader
+  have died. A process that left the group (`setsid`) survives. If the supervisor dies before `up` records
+  the service pid, `down` cannot find surviving children.
 - **Windows: `up` refuses to start services** when the program that called it would take them down with itself
   (a Job Object that kills its processes on close). `cargo run` is such a caller.
 - **Windows: a daemon that a command leaves running keeps whoever waits for the end of the output of `up` or

@@ -660,6 +660,8 @@ fn start_service(start: &Start, services: &mut BTreeMap<String, Service>) -> Res
         .stdin(Stdio::null())
         .stdout(output.try_clone()?)
         .stderr(output);
+    // Keep spawning on the serving thread: Linux sends PDEATHSIG when that thread exits,
+    // even if the rest of the supervisor is still running.
     let mut tree = Tree::spawn(&mut cmd).map_err(|e| commands::spawn_error(program, args, e))?;
     // It holds our copies of the pipe's writing end: the pump must see the service close the last.
     drop(cmd);

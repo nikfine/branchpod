@@ -1012,7 +1012,7 @@ pub(crate) mod tests {
         let _reaper = reap_pod(&r.store, &pod::pod_id(&r.linked));
         result.unwrap();
         let (sup, web) = (process(Kind::Supervisor), process(Kind::Service));
-        // From then on the service writes nothing, so on Unix it outlives the supervisor.
+        // From then on the service writes nothing, so on macOS it outlives the supervisor.
         let pod_dir = r.store.pod_dir(&pod::pod_id(&r.linked));
         wait_for_log(&services::log_path(&pod_dir, "web"), "web-up");
         // `down` right after it, without waiting for anything to be gone.

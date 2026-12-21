@@ -494,7 +494,7 @@ mod tests {
         fs::read_to_string(r.linked.join("started")).map_or(0, |t| t.lines().count())
     }
 
-    /// Kills a supervisor and its service, which outlives it on Unix.
+    /// Kills a supervisor and its service, which can outlive it on macOS.
     fn end(processes: [ProcId; 2]) {
         for process in processes {
             proc::kill(process).unwrap();
@@ -516,7 +516,7 @@ mod tests {
         let first = first.unwrap();
         assert_eq!((first.report.outcome, starts(&r)), (Outcome::Created, 0));
         let (sup, web) = (process(&r, "supervisor"), process(&r, "web"));
-        // From then on it writes nothing, so on Unix it outlives its supervisor.
+        // From then on it writes nothing, so on macOS it outlives its supervisor.
         wait_for_service(&r, "web");
         proc::kill(sup).unwrap();
         assert!(proc::wait_gone(sup, Duration::from_secs(10)));

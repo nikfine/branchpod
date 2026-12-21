@@ -189,16 +189,23 @@ One supervisor process per worktree, no global daemon; control over a local sock
   so a service also records the id of the boot (Linux `boot_id`, macOS `kern.bootsessionuuid`), and after a
   reboot none of its processes are looked for: the group with its id may be anybody's. Windows needs no such
   id, as a creation time is not repeated. Records without it (older versions) are treated as of this boot.
-  A service that never reported its pid was known only to that supervisor and is considered gone with it (it
-  is, once the platform measures below tie services to the supervisor's life).
+  A service that never reported its pid was known only to that supervisor and is considered gone with it.
+  On Unix, if both are lost before the pid is recorded, surviving descendants can no longer be found by `down`.
 - **Access denied.** A sandbox, or being another user, can keep a client from connecting. That says nothing about the
   supervisor, and its process may be out of sight as well, so it is never taken for gone, whatever its process looks
   like. `bp down` asks for the status first and stops there, with nothing destroyed or recorded: before, it left the
   services and went on to the containers and files they use. `bp up` refuses, `bp status` says `unresponsive`, and
   all three say to run the command elsewhere. No advice to take the pod down comes from it.
 - Windows: Job Objects, see "Services on Windows".
-- Linux: own process group + `PR_SET_PDEATHSIG` (#15); cgroups via `systemd-run --user --scope` when
-  available.
+- Linux: each service starts a session and process group of its own (`setsid`). Before `exec` it asks for
+  `SIGKILL` on the death of its parent **thread** (`PR_SET_PDEATHSIG`). The supervisor therefore spawns it
+  on the thread that serves requests, never on a short-lived worker. After setting the signal the child
+  checks its parent against the supervisor pid from before `fork`: if the supervisor died before the signal
+  was set, no signal would come. Failure of any of these steps fails the start.
+  - Only the direct child gets the signal. `fork` clears the setting; a privileged `exec` or a change of
+    credentials can clear it too. The service itself can change it. `down` and a subsequent `up` still stop
+    the recorded group, even after its leader dies. Descendants that left the group are not covered yet:
+    cgroups via `systemd-run --user --scope` when available remain planned (#15).
 - macOS: process group + kqueue (#16); if the supervisor is SIGKILLed, `gc` finishes the group.
 - Known limitation: while a supervisor runs, Windows keeps the `bp` executable in use, so replacing it
   in place (an upgrade) may fail until the pods with services are down.
@@ -221,9 +228,8 @@ One supervisor process per worktree, no global daemon; control over a local sock
   more than the oldest. Output that cannot be written (a full disk) is dropped. Such problems are reported
   in `supervisor.log`, at most once a minute per service; how much was dropped is added once writing works
   again, as `supervisor.log` is usually on the same full disk. The log itself does not show the gap.
-- **The price.** A service whose supervisor is gone fails at its next write (`SIGPIPE` / `EPIPE`), and
-  lives on while it writes nothing. On Windows it dies with the supervisor anyway; on Unix this is worse
-  than before until #15 and #16 tie services to the supervisor's life. Known limitation: a supervisor that
+- **The price.** On Unix a process that outlives the supervisor fails at its next write (`SIGPIPE` / `EPIPE`),
+  and can live on while it writes nothing. Known limitation: a supervisor that
   is stopped (not killed) blocks a service once the pipe is full. A program that writes to pipes
   asynchronously can lose its last output when it exits abruptly, which it would not with a file
   ([Node.js on POSIX](https://nodejs.org/api/process.html#a-note-on-process-io)).
