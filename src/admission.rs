@@ -97,43 +97,7 @@ pub(crate) fn reserve(
     config: &Config,
 ) -> Result<Reservation> {
     let registry = Registry::lock(store)?;
-    let available = config
-        .min_free_memory
-        .map(|_| memory::available())
-        .transpose()?;
-    let low_memory = config
-        .min_free_memory
-        .zip(available)
-        .filter(|(min, bytes)| *bytes < min.0);
-    if config.max_pods.is_some() || low_memory.is_some() {
-        let pods = match registry.active(store) {
-            Ok(pods) => pods,
-            Err(error) => {
-                // A failed diagnostic scan cannot undo a known refusal. Otherwise fail closed.
-                let Some((min, actual)) = low_memory else {
-                    return Err(error);
-                };
-                return Err(Refused {
-                    limit: "min_free_memory",
-                    threshold: min.0,
-                    actual,
-                    pods: None,
-                    pods_error: Some(format!("{error:#}")),
-                }
-                .into());
-            }
-        };
-        if let Some((limit, threshold, actual)) = hit(config, pods.len(), available) {
-            return Err(Refused {
-                limit,
-                threshold,
-                actual,
-                pods: Some(pods),
-                pods_error: None,
-            }
-            .into());
-        }
-    }
+    registry.check(store, config, memory::available)?;
     let path = registry.dir.join(id);
     ensure!(registry.probe(id)?.is_none(), "already reserved: {id}");
     let record = Record {
@@ -231,8 +195,63 @@ impl Registry {
         );
         let path = store.home().join("admission.lock");
         let lock = fsutil::open_regular(&path, OpenOptions::new().create(true).write(true))?;
+        // An alias of the pod lock we already hold would deadlock this process.
+        ensure!(
+            fsutil::single_link(&path, &lock.metadata()?)?,
+            "admission.lock has multiple links"
+        );
         lock.lock().context("cannot lock the admission registry")?;
+        // tempfile publishes via Win32 directly, without std's long-path conversion.
+        // Canonicalize only this existing directory, after rejecting redirected entries.
+        #[cfg(windows)]
+        let dir = fs::canonicalize(dir)?;
         Ok(Self { lock, dir })
+    }
+
+    fn check(
+        &self,
+        store: &Store,
+        config: &Config,
+        measure: impl FnOnce() -> Result<u64>,
+    ) -> Result<()> {
+        let measured = config.min_free_memory.map(|_| measure()).transpose();
+        // The pod limit takes precedence even if the OS could not report memory.
+        let available = measured.as_ref().ok().copied().flatten();
+        let low_memory = config
+            .min_free_memory
+            .zip(available)
+            .filter(|(min, bytes)| *bytes < min.0);
+        if config.max_pods.is_some() || low_memory.is_some() {
+            let pods = match self.active(store) {
+                Ok(pods) => pods,
+                Err(error) => {
+                    // A failed diagnostic scan cannot undo a known refusal. Otherwise fail closed.
+                    let Some((min, actual)) = low_memory else {
+                        return Err(error);
+                    };
+                    return Err(Refused {
+                        limit: "min_free_memory",
+                        threshold: min.0,
+                        actual,
+                        pods: None,
+                        pods_error: Some(format!("{error:#}")),
+                    }
+                    .into());
+                }
+            };
+            if let Some((limit, threshold, actual)) = hit(config, pods.len(), available) {
+                return Err(Refused {
+                    limit,
+                    threshold,
+                    actual,
+                    pods: Some(pods),
+                    pods_error: None,
+                }
+                .into());
+            }
+        }
+        measured?;
+        Ok(())
     }
 
     // Keep the verified file open through removal so its identity cannot be recycled.
@@ -304,6 +323,57 @@ impl Registry {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn admission_never_waits_on_an_alias_of_the_pod_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::at(dir.path().into());
+        let id = "test-12345678";
+        let held = store.lock_pod(id, "up", |_| unreachable!()).unwrap();
+        fs::hard_link(store.lock_path(id), store.home().join("admission.lock")).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                let _ = tx.send(Registry::lock(&store));
+            });
+            let result = rx.recv_timeout(std::time::Duration::from_secs(10));
+            drop(held);
+            let err = result.expect("waited on the pod lock").unwrap_err();
+            assert!(err.to_string().contains("multiple links"), "{err:#}");
+        });
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn unlimited_admission_with_a_long_unprefixed_home() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dunce::canonicalize(dir.path()).unwrap();
+        let home = base.join("a".repeat(150)).join("b".repeat(150));
+        assert!(!home.to_string_lossy().starts_with(r"\\?\"));
+        let store = Store::at(home);
+        let root = base.join("work");
+        let id = pod::pod_id(&root);
+        let config = Config::parse("version=1").unwrap();
+        let guard = reserve(&store, &id, &root, &config).unwrap();
+        let path = store.home().join("reservations").join(id);
+        assert!(path.is_file());
+        drop(guard);
+        assert!(!path.try_exists().unwrap());
+    }
+
+    #[test]
+    fn a_full_registry_wins_over_a_memory_probe_error_but_a_free_slot_does_not() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::at(dir.path().into());
+        let registry = Registry::lock(&store).unwrap();
+        let mut config = Config::parse("version=1\nmax_pods=0\nmin_free_memory='1 MiB'").unwrap();
+        let unavailable = || anyhow::bail!("memory unavailable");
+        let err = registry.check(&store, &config, unavailable).unwrap_err();
+        assert_eq!(err.downcast_ref::<Refused>().unwrap().limit, "max_pods");
+        config.max_pods = Some(1);
+        let err = registry.check(&store, &config, unavailable).unwrap_err();
+        assert_eq!(err.to_string(), "memory unavailable");
+    }
 
     #[test]
     fn collisions_are_not_reservations_or_targets_for_replacement() {

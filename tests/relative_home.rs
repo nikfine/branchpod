@@ -63,6 +63,8 @@ impl Setup {
             .args(args)
             .arg(&self.worktree)
             .current_dir(&self.cwd)
+            .env_remove("BP_MAX_PODS")
+            .env_remove("BP_MIN_FREE_MEMORY")
             .env("BRANCHPOD_HOME", home)
             .stdout(log.try_clone()?)
             .stderr(log)

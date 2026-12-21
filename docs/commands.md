@@ -1,6 +1,6 @@
 # Commands
 
-`up`, `down`, `status`, `exec`, `logs`, `doctor` and `config` take a worktree path. Without one, the worktree around the current
+`up`, `usage`, `down`, `status`, `exec`, `logs`, `doctor` and `config` take a worktree path. Without one, the worktree around the current
 directory is meant. `status`, `down` and `logs` refuse a directory inside a worktree that has a pod, with code `1`.
 `gc` takes no path. `prune` requires an explicit directory or `--scan DIR`.
 
@@ -65,7 +65,8 @@ and readiness hook get a private lock marker but not `GIT_DIR`, `GIT_WORK_TREE`,
 Avoid secrets in arguments: other processes may see them.
 
 Run `up` first. `exec` never starts or repairs the pod. It refuses an unfinished pod, a different worktree
-at the same path or a changed configuration. It runs the optional [readiness hook](config.md#readiness)
+at the same path or a changed configuration. Changing [admission limits](config.md#admission-limits)
+alone does not block `exec`. It runs the optional [readiness hook](config.md#readiness)
 once before the program, even without services. Failure or timeout stops there. It does not check whether
 services are running or ready.
 

@@ -100,10 +100,10 @@ impl Setup {
     }
 
     fn exit_code_into(&self, args: &[&str], stdout: std::process::Stdio) -> i32 {
-        let status = Command::new(env!("CARGO_BIN_EXE_branchpod"))
+        let status = self
+            .bp()
             .args(args)
             .arg(&self.worktree)
-            .env("BRANCHPOD_HOME", self.home())
             .stdout(stdout)
             .status();
         status.unwrap().code().unwrap()
@@ -310,11 +310,11 @@ fn up_with_a_changed_config_says_so_and_what_it_takes() {
     let inside = s.worktree.join("sub");
     fs::create_dir(&inside).unwrap();
     for json in [false, true] {
-        let out = Command::new(env!("CARGO_BIN_EXE_branchpod"))
+        let out = s
+            .bp()
             .arg("up")
             .args(json.then_some("--json"))
             .current_dir(&inside)
-            .env("BRANCHPOD_HOME", s.home())
             .output()
             .unwrap();
         assert_eq!(out.status.code(), Some(1));
@@ -468,10 +468,10 @@ fn a_command_that_was_at_work_when_up_was_killed_is_left() {
         }
         panic!("{name} never appeared");
     };
-    let mut up = Command::new(env!("CARGO_BIN_EXE_branchpod"))
+    let mut up = s
+        .bp()
         .arg("up")
         .arg(&s.worktree)
-        .env("BRANCHPOD_HOME", s.home())
         .stdout(std::process::Stdio::null())
         .spawn()
         .unwrap();
@@ -711,10 +711,10 @@ fn doctor_uses_the_requested_repository_even_from_a_git_hook() {
         fs::write(repo.worktree.join(".gitignore"), "*.log\n").unwrap();
         fs::write(repo.worktree.join(name), "").unwrap();
     }
-    let out = Command::new(env!("CARGO_BIN_EXE_branchpod"))
+    let out = target
+        .bp()
         .args(["doctor", "--json"])
         .arg(&target.worktree)
-        .env("BRANCHPOD_HOME", target.home())
         .env("GIT_DIR", other.worktree.join(".git"))
         .env("GIT_WORK_TREE", &other.worktree)
         .env("GIT_COMMON_DIR", other.worktree.join(".git"))
