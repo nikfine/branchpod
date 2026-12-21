@@ -101,15 +101,31 @@ Rules:
   another file: how long each resource took and what failed is in it, and would be lost with the pod. It is
   moved right before `pod.json` goes; if that fails, the pod stays and the exit code is `3`, as for any state
   that cannot be removed. An empty one is not kept. Nothing looks for pods in the history, and nothing cleans
-  it up: that is for `gc` (#20). On Unix the file has mode 0600, in a directory with mode 0700; on Windows both
-  inherit the permissions of the `bp` home.
+  it up: a retention policy is deferred, not part of collecting missing worktrees. On Unix the file
+  has mode 0600, in a directory with mode 0700; on Windows both inherit the permissions of the `bp` home.
 - **Why not a run log for that.** A log of every invocation (#9) tells more: runs refused before the first
   resource, `start` of commands. It is also much more to build, and the ledger has the times already.
-- Known limitation until `gc` exists: a resource that cannot be undone from the ledger (a command whose
+- Known limitation of ledger-only cleanup: a resource that cannot be undone from the ledger (a command whose
   `destroy` needs output that is not known or cannot be used, see "A `create` that fails", kinds without teardown yet)
   keeps `bp down` at exit code `3`;
   there is no way to forget it. For the command `down` says so, and advises a worktree at another path instead of
   another `down`.
+
+### Collecting missing worktrees (`bp gc`)
+
+- Scan one home, not a repository. Only the recorded root being absent counts, not a missing `.git` or
+  mark. Check the directory name against the recorded id and the id computed from the absolute recorded
+  path. Reject a linked `pods` directory and report a ledger without `pod.json` under lock.
+  Recheck the metadata and absence under the nonblocking pod lock; skip busy or changed pods.
+- Only `NotFound` with an accessible immediate parent at its canonical path qualifies. A missing parent
+  might be an offline drive. This deliberately misses whole trees removed together. A volume unmounted
+  over a still accessible parent, or a worktree moved away, cannot be told from deletion.
+- Use the same teardown as `down`, including the supervisor access check, ledger outcomes and history.
+  The lock excludes other `bp` writers, not external recreation of the path. So no file, link, trash or
+  mark inside the missing root is touched, even if it comes back. Always run recorded `destroy` in the
+  `bp` home; what those commands do with their recorded arguments is up to the configuration.
+- Skip busy pods successfully. Collect independent failures: `1` if any check or start failed, otherwise
+  `3` for leftovers, `0` otherwise. No search outside the ledger for processes, ports or labelled resources yet.
 
 ### Files that are in use
 
@@ -268,7 +284,7 @@ One supervisor process per worktree, no global daemon; control over a local sock
   200 ms.
 - **Waiting for a start.** While `bp up` runs, `bp logs -f` waits for a service that is not recorded yet or
   not started yet, and says so; a misspelled name is noticed only when `up` ends. Whether `up` runs is told
-  by the pod lock (and its holder not being `down`), and only for such a service: a busy lock is not
+  by the pod lock (and its holder being neither `down` nor `gc`), and only for such a service: a busy lock is not
   touched, a free one is held for a moment (shared), in which a starting `up` / `down` reports that it
   waits, and goes on.
 - **Without a name** `bp logs` means the only service; several are an error that lists them. One record proves
@@ -617,7 +633,7 @@ The ledger says what was created; `bp status` adds what has become of it. It onl
   `status` stays the status in the ledger.
 - **`health`** of the pod: `healthy`; `degraded` when a process is not `running`, whatever its exit code (there
   are no one-shot services), a resource is pending or failed in the ledger, or the pod is `unfinished`; `busy`
-  while `bp up` or `bp down` holds the pod lock, whatever the rest looks like. `problems` lists what is wrong
+  while `bp up`, `bp down` or `bp gc` holds the pod lock, whatever the rest looks like. `problems` lists what is wrong
   (with `state` for a process, `status` for the rest), `hint` is the next step. Before a pod counts as degraded
   what is recorded is read again: the `bp down` that took it apart may just have ended.
 - **`unfinished`** (`up` or `down`) in `pod.json` is set by `bp up` before the first resource and by `bp down`
@@ -695,9 +711,9 @@ Docker Desktop's built-in synchronized file shares require a paid subscription; 
   | `0` | done; `status`: healthy, or no pod | all |
   | `1` | it could not be done or looked at | all |
   | `2` | usage error | all |
-  | `3` | resources are left behind | `down` |
+  | `3` | resources are left behind | `down`, `gc` |
   | `4` | the pod is degraded: act on the hint | `status` |
-  | `5` | the pod is busy: `up` or `down` is at work, wait | `status` |
+  | `5` | the pod is busy: `up`, `down` or `gc` is at work, wait | `status` |
 
   `4` and `5` differ because whoever sees `4` acts on the pod, possibly taking it down, which would be wrong in the
   middle of somebody else's `up`.
