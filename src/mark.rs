@@ -55,7 +55,10 @@ impl Mark {
 
     /// A mark inside a missing worktree went with it. Never follow its path back into a new one.
     pub(crate) fn inside(&self, root: &Path) -> bool {
-        self.path.starts_with(root)
+        // The mark can cross the Windows length threshold even when the root does not.
+        self.path
+            .ancestors()
+            .any(|p| dunce::simplified(p) == dunce::simplified(root))
     }
 
     /// Removes the mark; nothing to do if it is gone, or another one is in its place.

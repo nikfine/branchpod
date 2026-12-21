@@ -180,3 +180,51 @@ fn a_link_at_the_temporary_name_cannot_truncate_its_target() {
     assert_eq!(bp(&home, &["gc"], 0)["pods"][0]["outcome"], "clean");
     assert_eq!(fs::read_to_string(target).unwrap(), "keep");
 }
+
+#[test]
+fn a_hard_link_to_a_live_pods_ledger_is_not_a_teardown_plan() {
+    let tmp = tempfile::tempdir().unwrap();
+    let base = tmp.path();
+    let home = base.join("home");
+    let a = gone(&home, &base.join("gone"));
+    let b = gone(&home, &base.join("live"));
+    fs::rename(base.join("live.old"), base.join("live")).unwrap();
+    let ledger = b.join("ledger.jsonl");
+    let original = fs::read(&ledger).unwrap();
+    fs::remove_file(a.join("ledger.jsonl")).unwrap();
+    fs::hard_link(&ledger, a.join("ledger.jsonl")).unwrap();
+    let doc = bp(&home, &["gc"], 1);
+    assert_eq!(doc["pods"].as_array().unwrap().len(), 1);
+    assert_eq!(doc["pods"][0]["outcome"], "failed");
+    assert_eq!(fs::read(ledger).unwrap(), original);
+    assert!(a.join("pod.json").exists() && b.join("pod.json").exists());
+}
+
+#[test]
+fn ignores_unrelated_files_but_reports_a_file_replacing_a_pod() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path();
+    let pods = home.join("pods");
+    fs::create_dir(&pods).unwrap();
+    fs::write(pods.join(".DS_Store"), "unrelated").unwrap();
+    assert_eq!(bp(home, &["gc"], 0)["pods"], json!([]));
+    fs::write(pods.join("broken-12345678"), "broken").unwrap();
+    assert_eq!(bp(home, &["gc"], 1)["pods"][0]["outcome"], "failed");
+}
+
+#[cfg(unix)]
+#[test]
+fn root_inspection_errors_are_reported_only_after_taking_the_lock() {
+    let tmp = tempfile::tempdir().unwrap();
+    let base = tmp.path();
+    let home = base.join("home");
+    let pod = gone(&home, &base.join("parent/root"));
+    let lock = lock_pod(&home, &pod);
+    fs::rename(base.join("parent"), base.join("saved")).unwrap();
+    // ELOOP even as root, unlike a permission-based fixture.
+    std::os::unix::fs::symlink("parent", base.join("parent")).unwrap();
+    assert_eq!(bp(&home, &["gc"], 0)["pods"][0]["outcome"], "busy");
+    drop(lock);
+    assert_eq!(bp(&home, &["gc"], 1)["pods"][0]["outcome"], "failed");
+    assert!(pod.join("pod.json").exists());
+}

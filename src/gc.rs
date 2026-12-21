@@ -20,7 +20,15 @@ pub(crate) fn ids(store: &Store) -> Result<Vec<String>> {
     };
     let mut ids = Vec::new();
     for entry in entries {
-        if let Ok(id) = entry?.file_name().into_string() {
+        let entry = entry?;
+        if let Ok(id) = entry.file_name().into_string() {
+            // Ignore ordinary litter (e.g. .DS_Store), not a file replacing a pod directory.
+            if !id.rsplit_once('-').is_some_and(|(_, hash)| {
+                hash.len() == 8 && hash.bytes().all(|c| c.is_ascii_hexdigit())
+            }) && entry.file_type().is_ok_and(|t| t.is_file())
+            {
+                continue;
+            }
             ids.push(id);
         }
     }
@@ -80,7 +88,8 @@ pub(crate) fn collect(
 ) -> Result<Option<Outcome>> {
     let meta = read_meta(store, id)?;
     if let Some(meta) = &meta {
-        if metadata(&meta.worktree)?.is_some() {
+        // Inspection errors may be transient during up/down. Only report them under lock.
+        if matches!(metadata(&meta.worktree), Ok(Some(_))) {
             return Ok(None);
         }
     } else if metadata(&store.ledger_path(id))?.is_none() {
@@ -120,17 +129,46 @@ fn collect_candidate(
     // NotFound also covers a missing drive or ancestor. Require a reachable, unchanged parent.
     let parent = root.parent().context("missing filesystem root")?;
     ensure!(
-        worktree::canonical(parent)? == parent,
+        worktree::canonical(parent)? == dunce::simplified(parent),
         "parent changed: {}",
         parent.display()
     );
     fs::read_dir(parent).with_context(|| format!("cannot open {}", parent.display()))?;
-    if let Some(file) = metadata(&store.ledger_path(id))? {
+    let ledger = store.ledger_path(id);
+    if let Some(file) = metadata(&ledger)? {
         ensure!(file.is_file(), "not a regular ledger");
+        ensure!(single_link(&ledger, &file)?, "ledger has multiple links");
+    }
+    // An offline parent may have returned with the worktree during the checks above.
+    if metadata(root)?.is_some() {
+        return Ok(None);
     }
     starting(&meta);
     let report = down::teardown_missing(store, &meta)?;
     Ok(Some(Outcome::Done(meta, report)))
+}
+
+// A hard link could make us execute and update another pod's ledger under the wrong lock.
+#[cfg(unix)]
+fn single_link(_: &Path, file: &fs::Metadata) -> Result<bool> {
+    use std::os::unix::fs::MetadataExt;
+    Ok(file.nlink() == 1)
+}
+
+#[cfg(windows)]
+fn single_link(path: &Path, _: &fs::Metadata) -> Result<bool> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle,
+    };
+
+    let file = fs::File::open(path)?;
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    // SAFETY: the open file owns the handle and info is writable for the call.
+    if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0 {
+        return Err(std::io::Error::last_os_error().into());
+    }
+    Ok(info.nNumberOfLinks == 1)
 }
 
 #[cfg(test)]
@@ -153,6 +191,43 @@ mod tests {
         assert!(ids(&store).is_err());
         assert!(collect_candidate(&store, "gone", None, |_| panic!()).is_err());
         assert!(other.is_dir());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_long_root_can_have_a_short_parent() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = worktree::canonical(tmp.path()).unwrap();
+        let store = Store::at(base.join("home"));
+        let parent = base.join("p".repeat(100));
+        fs::create_dir(&parent).unwrap();
+        let parent = worktree::canonical(&parent).unwrap();
+        let long = fs::canonicalize(&parent).unwrap().join("w".repeat(170));
+        fs::create_dir(&long).unwrap();
+        let root = worktree::canonical(&long).unwrap();
+        assert_ne!(root.parent().unwrap(), parent);
+        assert_eq!(dunce::simplified(root.parent().unwrap()), parent);
+        let mark: crate::mark::Mark = serde_json::from_value(serde_json::json!({
+            "path": root.join(".branchpod"), "id": "test"
+        }))
+        .unwrap();
+        assert!(mark.inside(&parent));
+        fs::remove_dir(&root).unwrap();
+        let id = pod_id(&root);
+        store
+            .write_meta(&PodMeta {
+                v: META_VERSION,
+                id: id.clone(),
+                worktree: root,
+                main_checkout: None,
+                unfinished: None,
+                mark: None,
+                config_hash: None,
+            })
+            .unwrap();
+        assert!(
+            matches!(collect(&store, &id, |_| {}).unwrap(), Some(Outcome::Done(_, report)) if report.is_clean())
+        );
     }
 
     #[test]
