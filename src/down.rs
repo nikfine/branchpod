@@ -241,6 +241,10 @@ fn destroy(
             let cwd = command_cwd(store, meta, mode)?;
             if let Some(plan) = &record.gc {
                 plan.validate(&record, &meta.id, &r.name)?;
+                if record.create_failed {
+                    // For a query plan only NotStarted sets this flag.
+                    return Ok(false);
+                }
                 if mode == Mode::Missing {
                     return commands::labels::collect(
                         &mut record,

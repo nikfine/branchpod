@@ -250,18 +250,23 @@ interrupted before the id is saved. For example, with a hypothetical resource to
 ```toml
 [[command]]
 name = "cache"
-create = ["resource", "make", "bp.pod={{pod.id}}", "bp.command=cache"]
-gc = ["resource", "list-tsv", "bp.pod={{pod.id}}", "bp.command=cache"]
+create = ["resource", "make", "bp.pod={{pod.id}}", "bp.command=cache", "bp.attempt={{gc.attempt}}"]
+gc = ["resource", "list-tsv", "bp.pod={{pod.id}}", "bp.command=cache", "bp.attempt={{gc.attempt}}"]
 destroy = ["resource", "remove-if-present", "{{command.cache.stdout}}"]
 ```
 
 - Use `output = "stdout"`. A successful `create` must print one full id matching
   `[A-Za-z0-9][A-Za-z0-9_.-]{0,127}`, optionally followed by LF or CRLF. Use its variable exactly once
   as a separate argument of `destroy`, not the program name. Use single-line arguments without NULs.
-- Label each resource with both values. The query must print the **actual values read from each resource**,
-  not copies of its filters: `bp.pod` value, `bp.command` value, full id, separated by two literal tabs.
+- Bind each resource to all three labels. `{{gc.attempt}}` is a random 32-digit lowercase hex value
+  saved before `create` starts and reused on every recovery attempt. Include it without a filter in
+  an argument of both `create` and `gc`, not as the program. Neither the worktree path nor the command
+  name distinguishes two machines or two homes sharing a provider.
+- The query must print **actual values read from each resource**, not copies of its filters. Use four
+  fields separated by literal tabs: `bp.pod` value, `bp.command` value, `bp.attempt` value, full id.
   Return all matches as UTF-8 lines (LF or CRLF), no header, diagnostics or duplicates. No matches means
-  zero bytes and exit 0. A mismatched label, malformed row, nonzero exit, more than 64 KiB of stdout or
+  zero bytes and exit 0 unless confirming completion below. A mismatched label, malformed row,
+  nonzero exit, more than 64 KiB of stdout or
   a timeout (30 seconds, including waiting for stdout to close) rejects the whole result. The query
   must not leave background processes: timing out the query does not terminate arbitrary descendants.
 - `branchpod gc` uses the saved query and `destroy` in the branchpod home, **not** the current config.
@@ -274,6 +279,30 @@ destroy = ["resource", "remove-if-present", "{{command.cache.stdout}}"]
   `down` leaves the command for [label recovery](commands.md#garbage-collection). After a successful
   `create`, ordinary `down` still runs only the saved `destroy`: design it to clean up the entire resource
   in that case. No label search follows a completed teardown.
+
+#### Interrupted creation
+
+`create` must finish all work synchronously, including on failure. If branchpod recorded its exit
+code (even nonzero), no confirmation is required. If it could not start, there is nothing to query.
+If `up` dies, `create` may still be running. Neither an empty result nor any number of matches proves
+it has finished. Without a recorded exit code, including after a signal or a wait error, the query
+must confirm completion **after** listing all matches. Append one final row with five tab-separated
+fields: the same pod, command and attempt, an **empty** id, and the literal `!complete`:
+
+```text
+POD<TAB>COMMAND<TAB>ATTEMPT<TAB><TAB>!complete
+```
+
+This is a provider assertion, never a resource id. Reject tabs and line breaks in provider fields;
+never translate an id into this row. The provider should check a durable completion record for the
+attempt **before** listing resources, so the list cannot predate the final creation. If in doubt,
+omit the row. `gc` then reports `left` and deletes nothing for this command.
+
+The query receives the saved attempt in its arguments even if `up` died before spawning `create`.
+Expose that identifier in the provider's own inspection tools. If the completion record is missing,
+verify that no creator or queued work can still produce resources for that attempt. Only then mark
+that exact attempt finished at the provider and repeat `branchpod gc`. Absence of a record is not
+proof. Do not edit the ledger or blindly append a confirmation to the query.
 
 ### `[readiness]`
 
@@ -330,8 +359,8 @@ UTF-8. A value is not substituted again.
 | Where | Available |
 |---|---|
 | template text, `replace.with` | built-in variables, ports |
-| `command.create`, `command.gc` | and the output of earlier commands |
-| `command.start`, `command.destroy` | and its own output |
+| `command.create`, `command.gc` | built-in variables, ports, earlier command outputs; also `gc.attempt` with a label query |
+| `command.start`, `command.destroy` | built-in variables, ports, earlier command outputs and its own output |
 | `readiness.run`, `service.run`, values of `service.env` | built-in variables, ports, the output of all commands |
 
 Nowhere else: not in names, paths, `cwd`, `find` or the keys of `env`.

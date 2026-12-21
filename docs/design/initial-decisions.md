@@ -68,7 +68,8 @@ Rules:
   (labels).
 - **Labels everywhere** (`bp.pod=<id>`) on containers, volumes, networks, sync sessions — `gc` finds
   leftovers without individual resource ids in the ledger, **not** without a trusted command plan.
-  A query also needs `bp.command=<name>`: the pod label alone cannot distinguish two commands.
+  Also require `bp.command=<name>` and `bp.attempt=<random>`: two hosts or homes can share the
+  same path-derived pod id, command name and resource provider.
 
 ## Teardown (`bp down`)
 
@@ -138,11 +139,18 @@ Rules:
 #### Command label queries
 
 - Opt in with `[[command]].gc`. Record the rendered query and `destroy` with one separate id slot
-  in the intent before `create`. Bind the plan to the pod id and command name. Global collection cannot
-  safely pick a project or read a fresh config.
-  Existing records without a plan get no query. This is not a sweep after a successful `down`.
+  in the intent before `create`. Bind the plan to the pod id, command name and 128 OS-random bits
+  (`gc.attempt`) required in both `create` and the query. Never regenerate them during recovery.
+  Global collection cannot safely pick a project or read a fresh config. Existing records without
+  a plan get no query. This is not a sweep after a successful `down`.
+- Entries carrying this plan use ledger v2, starting with the intent. A v1 client must refuse the
+  ledger rather than ignore pending ids and finish a partial teardown. Other entries still use v1.
+- An interrupted `up` can leave a running creator. Unless its ordinary exit was recorded, require a
+  provider completion row for this attempt even for a nonempty answer. The provider must establish
+  completion before taking the snapshot. No grace period or observation of a missing resource can
+  close the race. A failed spawn is distinct: no query or destroy is needed.
 - At the ordinary command step of missing-root teardown, query once from the home. Validate the entire
-  [TSV result](../config.md#command-label-queries) against the pod id and command name before any
+  [TSV result](../config.md#command-label-queries) against all three labels before any
   deletion for this command. The trusted provider assigns and reads the real labels, returns full,
   immutable, non-reusable ids and deletes by exact id. `bp` cannot verify these properties by inspecting
   tool-specific arguments. Saved argv do not freeze the executable, environment or provider account.

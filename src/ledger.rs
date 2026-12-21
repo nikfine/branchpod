@@ -16,7 +16,24 @@ use serde_json::Value;
 
 use crate::fsutil;
 
-pub(crate) const LEDGER_VERSION: u32 = 1;
+pub(crate) const LEDGER_VERSION: u32 = 2;
+
+// A v1 reader must stop at the intent, before it can discard a recovery plan or pending ids.
+// Keep unrelated entries readable by older clients.
+fn entry_version(kind: Kind, event: &Event) -> u32 {
+    let data = match event {
+        Event::Intent { data }
+        | Event::Created { data }
+        | Event::Moved { data }
+        | Event::Failed { data, .. } => data,
+        Event::Destroyed => return 1,
+    };
+    if kind == Kind::Command && data.get("gc").is_some() {
+        2
+    } else {
+        1
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -177,7 +194,7 @@ impl Ledger {
 
     pub(crate) fn record(&mut self, kind: Kind, name: &str, event: Event) -> Result<()> {
         let entry = Entry {
-            v: LEDGER_VERSION,
+            v: entry_version(kind, &event),
             ts_ms: now_ms(),
             kind,
             name: name.to_owned(),
@@ -205,6 +222,10 @@ impl Ledger {
 
 /// Skip incomplete JSON from a torn write, never a complete but incompatible record.
 pub(crate) fn read(path: &Path) -> Result<Vec<Entry>> {
+    read_version(path, LEDGER_VERSION)
+}
+
+fn read_version(path: &Path, max_version: u32) -> Result<Vec<Entry>> {
     let file = match File::open(path) {
         Ok(f) => f,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
@@ -218,11 +239,16 @@ pub(crate) fn read(path: &Path) -> Result<Vec<Entry>> {
             continue;
         }
         match serde_json::from_str::<Entry>(line) {
-            Ok(entry) if entry.v > LEDGER_VERSION => bail!(
+            Ok(entry) if entry.v > max_version => bail!(
                 "{}:{}: written by a newer branchpod (ledger v{})",
                 path.display(),
                 i + 1,
                 entry.v
+            ),
+            Ok(entry) if entry.v == 2 && entry_version(entry.kind, &entry.event) != 2 => bail!(
+                "{}:{}: invalid ledger v2 command plan",
+                path.display(),
+                i + 1
             ),
             Ok(entry) => entries.push(entry),
             // An earlier `open` may have terminated a fragment. Check the JSON itself:
@@ -496,12 +522,64 @@ mod tests {
     }
 
     #[test]
+    fn only_label_plans_require_v2_and_old_readers_stop_at_the_intent() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ledger.jsonl");
+        let mut ledger = Ledger::open(&path).unwrap();
+        ledger
+            .record(
+                Kind::Command,
+                "old",
+                Event::Intent {
+                    data: json!({"create":["create"]}),
+                },
+            )
+            .unwrap();
+        assert_eq!(read_version(&path, 1).unwrap()[0].v, 1);
+        let data = json!({"gc":{"pending":"initial"}});
+        ledger
+            .record(Kind::Command, "app", Event::Intent { data: data.clone() })
+            .unwrap();
+        assert!(
+            read_version(&path, 1)
+                .unwrap_err()
+                .to_string()
+                .contains("ledger v2")
+        );
+        ledger
+            .record(Kind::Command, "app", Event::Created { data })
+            .unwrap();
+        ledger
+            .record(
+                Kind::Command,
+                "app",
+                Event::Moved {
+                    data: json!({"gc":{"pending":{"remaining":["later"]}}}),
+                },
+            )
+            .unwrap();
+        ledger
+            .record(Kind::Command, "app", Event::failed("interrupted"))
+            .unwrap();
+        let entries = read(&path).unwrap();
+        assert_eq!(
+            entries.iter().map(|e| e.v).collect::<Vec<_>>(),
+            [1, 2, 2, 2, 1]
+        );
+        assert_eq!(
+            state(&entries)[1].data["gc"]["pending"]["remaining"],
+            json!(["later"])
+        );
+        assert!(read_version(&path, 1).is_err());
+    }
+
+    #[test]
     fn newer_version_is_refused() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("ledger.jsonl");
         fs::write(
             &path,
-            "{\"v\":2,\"ts_ms\":1,\"kind\":\"port\",\"name\":\"a\",\"op\":\"intent\"}\n",
+            "{\"v\":3,\"ts_ms\":1,\"kind\":\"port\",\"name\":\"a\",\"op\":\"intent\"}\n",
         )
         .unwrap();
         assert!(read(&path).is_err());

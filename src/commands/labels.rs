@@ -7,7 +7,7 @@ use std::path::Path;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Deserializer, Serialize};
 
 use super::{
@@ -23,6 +23,9 @@ const MAX_IDS: usize = 256;
 #[serde(deny_unknown_fields)]
 pub(crate) struct Plan {
     pod: String,
+    attempt: String,
+    /// A recorded exit code, not just an error waiting for the program or a signal.
+    pub(super) exited: bool,
     query: Vec<String>,
     destroy: Vec<String>,
     slot: usize,
@@ -64,8 +67,18 @@ pub(super) fn check_create(bytes: &[u8]) -> Result<()> {
     )
 }
 
+const ATTEMPT: &str = "gc.attempt";
+
+fn attempt_arg(argv: &[String], attempt: &str) -> bool {
+    argv.iter().skip(1).any(|arg| arg.contains(attempt))
+}
+
 impl Plan {
-    pub(super) fn new(spec: &CommandSpec, query: &[String], vars: &Vars) -> Result<Self> {
+    pub(super) fn new(
+        spec: &CommandSpec,
+        query: &[String],
+        vars: &Vars,
+    ) -> Result<(Vec<String>, Self)> {
         ensure!(
             spec.output == OutputMode::Stdout,
             "gc requires output = stdout"
@@ -81,21 +94,39 @@ impl Plan {
             .next()
             .context("gc requires destroy to reference its own stdout")?;
         ensure!(
-            slot > 0 && arg == &token && refs.next().is_none(),
+            slot > 0 && vars::plain_reference(arg, &own, true) && refs.next().is_none(),
             "gc requires its own stdout as one separate destroy argument"
         );
-        let query = vars.render_all(query).context("gc")?;
+        for argv in [spec.create.as_slice(), query] {
+            ensure!(
+                argv.iter()
+                    .skip(1)
+                    .any(|arg| vars::plain_reference(arg, ATTEMPT, false))
+                    && !vars::references(&argv[0], ATTEMPT),
+                "gc requires an unfiltered gc.attempt argument in both create and gc"
+            );
+        }
+        let mut bytes = [0; 16];
+        getrandom::fill(&mut bytes)
+            .map_err(|e| anyhow::anyhow!("cannot generate gc attempt: {e}"))?;
+        let attempt = format!("{:032x}", u128::from_be_bytes(bytes));
+        let mut local = vars.clone();
+        local.set(ATTEMPT, attempt.as_str());
+        let create = local.render_all(&spec.create).context("create")?;
+        let query = local.render_all(query).context("gc")?;
         let mut probe = vars.clone();
         probe.set(own, token);
         let plan = Self {
             pod: vars.get("pod.id").context("missing pod id")?.to_owned(),
+            attempt,
+            exited: false,
             query,
             destroy: render_destroy(&probe, argv)?,
             slot,
             pending: Pending::Initial,
         };
         plan.check_argv(&spec.name)?;
-        Ok(plan)
+        Ok((create, plan))
     }
 
     fn check_argv(&self, name: &str) -> Result<()> {
@@ -127,13 +158,28 @@ impl Plan {
         ensure!(self.pod == pod, "command gc plan belongs to another pod");
         self.check_argv(name)?;
         ensure!(
+            self.attempt.len() == 32
+                && self
+                    .attempt
+                    .bytes()
+                    .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+                && attempt_arg(&record.create, &self.attempt)
+                && attempt_arg(&self.query, &self.attempt),
+            "invalid command gc attempt"
+        );
+        ensure!(
+            !record.create_failed || (!self.exited && matches!(self.pending, Pending::Initial)),
+            "inconsistent unstarted command gc plan"
+        );
+        ensure!(
             record.file.is_none(),
             "unexpected file in command gc record"
         );
         if let Some(id) = &record.stdout {
             check_id(id)?;
             ensure!(
-                !record.create_failed
+                self.exited
+                    && !record.create_failed
                     && record.destroy_unresolved.is_none()
                     && record.destroy.as_ref() == Some(&self.argv(id)),
                 "inconsistent command gc destroy"
@@ -145,7 +191,7 @@ impl Plan {
                         .destroy_unresolved
                         .as_ref()
                         .is_some_and(|args| args.len() == self.destroy.len()
-                            && args[self.slot] == self.destroy[self.slot]),
+                            && vars::plain_reference(&args[self.slot], &stdout_var(name), true)),
                 "invalid command gc intent"
             );
         }
@@ -167,16 +213,31 @@ impl Plan {
     }
 }
 
-fn parse(bytes: &[u8], pod: &str, name: &str) -> Result<BTreeSet<String>> {
+fn parse(
+    bytes: &[u8],
+    pod: &str,
+    name: &str,
+    attempt: &str,
+    exited: bool,
+) -> Result<BTreeSet<String>> {
     let text = std::str::from_utf8(bytes).context("gc query output is not UTF-8")?;
     let mut ids = BTreeSet::new();
+    let mut confirmed = false;
     for line in text.lines() {
+        ensure!(!confirmed, "gc completion must be the last row");
         let mut fields = line.split('\t');
         ensure!(
-            fields.next() == Some(pod) && fields.next() == Some(name),
+            fields.next() == Some(pod)
+                && fields.next() == Some(name)
+                && fields.next() == Some(attempt),
             "gc query label mismatch"
         );
         let id = fields.next().context("gc query missing id")?;
+        // The extra field keeps an id (even a literal "!complete") from posing as proof.
+        if id.is_empty() && fields.next() == Some("!complete") && fields.next().is_none() {
+            confirmed = true;
+            continue;
+        }
         check_id(id)?;
         ensure!(
             fields.next().is_none() && ids.insert(id.to_owned()),
@@ -184,6 +245,10 @@ fn parse(bytes: &[u8], pod: &str, name: &str) -> Result<BTreeSet<String>> {
         );
         ensure!(ids.len() <= MAX_IDS, "too many gc results");
     }
+    ensure!(
+        exited || confirmed,
+        "create completion unknown; verify this attempt with the provider and have the query confirm completion before retrying gc"
+    );
     Ok(ids)
 }
 
@@ -206,7 +271,7 @@ pub(crate) fn collect(
     let plan = record.gc.as_ref().unwrap();
     let bytes = query(&plan.query, cwd, Duration::from_secs(30))?;
     let before = ids.len();
-    ids.extend(parse(&bytes, pod, name)?);
+    ids.extend(parse(&bytes, pod, name, &plan.attempt, plan.exited)?);
     ensure!(ids.len() <= MAX_IDS, "too many pending gc ids");
     if ids.len() != before {
         checkpoint(record, &ids, &mut save)?;
@@ -259,28 +324,24 @@ fn query(argv: &[String], cwd: &Path, timeout: Duration) -> Result<Vec<u8>> {
             ensure!(buf.len() <= MAX_BYTES, "gc query output exceeds 64 KiB");
             Ok(buf)
         })?;
-        let mut reader = Some(reader);
-        let mut bytes = None;
+        let pause = || -> Result<()> {
+            ensure!(start.elapsed() < timeout, "gc query timed out");
+            std::thread::sleep(Duration::from_millis(10));
+            Ok(())
+        };
+        // Check the reader first: closing an overflowing pipe can also cause SIGPIPE.
+        while !reader.is_finished() {
+            pause()?;
+        }
+        let bytes = reader
+            .join()
+            .map_err(|_| anyhow::anyhow!("gc query reader failed"))??;
         loop {
-            if start.elapsed() >= timeout {
-                bail!("gc query timed out");
-            }
-            if reader.as_ref().is_some_and(|r| r.is_finished()) {
-                bytes = Some(
-                    reader
-                        .take()
-                        .unwrap()
-                        .join()
-                        .map_err(|_| anyhow::anyhow!("gc query reader failed"))??,
-                );
-            }
             if let Some(status) = child.try_wait()? {
                 ensure!(status.success(), "gc query failed: {status}");
-                if let Some(bytes) = bytes {
-                    return Ok(bytes);
-                }
+                return Ok(bytes);
             }
-            std::thread::sleep(Duration::from_millis(10));
+            pause()?;
         }
     })();
     if result.is_err() {
@@ -297,29 +358,41 @@ mod tests {
 
     #[test]
     fn strict_rows_and_ids() {
-        assert!(parse(b"", "p", "app").unwrap().is_empty());
+        assert!(parse(b"", "p", "app", "t", true).unwrap().is_empty());
+        assert!(parse(b"", "p", "app", "t", false).is_err());
+        assert!(
+            parse(b"p\tapp\tt\t\t!complete\n", "p", "app", "t", false)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(parse(b"p\tapp\tother\t\t!complete\n", "p", "app", "t", false).is_err());
         assert_eq!(
-            parse(b"p\tapp\ta-1\r\np\tapp\tb.2_3", "p", "app")
+            parse(b"p\tapp\tt\ta-1\r\np\tapp\tt\tb.2_3", "p", "app", "t", true)
                 .unwrap()
                 .len(),
             2
         );
         for bytes in [
             b"\n".as_slice(),
-            b"p\tapp\ta\np\tapp\ta",
-            b"p\tapp\ta\textra",
-            b"p\tapp\ta\n\n",
-            b"p\tapp\ta\r",
-            b"p\tapp\t\xff",
-            b"p\tapp\t--all",
-            b"p\tapp\ta b",
-            b"p\tapp\t.",
-            b"p\tapp\t",
+            b"p\tapp\tt\ta\np\tapp\tt\ta",
+            b"p\tapp\tt\ta\textra",
+            b"p\tapp\tt\ta\n\n",
+            b"p\tapp\tt\ta\r",
+            b"p\tapp\tt\t\xff",
+            b"p\tapp\tt\t--all",
+            b"p\tapp\tt\ta b",
+            b"p\tapp\tt\t.",
+            b"p\tapp\tt\t!complete",
+            b"p\tapp\tt\t\t!complete\np\tapp\tt\ta",
+            b"p\tapp\tt\t\t!complete\textra",
+            b"p\tapp\tt\t",
         ] {
-            assert!(parse(bytes, "p", "app").is_err(), "{bytes:?}");
+            assert!(parse(bytes, "p", "app", "t", true).is_err(), "{bytes:?}");
         }
-        let rows: String = (0..=MAX_IDS).map(|id| format!("p\tapp\t{id}\n")).collect();
-        assert!(parse(rows.as_bytes(), "p", "app").is_err());
+        let rows: String = (0..=MAX_IDS)
+            .map(|id| format!("p\tapp\tt\t{id}\n"))
+            .collect();
+        assert!(parse(rows.as_bytes(), "p", "app", "t", true).is_err());
         assert!(check_create(b"id\r\n").is_ok());
         assert!(check_create(b"id\n\n").is_err());
         assert!(check_create(&[b'a'; 129]).is_err());
@@ -330,18 +403,32 @@ mod tests {
         let mut vars = Vars::default();
         vars.set("pod.id", "p");
         let spec: CommandSpec = serde_json::from_value(json!({
-            "name":"app", "create":["create"], "destroy":["remove", "{{command.app.stdout}}"],
-            "gc":["list", "{{pod.id}}"]
+            "name":"app", "create":["create", "bp.attempt={{ gc.attempt }}"], "destroy":["remove", "{{ command.app.stdout }}"],
+            "gc":["list", "{{pod.id}}", "{{gc.attempt}}"]
         }))
         .unwrap();
         let query = spec.gc.as_ref().unwrap();
-        let plan = Plan::new(&spec, query, &vars).unwrap();
-        assert_eq!(plan.query, ["list", "p"]);
+        let (create, plan) = Plan::new(&spec, query, &vars).unwrap();
+        assert_eq!(plan.query[1], "p");
+        assert_eq!(plan.query[2], plan.attempt);
+        assert_eq!(create[1], format!("bp.attempt={}", plan.attempt));
+        assert_eq!(plan.destroy[1], "{{command.app.stdout}}");
+        assert_ne!(
+            plan.attempt,
+            Plan::new(&spec, query, &vars).unwrap().1.attempt
+        );
+        for arg in ["fixed", "{{{{gc.attempt}}", "{{gc.attempt|slash}}"] {
+            let mut bad = spec.clone();
+            bad.create[1] = arg.into();
+            assert!(Plan::new(&bad, query, &vars).is_err());
+            assert!(Plan::new(&spec, &["query".into(), arg.into()], &vars).is_err());
+        }
         assert!(Plan::new(&spec, &["{{command.app.stdout}}".into()], &vars).is_err());
         let token = "{{command.app.stdout}}";
         for args in [
             vec![token],
             vec!["remove", "fixed"],
+            vec!["remove", "{{command.app.stdout|slash}}"],
             vec!["remove", token, token],
             vec!["remove", "prefix-{{command.app.stdout}}"],
         ] {
@@ -353,8 +440,9 @@ mod tests {
 
     #[test]
     fn damaged_plans_are_not_executable() {
-        let original = json!({"create":["create"], "stdout":"known", "destroy":["remove","known"],
-            "gc":{"pod":"p","query":["list"], "destroy":["remove","{{command.app.stdout}}"], "slot":1,
+        let attempt = "a".repeat(32);
+        let original = json!({"create":["create", attempt], "stdout":"known", "destroy":["remove","known"],
+            "gc":{"pod":"p", "attempt":attempt, "exited":true, "query":["list",attempt], "destroy":["remove","{{command.app.stdout}}"], "slot":1,
                 "pending":{"remaining":["safe"]}}});
         let validate = |doc| -> Result<()> {
             let record: Record = serde_json::from_value(doc)?;
@@ -364,6 +452,8 @@ mod tests {
         for (path, bad) in [
             ("/gc", json!(null)),
             ("/gc/pod", json!("other")),
+            ("/gc/attempt", json!("b".repeat(32))),
+            ("/gc/exited", json!(false)),
             ("/gc/slot", json!(0)),
             ("/gc/slot", json!(5)),
             ("/gc/query", json!([])),

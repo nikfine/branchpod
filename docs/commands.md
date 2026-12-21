@@ -93,6 +93,11 @@ failure leaves the command `left` (exit 3 for leftovers). Fix the provider or ac
 `branchpod gc`: it queries again and keeps unfinished ids even if the new answer omits them. Editing the
 config will not change a saved query. There is one JSON resource result per command, not per id.
 
+If the error says `create completion unknown`, check the attempt with the provider. `create` may
+still be running even though `up` is gone. Follow [Interrupted creation](config.md#interrupted-creation)
+to confirm that no more resources can appear before retrying. Query arguments and output are not
+included in the error.
+
 `down` never queries, even when given a missing path. If `create` may have run without a reliable id or collection
 was interrupted, it retains the plan and reports `left`. If the worktree is already missing, run
 `branchpod gc`. While it exists, inspect the labelled resources with the provider; there is no forced
