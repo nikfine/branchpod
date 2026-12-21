@@ -99,7 +99,7 @@ range = [9001, 9020]
 | `[port.<name>]` | a port from a range, as `{{port.<name>}}` | releases it |
 | `[[file]]` | a file or directory from the main checkout: `copy`, `reflink`, `link`, `template` | removes it |
 | `[[command]]` | whatever the `create` command creates | runs `destroy` |
-| `[readiness]` | nothing: checks a prerequisite before starting services | nothing |
+| `[readiness]` | nothing: checks a prerequisite before starting services or running `exec` | nothing |
 | `[[service]]` | a long-running process | stops it, see [below](#service) |
 
 Unknown keys are errors. Names of ports, commands and services match `[a-z][a-z0-9_-]*`, at most 64 characters.
@@ -306,7 +306,8 @@ proof. Do not edit the ledger or blindly append a confirmation to the query.
 
 ### `[readiness]`
 
-An optional command to run once before starting any services, for example to flush a file sync:
+An optional command to run once before starting services and once before each [exec](commands.md#exec)
+program, for example to flush a file sync:
 
 ```toml
 [readiness]

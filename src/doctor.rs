@@ -2,25 +2,10 @@
 
 use std::fs;
 use std::path::Path;
-use std::process::Command;
 
 use anyhow::{Context, Result, ensure};
 
 use crate::{config, fsutil::identity, worktree};
-
-/// Both discovery and status must use the requested checkout, not a hook's repository or index.
-pub(crate) fn git() -> Command {
-    let mut git = Command::new("git");
-    for key in [
-        "GIT_DIR",
-        "GIT_WORK_TREE",
-        "GIT_COMMON_DIR",
-        "GIT_INDEX_FILE",
-    ] {
-        git.env_remove(key);
-    }
-    git
-}
 
 pub(crate) fn uncovered(main: &Path, files: &[config::FileSpec]) -> Result<Vec<String>> {
     let sources: Vec<_> = files
@@ -30,7 +15,7 @@ pub(crate) fn uncovered(main: &Path, files: &[config::FileSpec]) -> Result<Vec<S
     // `matching` collapses ignored directories but not a non-ignored parent of ignored files.
     // Without renames every NUL-delimited record has a status, never a second bare path.
     let output = worktree::git_output(
-        git(),
+        worktree::git(),
         main,
         &[
             "--no-optional-locks",

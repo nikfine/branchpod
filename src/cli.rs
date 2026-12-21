@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::str::FromStr;
 
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
 
 use crate::ledger::{self, Kind, ResourceState, Status};
@@ -48,7 +48,7 @@ pub fn config(path: Option<&OsStr>, json: bool) -> Result<ExitCode> {
 /// `bp doctor`.
 pub fn doctor(path: Option<&OsStr>, json: bool) -> Result<ExitCode> {
     const EMPTY: &str = "No uncovered ignored paths.";
-    let wt = worktree::Worktree::resolve_with_git(path, crate::doctor::git())?;
+    let wt = worktree::Worktree::resolve_with_git(path, worktree::git())?;
     let config = config::Config::load(&wt.root, wt.main_checkout.as_deref())?;
     let Some(main) = wt.main_checkout.as_deref() else {
         bail!("doctor needs a main checkout with a .git directory");
@@ -307,6 +307,89 @@ fn read_pod(store: &pod::Store, id: &str) -> Result<Option<status::Recorded>> {
 /// Whether the pod still exists.
 fn is_there(store: &pod::Store, meta: &pod::PodMeta) -> bool {
     store.pod_dir(&meta.id).join("pod.json").exists()
+}
+
+/// An explicit path must name the root. From a subdirectory, do not cross a recorded
+/// worktree whose .git disappeared: Git would silently pick the enclosing repository.
+fn exec_worktree(store: &pod::Store, path: Option<&OsStr>) -> Result<worktree::Worktree> {
+    let wt = worktree::Worktree::resolve_with_git(path, worktree::git())?;
+    let start = match path {
+        Some(p) => worktree::canonical(Path::new(p))?,
+        None => worktree::canonical(&std::env::current_dir()?)?,
+    };
+    for dir in start.ancestors() {
+        if pod::same_path(dir, &wt.root) {
+            return Ok(wt);
+        }
+        if path.is_some() || store.meta(&pod::pod_id(dir))?.is_some() {
+            bail!(
+                "{} is not a worktree root; refusing to run in {}",
+                dir.display(),
+                wt.root.display()
+            );
+        }
+    }
+    bail!("{} is not inside {}", start.display(), wt.root.display());
+}
+
+/// `bp exec`. Return a full process status only after the pod lock has been dropped.
+pub fn exec(path: Option<&OsStr>, argv: &[String]) -> Result<i32> {
+    let store = pod::Store::open()?;
+    let wt = exec_worktree(&store, path)?;
+    let id = pod::pod_id(&wt.root);
+    let lock = store.lock_pod(&id, "exec", |holder| match holder {
+        Some(h) => notice(format_args!("pod {id} is busy: waiting for {h}")),
+        None => notice(format_args!("pod {id} is busy: waiting")),
+    })?;
+    let Some(meta) = store.meta(&id)? else {
+        bail!("no pod for {}; run `branchpod up` first", wt.root.display());
+    };
+    let config = config::Config::load(&wt.root, wt.main_checkout.as_deref())?;
+    let resources = up::live(store.resources(&id)?);
+    let restored = crate::resume::preflight(&config, &wt, &meta, &resources, |_, _, _| Ok(()))
+        .map_err(|error| {
+            if error.is::<crate::resume::DownFirst>() {
+                let hint = Failure::of_up(&error, &wt.root).hint.unwrap_or_default();
+                anyhow::anyhow!("{error:#}\n{hint}")
+            } else {
+                error
+            }
+        })?;
+    let args = argv
+        .iter()
+        .enumerate()
+        .map(|(i, arg)| {
+            restored
+                .vars
+                .render_text(arg)
+                .with_context(|| format!("exec argument {i}"))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let (program, args) = args.split_first().context("missing program")?;
+    if program.is_empty() {
+        bail!("empty exec program");
+    }
+    let prepare = |cmd: &mut std::process::Command| {
+        worktree::clear_git_env(cmd);
+        lock.mark_child(&id, cmd);
+    };
+    if let Some(spec) = &config.readiness {
+        crate::readiness::plan(spec, &restored.vars)?.run_with(&wt.root, prepare)?;
+    }
+    let program = crate::commands::resolve_program(program, &wt.root, &Default::default());
+    let mut cmd = std::process::Command::new(program);
+    prepare(&mut cmd);
+    console::keep_waiting_on_interrupt().context("cannot handle Ctrl+C")?;
+    let status = cmd
+        .args(args)
+        .current_dir(&wt.root)
+        .status()
+        .context("cannot run exec program")?;
+    #[cfg(unix)]
+    if let Some(signal) = std::os::unix::process::ExitStatusExt::signal(&status) {
+        return Ok(128 + signal);
+    }
+    status.code().context("exec program returned no exit code")
 }
 
 /// `bp down`.
@@ -731,7 +814,7 @@ fn up_runs(store: &pod::Store, id: &str) -> bool {
     store.is_pod_locked(id)
         && store
             .holder(id)
-            .is_none_or(|h| !matches!(h.command.as_str(), "down" | "gc"))
+            .is_none_or(|h| !matches!(h.command.as_str(), "down" | "gc" | "exec"))
 }
 
 /// The ledger, and whether a running `bp up` may still change what is `open` in it.

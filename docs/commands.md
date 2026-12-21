@@ -1,6 +1,6 @@
 # Commands
 
-`up`, `down`, `status`, `logs`, `doctor` and `config` take a worktree path. Without one, the worktree around the current
+`up`, `down`, `status`, `exec`, `logs`, `doctor` and `config` take a worktree path. Without one, the worktree around the current
 directory is meant. `status`, `down` and `logs` refuse a directory inside a worktree that has a pod, with code `1`.
 `gc` takes no path. `prune` requires an explicit directory or `--scan DIR`.
 
@@ -10,14 +10,15 @@ directory is meant. `status`, `down` and `logs` refuse a directory inside a work
 | `branchpod status [PATH] [--json]` | Shows what is recorded for the pod and whether it still runs, see [Status](#status). Only looks. | `0` healthy, or there is no pod; `4` degraded; `5` busy; `1` failed, for example without a path outside a git worktree |
 | `branchpod down [PATH] [--json]` | Tears down everything recorded, in reverse order. | `0` nothing is left, or there is no pod (see below); `3` something is left: fix the cause and run it again; `1` could not run |
 | `branchpod gc [--json]` | Tears down pods with missing worktrees, collects orphaned services (Linux and macOS) and releases orphaned port registrations across all projects. See [Garbage collection](#garbage-collection). | `0` done, including busy skips; `3` leftovers; `1` check, teardown start or registry sweep failed (takes precedence) |
+| `branchpod exec [PATH] -- PROGRAM [ARG...]` | Runs a foreground program in an existing pod. See [Exec](#exec). | Child exit code; `1` if `branchpod` cannot run it |
 | `branchpod logs [SERVICE [PATH]] [-f] [-n N]` | Prints the output of a service: the last 200 lines, `-n N` or `-n all`. `-f` follows it until the service is gone. The name may be left out, see [Logs without a name](#logs-without-a-name). | `0`; `1` no such pod, service or log, several services and no name, or failed |
 | `branchpod prune PATH [--force] [--yes] [--json]` | Inspects one leftover directory. Only `--yes` removes it. | `0` inspected or removed; `1` refused or failed |
 | `branchpod prune --scan DIR [--json]` | Lists candidates directly under DIR. Never removes anything. | `0` scanned; `1` failed |
 | `branchpod doctor [PATH] [--json]` | Lists ignored paths in the main checkout not covered by file rules. See [Doctor](#doctor). | `0` checked, even with findings; `1` failed |
 | `branchpod config [PATH] [--json]` | Prints the effective configuration. Does not render or check variables. Creates nothing. | `0`; `1` no configuration, or it is invalid |
 
-A usage error exits with `2`. Exit codes are the same with and without `--json`, see [JSON](#json). No command asks for
-input or starts a pager, and `up` and `down` can be repeated.
+A usage error exits with `2`. Exit codes are the same with and without `--json`, see [JSON](#json). `branchpod` itself
+never asks for input or starts a pager. A program run by `exec` may do both. `up` and `down` can be repeated.
 
 **`down` with code `0` is not proof that something was torn down.** It prints `clean` when it did, and
 `no pod for ...` when it found none: the path is wrong, `BRANCHPOD_HOME` is another one, the worktree was moved, or
@@ -38,8 +39,41 @@ When `up` fails before creating anything, there is nothing to clean up. When it 
 stays, and the message lists it. Either way the message ends with what to do next: mostly to run `up` once the cause is
 fixed, or `down` and then `up` if something was left.
 
-One `up` or `down` runs at a time for a pod. A second one says whom it waits for, and waits without a limit. So do both
-when the supervisor of the pod has not answered for 10 seconds, which it may need to stop a service.
+Only one `up`, `down` or `exec` runs at a time for a pod. A second one reports whom it waits for and waits
+without a limit. `up` and `down` also report when the supervisor has not answered for 10 seconds, which it
+may need to stop a service.
+
+## Exec
+
+```sh
+branchpod exec -- curl 'http://localhost:{{port.web}}/health'
+branchpod exec ../feature -- git status --short
+```
+
+An explicit `PATH` must point to the worktree root. Without it you can run `exec` from a subdirectory.
+If a nested worktree lost its `.git` but still has a pod, `exec` refuses to use the enclosing pod instead.
+
+The `--` is required. The program name and arguments must be UTF-8. Everything after `--` belongs to
+the program, including `--help` and `--json`.
+Quote arguments for your shell. `branchpod` substitutes variables in the program name and each argument
+separately, without splitting the result or adding a shell. The variables are the same as for services:
+`{{pod.id}}`, `{{worktree}}`, `{{main}}`, the current `{{branch}}`, recorded ports and command outputs.
+The program runs at the worktree root with the caller's environment, not a service's `env`. The program
+and readiness hook get a private lock marker but not `GIT_DIR`, `GIT_WORK_TREE`, `GIT_COMMON_DIR` or
+`GIT_INDEX_FILE`: a Git hook may have set them for a different checkout. Template variables are not exported.
+Avoid secrets in arguments: other processes may see them.
+
+Run `up` first. `exec` never starts or repairs the pod. It refuses an unfinished pod, a different worktree
+at the same path or a changed configuration. It runs the optional [readiness hook](config.md#readiness)
+once before the program, even without services. Failure or timeout stops there. It does not check whether
+services are running or ready.
+
+The program inherits stdin, stdout and stderr. `branchpod` writes only to stderr, has no `--json` here and
+returns the program's exit code (`128` plus the signal number on Unix if signalled). Codes `1` and `2` can
+also come from the program itself. The pod stays locked until the program exits, not until all its descendants
+exit. On Ctrl+C, `branchpod` keeps waiting if the foreground program continues to run.
+Do not call `up`, `down` or `exec` on the same pod from inside it: `branchpod` refuses the nested wait.
+Clearing the environment can defeat this check and leave both processes waiting.
 
 ## Doctor
 
@@ -195,7 +229,7 @@ or the config has changed (`down_first`). A pod without services has no supervis
 |---|---|---|
 | `healthy` | `0` | Everything is as `up` left it. Not that a service is ready: that is not checked. |
 | `degraded` | `4` | A process does not run as it should, something failed, or `up` or `down` did not finish. The hint says what to do: `up`, or `down` and then `up`; before that, the process to end if the supervisor hangs. Or to run `status` elsewhere, see [Access denied](#access-denied). |
-| `busy` | `5` | `up`, `down` or `gc` is at work. Wait: do not take the pod down. |
+| `busy` | `5` | `up`, `down`, `exec` or `gc` is at work. Wait: do not take the pod down. |
 
 For a service that does not run, the last 10 lines of its log are shown (at most 4 KB), whatever they are: a service
 may have printed secrets, and nothing is masked. The supervisor gets 3 seconds to answer.
@@ -226,7 +260,7 @@ may have printed secrets, and nothing is masked. The supervisor gets 3 seconds t
 
 With `--json`, `up`, `down`, `gc`, `status`, `prune`, `doctor` and `config` print one document on stdout, at the end. Everything else is on
 stderr: errors and notices as without `--json`, and for `up`, `down` and `gc` also the text that is on stdout otherwise.
-`logs` has no `--json`: its stdout is what the service wrote. Nor is there a document for a usage error (exit code
+`logs` and `exec` have no `--json`: stdout belongs to the service or program. Nor is there a document for a usage error (exit code
 `2`), or if `branchpod` is killed: then ask `status`.
 
 `schema` is `1`. It changes when a field is removed or means something else. New fields, and new values of `code`,
@@ -348,7 +382,7 @@ what to do next:
 | `incomplete` | `up` stopped midway. Fix the cause, then run `down`, then `up`. If `down` says that it cannot finish the pod, see [`left`](#json). |
 | `failed` | Anything else: read the message. Nothing has to be taken down first. If the supervisor of the pod hangs, `hint` names the process to end before `up` is run again. If [access to it was denied](#access-denied), run the same command outside of the sandbox. |
 
-A busy pod is no error: `up` and `down` wait, and `status` says `busy`.
+A busy pod is no error: `up`, `down` and `exec` wait, and `status` says `busy`.
 
 ### Resources
 
