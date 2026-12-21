@@ -20,7 +20,7 @@ use crate::logs::read::Snapshot;
 use crate::pod::{PodMeta, Unfinished};
 use crate::proc::{self, ProcId};
 use crate::supervisor::{self, Exit, ServiceStatus};
-use crate::{down, report, services, up};
+use crate::{down, ports, report, services, up};
 
 /// How long the supervisor gets to answer. Whoever asks for the status wants to know that it hangs.
 const ANSWER_WAIT: Duration = Duration::from_secs(3);
@@ -593,6 +593,12 @@ fn describe(view: &View, now: u64) -> String {
         (Some(runtime), Status::Live) => runtime.state.as_str().to_owned(),
         (Some(runtime), status) => format!("{status}, {}", runtime.state.as_str()),
     };
+    if resource.kind == Kind::Port
+        && resource.status == Status::Live
+        && let Ok(ports::Record { port }) = down::data(resource)
+    {
+        let _ = write!(text, "  {port}");
+    }
     if let Some(runtime) = &view.runtime {
         if let Some(exit) = runtime.exit {
             let _ = write!(text, " ({exit})");
@@ -1042,6 +1048,29 @@ mod tests {
         assert!(log.truncated);
         assert_eq!(log.tail, ["x".repeat(4096)]);
         assert!(read_log(dir.path().join("none.log")).is_none());
+    }
+
+    #[test]
+    fn text_shows_each_live_port_with_its_assigned_number() {
+        let resources = vec![
+            resource(Kind::Port, "web", Status::Live, json!({ "port": 8003 })),
+            resource(Kind::Port, "vite", Status::Live, json!({ "port": 5176 })),
+            resource(
+                Kind::Port,
+                "old",
+                Status::Destroyed,
+                json!({ "port": 9000 }),
+            ),
+        ];
+        let report = look_at(vec![Some(resources)], |_| None).unwrap();
+        assert_eq!(
+            report.text(0),
+            "pod p-1 (/wt)\n\
+             \x20 port       web                      live  8003\n\
+             \x20 port       vite                     live  5176\n\
+             \x20 port       old                      destroyed\n\
+             healthy\n"
+        );
     }
 
     #[test]
