@@ -9,7 +9,7 @@ directory is meant. `status`, `down` and `logs` refuse a directory inside a work
 | `branchpod up [PATH] [--json]` | Creates what the config describes. A pod that is there already is brought up again, see [Up again](#up-again). | `0` the pod is up, `1` failed or refused |
 | `branchpod status [PATH] [--json]` | Shows what is recorded for the pod and whether it still runs, see [Status](#status). Only looks. | `0` healthy, or there is no pod; `4` degraded; `5` busy; `1` failed, for example without a path outside a git worktree |
 | `branchpod down [PATH] [--json]` | Tears down everything recorded, in reverse order. | `0` nothing is left, or there is no pod (see below); `3` something is left: fix the cause and run it again; `1` could not run |
-| `branchpod gc [--json]` | Tears down pods whose worktree directory is gone and releases orphaned port registrations across all projects. See [Garbage collection](#garbage-collection). | `0` done, including busy skips; `3` leftovers; `1` check, teardown start or registry sweep failed (takes precedence) |
+| `branchpod gc [--json]` | Tears down pods with missing worktrees, collects orphaned services (Linux and macOS) and releases orphaned port registrations across all projects. See [Garbage collection](#garbage-collection). | `0` done, including busy skips; `3` leftovers; `1` check, teardown start or registry sweep failed (takes precedence) |
 | `branchpod exec [PATH] -- PROGRAM [ARG...]` | Runs a foreground program in an existing pod. See [Exec](#exec). | Child exit code; `1` if `branchpod` cannot run it |
 | `branchpod logs [SERVICE [PATH]] [-f] [-n N]` | Prints the output of a service: the last 200 lines, `-n N` or `-n all`. `-f` follows it until the service is gone. The name may be left out, see [Logs without a name](#logs-without-a-name). | `0`; `1` no such pod, service or log, several services and no name, or failed |
 | `branchpod prune PATH [--force] [--yes] [--json]` | Inspects one leftover directory. Only `--yes` removes it. | `0` inspected or removed; `1` refused or failed |
@@ -26,9 +26,9 @@ the pod is already gone.
 
 **What `down` says about each resource** is `destroyed`, `left` (with the reason on stderr) or `nothing to undo`. The
 last is a command without [`destroy`](config.md#command): nothing was run for it. If it did create something, that is
-still there, although `down` prints `clean`. So it is for a command whose `destroy` needs the output of `create`, if that
-failed and printed nothing; a notice on stderr says so. It is also a file or directory that went with its worktree when
-there is a new worktree at the same path: what is there now is left alone.
+still there, although `down` prints `clean`. The same applies without a label query if `destroy` needs the output of a
+failed `create` that printed nothing; a notice on stderr says so. A file or directory that went with its worktree
+also counts as nothing to undo when a new worktree occupies the path: what is there now is left alone.
 
 **`down` deletes edited files.** A copied or rendered file goes whatever its content is now.
 
@@ -109,17 +109,40 @@ can go unnoticed.
 recorded teardown, including `destroy` commands, which may delete data. It skips busy pods without waiting;
 run it again later for those. An error on one pod does not prevent work on the rest.
 
-Only a missing root counts. A directory without `.git`, a file, even a dangling link at the path: all are
+Only a missing root qualifies for teardown. A directory without `.git`, a file, even a dangling link at the path: all are
 left alone. A missing, inaccessible or redirected parent is an error. Check that your volumes are mounted
 first: a mount replaced by an accessible directory at the same path cannot be distinguished from deletion.
 A moved worktree also looks gone. `gc` runs commands in the branchpod home, never in a recreated root. File
 resources count as gone. Recorded command arguments are unchanged: make sure your `destroy` is safe even
 if the old path is reused.
 
+On Linux and macOS, `gc` also checks services in existing worktrees. It stops only recorded services
+whose supervisor has exited. A missing socket does not count. A plain process group needs a matching
+leader (boot, pid, start time and group); a Linux scope needs its recorded systemd invocation, even
+if the leader has exited. If ownership is uncertain, `gc` leaves the service for inspection and retry.
+It does not run commands, release ports or remove files from these pods. Collected services remain
+`pending` in `status` until `up` starts them again. Windows uses Job Objects and skips this pass.
+
 After teardown, `gc` also releases port registrations whose entire pod directory is gone from the
 branchpod home. Even an empty directory keeps its registrations. If registrations exist but the parent
 `pods` directory is missing, `gc` leaves them alone and reports an error. This sweep does not stop
 listeners or decide ownership by testing whether a port is in use.
+
+For commands with a saved [label query](config.md#command-label-queries), `gc` can also find ids not
+recorded by `up`. It checks the full answer before deleting anything for that command. A query or deletion
+failure leaves the command `left` (exit 3 for leftovers). Fix the provider or access problem and repeat
+`branchpod gc`: it queries again and keeps unfinished ids even if the new answer omits them. Editing the
+config will not change a saved query. There is one JSON resource result per command, not per id.
+
+If the error says `create completion unknown`, check the attempt with the provider. `create` may
+still be running even though `up` is gone. Follow [Interrupted creation](config.md#interrupted-creation)
+to confirm that no more resources can appear before retrying. Query arguments and output are not
+included in the error.
+
+`down` never queries, even when given a missing path. If `create` may have run without a reliable id or collection
+was interrupted, it retains the plan and reports `left`. If the worktree is already missing, run
+`branchpod gc`. While it exists, inspect the labelled resources with the provider; there is no forced
+completion at that path. Do not delete a worktree to trigger cleanup.
 
 ## Prune
 
@@ -290,8 +313,8 @@ is known that could be undone (`nothing_to_undo`), or `destroy` was run with wha
 need not have been the id of what it made. Whoever wrote the command may want to look. The notice is given once, by the
 `down` that is done with the resource.
 
-A command whose [`destroy`](config.md#command) needs the output of `create` stays `left`, however often `down` is run, if
-that output is not known or cannot be used: `up` was killed while `create` ran, or it printed several lines, say. `up`
+Without a label query, a command whose [`destroy`](config.md#command) needs the output of `create` stays
+`left` if that output is not known or cannot be used: `up` was killed while `create` ran, or it printed several lines, say. `up`
 stays refused, too. The `error` of the resource says so: remove by hand what exists, and use a worktree at another path.
 
 `gc` returns `{"schema":1,"pods":[]}` when there is nothing to collect. Otherwise `pods` lists results by
@@ -303,6 +326,12 @@ pod id, omitting occupied paths and candidates that disappeared or changed befor
   could not start. Even with exit code `1`, read the whole list. Only a failure of the scan itself gives a
   top-level `error` instead.
 
+The optional `service_gc` array reports work on existing pods separately. Each result has `id` (pod
+id) and `outcome`: `destroyed` with `name` (the service was stopped or already gone), `left` with
+`error` (exit code `3`, with `name` if specific to a service), `busy` (skipped), or `failed` with
+`error` (exit code `1`). If a ledger write fails, `failed` names the service in `name`; earlier results
+are retained and the rest of that pod is skipped. A running supervisor produces no entry.
+
 The separate registry sweep adds `port_gc` only when it has results. Each item has `id` (pod id) and
 `outcome`: `released` with `ports` (an array of port numbers), `busy` (skipped), or `failed` with
 `error` (exit code `1`). A registry-wide failure has no `id`. For example:
@@ -313,7 +342,7 @@ The separate registry sweep adds `port_gc` only when it has results. Each item h
 
 ### Errors
 
-Except for failures listed in `pods` or `port_gc` by `gc`, a command that could not do its work (exit code `1`) has an `error`, and no `outcome`:
+Except for failures listed in `pods`, `service_gc` or `port_gc` by `gc`, a command that could not do its work (exit code `1`) has an `error`, and no `outcome`:
 
 ```json
 {

@@ -19,11 +19,11 @@
   directory are copied by Windows, which then creates the target of such a link; `down` does not remove it. A link
   to an existing file, a file or a junction in the way fails `up`, as on other systems. See the
   [design decisions](design/initial-decisions.md#git-ignored-files).
-- **Only what `destroy` can undo is undone.** Without one, `down` says `nothing to undo`, whatever `create` made. So it
-  does if `destroy` needs the output of a `create` that failed and printed nothing: what that made all the same is not
-  found. If `destroy` fails, `down` exits with `3` until it succeeds, and `up` refuses at that path. If it needs output
-  that is not known or cannot be used, because `up` was killed while `create` ran, say, that stays so: for now the way
-  out is a worktree at another path. There is no command yet that cleans up or forgets such a resource.
+- **Only what `destroy` can undo is undone.** Without one, `down` says `nothing to undo`, whatever `create` made.
+  Without a label query, the same applies if `destroy` needs the output of a failed `create` that printed
+  nothing. A failed `destroy` means `down` exits with `3` until it succeeds, and `up` refuses at that path.
+  If `up` was killed before recording an id that `destroy` needs, repeating `down` cannot help. A saved
+  [label query](config.md#command-label-queries) allows recovery by `gc` only when the worktree is already missing.
 
 ## Services and commands
 
@@ -48,12 +48,13 @@
   start a second one, `down` may leave services running and remove what they use, and `logs -f` may end early. Run
   `branchpod` outside of such a sandbox.
 - **Linux: a user scope covers processes that leave the group** (`setsid`, double fork). It does not
-  stop when the supervisor dies. `down`, a restart by `up` and `gc` of a missing worktree stop it by
+  stop when the supervisor dies. `down`, a restart by `up` and `gc` stop it by
   its recorded systemd invocation. Run them with access to the same user manager. A process moved out
   of the cgroup is not covered. Without cgroup v2, libsystemd, a user manager or `PIDFDs` support,
   Linux uses process groups. An uncertain scope start fails rather than running the command twice.
 - **macOS and Linux without a scope: `down` stops the recorded process group**, even after the supervisor
-  and service leader have died. A process that left the group survives.
+  and service leader have died. With the worktree still present, `gc` leaves a leaderless group alone.
+  A process that left the group survives.
 - **Windows: `up` refuses to start services** when the program that called it would take them down with itself
   (a Job Object that kills its processes on close). `cargo run` is such a caller.
 - **Windows: a daemon that a command leaves running keeps whoever waits for the end of the output of `up` or

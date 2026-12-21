@@ -17,6 +17,8 @@
 //!
 //! Recording in the ledger is the caller's job (`bp up` / `bp down`).
 
+pub(crate) mod labels;
+
 use std::collections::BTreeMap;
 use std::fmt;
 use std::fs;
@@ -58,9 +60,16 @@ pub(crate) struct Record {
     pub(crate) destroy_unresolved: Option<Vec<String>>,
     /// `create` failed, and what it printed decided about a `destroy` that needs it
     /// ([`after_failure`]): that is in `destroy`, or there is nothing to undo. Not set if `create`
-    /// failed in a way that leaves it open what exists.
+    /// failed in a way that leaves it open what exists. For label plans only a failed spawn
+    /// sets this flag; a normal exit without a usable id instead sets `gc.exited`.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub(crate) create_failed: bool,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "labels::present"
+    )]
+    pub(crate) gc: Option<labels::Plan>,
 }
 
 /// A rendered command resource, ready to be created.
@@ -252,7 +261,12 @@ fn plan_inner(spec: &CommandSpec, cwd: &Path, vars: &Vars, pod_dir: &Path) -> Re
             bail!("`create` cannot reference its own output `{own}`");
         }
     }
-    let create = vars.render_all(&spec.create).context("create")?;
+    let (create, gc) = if let Some(query) = &spec.gc {
+        let (create, plan) = labels::Plan::new(spec, query, vars)?;
+        (create, Some(plan))
+    } else {
+        (vars.render_all(&spec.create).context("create")?, None)
+    };
     let mut record = Record {
         create,
         stdout: None,
@@ -263,6 +277,7 @@ fn plan_inner(spec: &CommandSpec, cwd: &Path, vars: &Vars, pod_dir: &Path) -> Re
         destroy: None,
         destroy_unresolved: None,
         create_failed: false,
+        gc,
     };
 
     // Its own `destroy` may reference the file, whose path is known already.
@@ -317,6 +332,11 @@ fn create_inner(plan: &Plan) -> Result<Output> {
     }
     let run = run(&plan.record.create, &plan.cwd)?;
     // stderr of a command that succeeded best explains output that cannot be used.
+    if plan.record.gc.is_some() {
+        // Unlike a failed wait, a bad id after exit 0 still proves completion.
+        labels::check_create(&run.stdout)
+            .context(CreateExited("create exited with an unusable id".into()))?;
+    }
     let stdout = decode_stdout(run.stdout)
         .with_context(|| format!("{MAY_EXIST}{}", stderr_tail(&run.stderr)))?;
 
@@ -340,9 +360,14 @@ fn create_inner(plan: &Plan) -> Result<Output> {
             Err(e) => bail!("{e:#}; {MAY_EXIST}{}", stderr_tail(&run.stderr)),
         }
     }
+    if let Some(gc) = &mut record.gc {
+        gc.exited = true;
+    }
     record.stdout = Some(stdout);
     Ok(Output { record })
 }
+
+message_error!(CreateExited);
 
 /// The `destroy` of `plan` that needs the `stdout` of its own `create`.
 fn render_own_destroy(plan: &Plan, argv: &[String], stdout: &str) -> Result<Vec<String>> {
@@ -357,12 +382,22 @@ fn render_own_destroy(plan: &Plan, argv: &[String], stdout: &str) -> Result<Vec<
 pub(crate) fn after_failure(plan: &Plan, error: &anyhow::Error) -> Option<Record> {
     let argv = plan.record.destroy_unresolved.as_ref()?;
     let mut record = plan.record.clone();
-    record.create_failed = true;
     if error.is::<NotStarted>() {
+        record.create_failed = true;
+        return Some(record);
+    }
+    // A failed program cannot supply an id. A normal exit still proves it has finished;
+    // a signal or wait error leaves the intent requiring confirmation by the provider.
+    if let Some(gc) = &mut record.gc {
+        if !error.is::<CreateExited>() {
+            error.downcast_ref::<Failed>()?.status.code()?;
+        }
+        gc.exited = true;
         return Some(record);
     }
     // Any other error is not about a command that failed: it could not be waited for, or it
     // succeeded with output that is no use.
+    record.create_failed = true;
     let failed = error.downcast_ref::<Failed>()?;
     // Killed by a signal: what it printed may be cut short. It may have made something and not have
     // come to its id, and the start of an id can be the id of something else.
@@ -861,6 +896,7 @@ mod tests {
             destroy: None,
             destroy_unresolved: None,
             create_failed: false,
+            gc: None,
         };
         export("net", &empty, &mut vars);
         let dir = tempfile::tempdir().unwrap();
@@ -1019,6 +1055,7 @@ mod tests {
             destroy: Some(strings(&["docker", "version"])),
             destroy_unresolved: None,
             create_failed: false,
+            gc: None,
         };
         let err = format!("{:#}", destroy(&record, &gone).unwrap_err());
         assert!(err.contains("does not exist"), "{err}");
@@ -1243,6 +1280,7 @@ mod tests {
             destroy: Some(cat(&out)),
             destroy_unresolved: None,
             create_failed: false,
+            gc: None,
         };
         // The worktree is gone: any existing directory will do.
         let elsewhere = tempfile::tempdir().unwrap();
@@ -1266,6 +1304,7 @@ mod tests {
             destroy: None,
             destroy_unresolved: None,
             create_failed: false,
+            gc: None,
         };
         assert!(!destroy(&nothing, dir.path()).unwrap());
 
@@ -1291,6 +1330,7 @@ mod tests {
             destroy: Some(strings(&["docker", "rm", "-f", "-v", "abc"])),
             destroy_unresolved: None,
             create_failed: false,
+            gc: None,
         };
         let json = serde_json::to_value(&record).unwrap();
         assert!(json.get("destroy_unresolved").is_none(), "{json}");

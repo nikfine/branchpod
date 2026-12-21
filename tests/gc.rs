@@ -45,6 +45,142 @@ destroy = ["git", "--version"]
     home.join("pods").join(doc["pod"]["id"].as_str().unwrap())
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn service_gc_reports_separately_and_never_kills_a_reused_group() {
+    use std::os::unix::process::CommandExt;
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("occupied");
+    let home = tmp.path().join("home");
+    let pod = gone(&home, &root);
+    fs::rename(root.with_extension("old"), &root).unwrap();
+    let id = pod.file_name().unwrap().to_str().unwrap();
+    let path = pod.join("ledger.jsonl");
+    let mut text = fs::read_to_string(&path).unwrap();
+    // The test process has reused the supervisor pid. A prior boot is
+    // sufficient to retire a service, but a missing boot is not.
+    let sup = json!({"endpoint":"unused", "process":{"pid":std::process::id(), "start":u64::MAX}});
+    let mut child = Command::new("sleep")
+        .arg("30")
+        .process_group(0)
+        .spawn()
+        .unwrap();
+    let mut data =
+        json!({"run":["sleep"], "cwd":root, "process":{"pid":child.id(), "start":u64::MAX}});
+    let mut add = |kind, name, data: Value| {
+        let entry = json!({"v":1,"ts_ms":0,"op":"created","kind":kind,"name":name,"data":data});
+        text.push_str(&format!("{entry}\n"));
+    };
+    add("supervisor", "supervisor", sup);
+    add("service", "unknown", data.clone());
+    data["boot"] = json!("previous-boot");
+    add("service", "old", data.clone());
+    #[cfg(target_os = "linux")]
+    {
+        data["boot"] = json!(
+            fs::read_to_string("/proc/sys/kernel/random/boot_id")
+                .unwrap()
+                .trim()
+        );
+        add("service", "foreign", data);
+    }
+    fs::write(&path, text).unwrap();
+    let lock = lock_pod(&home, &pod);
+    assert_eq!(
+        bp(&home, &["gc"], 0)["service_gc"],
+        json!([{"id":id,"outcome":"busy"}])
+    );
+    drop(lock);
+    let doc = bp(&home, &["gc"], 3);
+    assert_eq!(doc["pods"], json!([]));
+    let results = &doc["service_gc"];
+    assert_eq!(results[0]["outcome"], "left");
+    assert_eq!(
+        results[1],
+        json!({"id":id,"name":"old","outcome":"destroyed"})
+    );
+    #[cfg(target_os = "linux")]
+    assert_eq!(results[2]["outcome"], "left");
+    let after = fs::read(&path).unwrap();
+    bp(&home, &["gc"], 3);
+    assert_eq!(fs::read(&path).unwrap(), after);
+    assert!(child.try_wait().unwrap().is_none());
+    child.kill().unwrap();
+    child.wait().unwrap();
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_failed_service_append_preserves_earlier_results_and_stops_this_ledger() {
+    use std::os::unix::process::CommandExt;
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("occupied");
+    let home = tmp.path().join("home");
+    let pod = gone(&home, &root);
+    fs::rename(root.with_extension("old"), &root).unwrap();
+    let path = pod.join("ledger.jsonl");
+    let mut text = fs::read_to_string(&path).unwrap();
+    let process = json!({"pid":std::process::id(), "start":u64::MAX});
+    let mut add = |kind, name, data: Value| {
+        let entry = json!({"v":1,"ts_ms":0,"op":"created","kind":kind,"name":name,"data":data});
+        text.push_str(&format!("{entry}\n"));
+    };
+    add(
+        "supervisor",
+        "supervisor",
+        json!({"endpoint":"unused","process":process}),
+    );
+    for name in ["first", "second", "third"] {
+        let arg = if name == "second" {
+            "x".repeat(4096)
+        } else {
+            String::new()
+        };
+        add(
+            "service",
+            name,
+            json!({"run":["test",arg],"cwd":"/","process":process,"boot":"previous-boot"}),
+        );
+    }
+    fs::write(&path, &text).unwrap();
+    // Enough room for the first plan, but only part of the second. Limit
+    // only this child; SIGXFSZ ignored turns the short write into EFBIG.
+    let limit = text.len() as libc::rlim_t + 1024;
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_branchpod"));
+    cmd.env("BRANCHPOD_HOME", &home).args(["gc", "--json"]);
+    // SAFETY: only signal disposition and rlimit syscalls before exec.
+    unsafe {
+        cmd.pre_exec(move || {
+            let size = libc::rlimit {
+                rlim_cur: limit,
+                rlim_max: limit,
+            };
+            if libc::signal(libc::SIGXFSZ, libc::SIG_IGN) == libc::SIG_ERR
+                || libc::setrlimit(libc::RLIMIT_FSIZE, &size) != 0
+            {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let out = cmd.output().unwrap();
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    let doc: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let results = doc["service_gc"].as_array().unwrap();
+    assert_eq!(results.len(), 2);
+    assert_eq!(results[0]["name"], "first");
+    assert_eq!(results[0]["outcome"], "destroyed");
+    assert_eq!(results[1]["name"], "second");
+    assert_eq!(results[1]["outcome"], "failed");
+    assert!(results[1]["error"].is_object());
+    let retry = bp(&home, &["gc"], 0);
+    let results = retry["service_gc"].as_array().unwrap();
+    assert_eq!(results.len(), 2);
+    assert_eq!(results[0]["name"], "second");
+    assert_eq!(results[1]["name"], "third");
+    assert_eq!(bp(&home, &["gc"], 0), json!({"schema":1,"pods":[]}));
+}
+
 #[test]
 fn sweeps_only_missing_pod_directories_and_retries_busy_owners() {
     let tmp = tempfile::tempdir().unwrap();
@@ -412,3 +548,7 @@ fn root_inspection_errors_are_reported_only_after_taking_the_lock() {
     assert_eq!(bp(&home, &["gc"], 1)["pods"][0]["outcome"], "failed");
     assert!(pod.join("pod.json").exists());
 }
+
+#[cfg(unix)]
+#[path = "gc/labels.rs"]
+mod labels;

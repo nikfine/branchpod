@@ -132,6 +132,17 @@ pub(crate) fn references(input: &str, name: &str) -> bool {
     names(input).any(|n| n == name)
 }
 
+/// An unfiltered reference, optionally requiring it to occupy the entire argument.
+pub(crate) fn plain_reference(input: &str, variable: &str, whole: bool) -> bool {
+    let mut pieces = Pieces::new(input);
+    let matches = |piece| matches!(piece, Ok(Piece::Var { name, filters, .. }) if name == variable && filters.is_empty());
+    if whole {
+        pieces.next().is_some_and(matches) && pieces.next().is_none()
+    } else {
+        pieces.any(matches)
+    }
+}
+
 /// Appended to errors about text that is probably another tool's template.
 const ESCAPE_HINT: &str = " (write `{{{{` for a literal `{{`)";
 

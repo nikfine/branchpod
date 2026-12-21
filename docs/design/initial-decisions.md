@@ -67,7 +67,9 @@ Rules:
   groups (pid + start time against pid reuse), unused registry ports, and user-defined `gc` queries
   (labels).
 - **Labels everywhere** (`bp.pod=<id>`) on containers, volumes, networks, sync sessions — `gc` finds
-  leftovers without the ledger.
+  leftovers without individual resource ids in the ledger, **not** without a trusted command plan.
+  Also require `bp.command=<name>` and `bp.attempt=<random>`: two hosts or homes can share the
+  same path-derived pod id, command name and resource provider.
 
 ## Teardown (`bp down`)
 
@@ -111,7 +113,7 @@ Rules:
   there is no way to forget it. For the command `down` says so, and advises a worktree at another path instead of
   another `down`.
 
-### Collecting missing worktrees (`bp gc`)
+### Garbage collection (`bp gc`)
 
 - Scan one home, not a repository. Only the recorded root being absent counts, not a missing `.git` or
   mark. Check the directory name against the recorded id and the id computed from the absolute recorded
@@ -124,6 +126,17 @@ Rules:
   The lock excludes other `bp` writers, not external recreation of the path. So no file, link, trash or
   mark inside the missing root is touched, even if it comes back. Always run recorded `destroy` in the
   `bp` home; what those commands do with their recorded arguments is up to the configuration.
+- Linux and macOS also check services of existing pods under the pod lock. Recheck metadata and the
+  original worktree mark; skip unfinished teardown. Require proof the recorded supervisor exited
+  (pid and start token), never just a failed connection. Apply the strict receipt checks below even
+  to committed identities. A leaderless process group without a verified scope is not a target.
+  When a service is known gone, write a fresh `Intent` with only its plan, not a process, boot,
+  scope or receipt. This leaves it pending (and health degraded) even if `up` starts a new supervisor
+  and is interrupted before starting the service. Further sweeps skip that plan. `Destroyed` remains
+  a teardown result: `up` must not resume a partially torn-down pod even if `down` could not write
+  its unfinished flag. On a ledger write error, report the failed service and earlier results, then
+  stop processing that ledger until the next run.
+  Windows Job Objects already cover supervisor exit. Report the separate pass in `service_gc`.
 - After recorded teardown, sweep the port registry. A registration is orphaned only when the entire
   `pods/<id>` entry is missing under an accessible, unlinked `pods` directory. Even an empty pod
   directory counts as present. Neither a missing ledger entry nor an idle socket proves absence.
@@ -132,7 +145,34 @@ Rules:
   `(port, pod, name)` triples. The sweep never repairs a damaged registry or rewrites a linked or
   incompatible one. This does not change teardown of recorded port resources.
 - Skip busy pods successfully. Collect independent failures: `1` if any check, start or registry sweep failed,
-  otherwise `3` for leftovers, `0` otherwise. No search outside the ledger for processes or labelled resources yet.
+  otherwise `3` for leftovers, `0` otherwise.
+
+#### Command label queries
+
+- Opt in with `[[command]].gc`. Record the rendered query and `destroy` with one separate id slot
+  in the intent before `create`. Bind the plan to the pod id, command name and 128 OS-random bits
+  (`gc.attempt`) required in both `create` and the query. Never regenerate them during recovery.
+  Global collection cannot safely pick a project or read a fresh config. Existing records without
+  a plan get no query. This is not a sweep after a successful `down`.
+- Entries carrying this plan use ledger v2, starting with the intent. A v1 client must refuse the
+  ledger rather than ignore pending ids and finish a partial teardown. Other entries still use v1.
+- An interrupted `up` can leave a running creator. Unless its ordinary exit was recorded, require a
+  provider completion row for this attempt even for a nonempty answer. The provider must establish
+  completion before taking the snapshot. No grace period or observation of a missing resource can
+  close the race. A failed spawn is distinct: no query or destroy is needed.
+- At the ordinary command step of missing-root teardown, query once from the home. Validate the entire
+  [TSV result](../config.md#command-label-queries) against all three labels before any
+  deletion for this command. The trusted provider assigns and reads the real labels, returns full,
+  immutable, non-reusable ids and deletes by exact id. `bp` cannot verify these properties by inspecting
+  tool-specific arguments. Saved argv do not freeze the executable, environment or provider account.
+- Take the union with ids still pending, initially the verified single id from a successful `create`.
+  Never treat a failed program's stdout as an id for these commands. Checkpoint pending ids with `Moved`
+  before deleting and after each success. Stop the batch on failure; retry the query, not completed ids
+  from the original `create`. An interruption before a checkpoint can repeat a call, so deletion must be
+  idempotent. One command still gives one teardown step, not a second pass or a new JSON result type.
+- Explicit `down` never queries. After a successful create it uses the usual recorded `destroy`. If
+  creation may have run without a reliable id, or label collection has begun, retain the plan and report
+  `left` instead of assuming there is nothing to undo. A program that never started made nothing.
 
 ### Files that are in use
 
@@ -261,7 +301,7 @@ One supervisor process per worktree, no global daemon; control over a local sock
   was set, no signal would come. Failure of any of these steps fails the start.
   - Only the direct child gets the signal. `fork` clears the setting; a privileged `exec` or a change of
     credentials can clear it too. The service itself can change it. Even in a scope, descendants may
-    survive until `down`, `gc` of a missing worktree or a restart by `up`.
+    survive until `down`, `gc` or a restart by `up`.
   - **One optional user scope per start.** On cgroup v2 use the local systemd user manager directly
     (`StartTransientUnit`, `PIDFDs`), through dynamically loaded `libsystemd.so.0`. No systemd build or
     runtime requirement. This replaces the planned `systemd-run --user --scope` wrapper: it would make
@@ -306,8 +346,8 @@ One supervisor process per worktree, no global daemon; control over a local sock
     each signal, including escalation. These checks and `killpg` are not atomic. If the group exists but
     ownership cannot be proved (including a missing leader), leave it and the receipt for a retry rather
     than signal by number alone. This narrower rule does not change stops by committed identity above.
-    `gc` for a missing worktree uses the same teardown. Finding orphaned groups independently of
-    a missing worktree is separate (#21).
+    `gc` for a missing worktree uses the same teardown. For an existing worktree it always uses the
+    narrower rule, including for services with a committed identity.
 - Known limitation: while a supervisor runs, Windows keeps the `bp` executable in use, so replacing it
   in place (an upgrade) may fail until the pods with services are down.
 
@@ -485,7 +525,7 @@ a short secret gives it away. What is in `saved` already stays there: it is the 
   become part of it. Nor may it contain a NUL (UTF-16 output), which no process can be given. Both hold for
   the values it uses before filters too, since `json` would turn these characters into escapes. Output that
   no `destroy` depends on is kept whole.
-- **A `create` that fails** may have made something. Where `destroy` needs its output, what
+- **A `create` that fails** may have made something. Without a label query, where `destroy` needs its output, what
   it printed decides, and the ledger records that with the failure:
   - a single line that would do after a success: `destroy` is rendered with it. `docker run -d` prints the id of a
     container that it could not start. The output is recorded only as a part of `destroy`. The line may also be an error

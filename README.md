@@ -38,7 +38,7 @@ service = [{ name = "web", run = ["your-dev-server", "--port", "{{port.web}}"] }
 - `branchpod logs web ../feature` prints the output of a service.
 - `branchpod down ../feature` removes everything that was created.
 - [`branchpod gc`](docs/commands.md#garbage-collection) tears down pods whose worktree directory is gone
-  and releases orphaned port registrations across all projects in the same branchpod home.
+  and collects orphaned services (Linux and macOS) and port registrations across the same branchpod home.
 
 ## Coding agents
 

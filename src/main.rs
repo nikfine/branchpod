@@ -105,9 +105,10 @@ enum Cmd {
         #[arg(long)]
         json: bool,
     },
-    /// Tear down pods whose worktree directory is gone and release orphaned port registrations.
+    /// Tear down pods with missing worktrees and collect orphaned services and ports.
     ///
-    /// Scans all projects in this home. Skips busy pods. Exits with 1 if a check, teardown start
+    /// Scans all projects in this home. Only Linux and macOS check services of existing pods.
+    /// Skips busy pods. Exits with 1 if a check, teardown start
     /// or registry sweep failed, otherwise 3 if anything is left behind, 0 on success.
     Gc {
         /// Print one JSON document at the end; the text goes to stderr.
