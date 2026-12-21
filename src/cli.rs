@@ -14,7 +14,7 @@ use crate::logs::read;
 use crate::proc::{self, ProcId};
 use crate::report::{Failure, Pod, Resource, SCHEMA, Undone};
 use crate::runlog;
-pub use crate::runlog::logged;
+pub use crate::runlog::{exit_exec, logged};
 use crate::{config, console, down, fsutil, gc, pod, services, status, supervisor, up, worktree};
 
 /// Exit code of `bp down` when resources are left behind. 1 means teardown could not run at all;
@@ -354,6 +354,7 @@ pub fn exec(path: Option<&OsStr>, argv: &[String]) -> Result<i32> {
     let store = pod::Store::open()?;
     let wt = exec_worktree(&store, path)?;
     let id = pod::pod_id(&wt.root);
+    runlog::pod(&id);
     let lock = store.lock_pod(&id, "exec", |holder| match holder {
         Some(h) => notice(format_args!("pod {id} is busy: waiting for {h}")),
         None => notice(format_args!("pod {id} is busy: waiting")),

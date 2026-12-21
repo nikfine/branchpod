@@ -188,6 +188,32 @@ fn child_status_and_streams_and_no_holder_left() {
             .unwrap(),
         513,
     );
+    let mut exits = Vec::new();
+    for item in fs::read_dir(root.join("home/runs")).unwrap() {
+        let path = item.unwrap().path();
+        if path.extension().is_none_or(|ext| ext != "jsonl") {
+            continue;
+        }
+        let text = fs::read_to_string(&path).unwrap();
+        assert!(!text.contains("two words"));
+        let rows: Vec<serde_json::Value> = text
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        if rows[1]["argv"][0] == "exec" {
+            assert_eq!(
+                rows[0]["run_id"],
+                path.file_stem().unwrap().to_str().unwrap()
+            );
+            assert!(rows[2]["pod"].is_string());
+            exits.push(rows.last().unwrap()["exit"].as_i64().unwrap());
+        }
+    }
+    exits.sort_unstable();
+    #[cfg(unix)]
+    assert_eq!(exits, [1, 42, 143]);
+    #[cfg(windows)]
+    assert_eq!(exits, [1, 513]);
     assert!(
         !fs::read_dir(root.join("home/locks")).unwrap().any(|e| e
             .unwrap()

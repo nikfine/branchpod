@@ -20,11 +20,11 @@ struct Run {
     id: String,
     file: File,
     broken: bool,
+    started: Instant,
 }
 
 /// One user command, after parsing. Logging must never change its exit status or streams.
 pub fn logged(dispatch: impl FnOnce() -> ExitCode) -> ExitCode {
-    let start = Instant::now();
     if let Ok(store) = Store::open()
         && let Ok(mut run) = Run::start(store.home())
     {
@@ -33,18 +33,27 @@ pub fn logged(dispatch: impl FnOnce() -> ExitCode) -> ExitCode {
             .map(|s| s.to_string_lossy().into_owned())
             .collect();
         run.write(json!({"argv": argv, "ts_ms": now_ms()}));
+        // Rotate before status can point at an incident, not after printing its path.
+        let _ = sweep(&run.dir);
         CURRENT.set(Some(run));
     }
     let code = dispatch();
-    if let Some(mut run) = CURRENT.take() {
-        // ExitCode has equality but no portable numeric accessor.
-        let exit = (0..=u8::MAX).find(|&n| ExitCode::from(n) == code);
-        run.write(json!({"exit": exit, "elapsed_ms": start.elapsed().as_millis()}));
-        let dir = run.dir.clone();
-        drop(run);
-        let _ = sweep(&dir);
-    }
+    // ExitCode has equality but no portable numeric accessor.
+    let exit = (0..=u8::MAX).find(|&n| ExitCode::from(n) == code);
+    finish(exit.map(i32::from));
     code
+}
+
+/// The child status is a full i32 on Windows. process::exit does not unwind `logged`.
+pub fn exit_exec(code: i32) -> ! {
+    finish(Some(code));
+    std::process::exit(code)
+}
+
+fn finish(exit: Option<i32>) {
+    if let Some(mut run) = CURRENT.take() {
+        run.write(json!({"exit": exit, "elapsed_ms": run.started.elapsed().as_millis()}));
+    }
 }
 
 fn emit(value: Value) {
@@ -119,26 +128,20 @@ fn check_dir(path: &Path, private: bool) -> io::Result<()> {
 
 #[cfg(unix)]
 fn create(path: &Path) -> io::Result<File> {
-    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
-    let file = OpenOptions::new()
+    use std::os::unix::fs::OpenOptionsExt;
+    OpenOptions::new()
         .create_new(true)
         .read(true)
         .write(true)
         .mode(0o600)
-        .open(path)?;
-    if file.metadata()?.mode() & 0o077 != 0 {
-        return Err(io::ErrorKind::PermissionDenied.into());
-    }
-    Ok(file)
+        .open(path)
 }
 
 #[cfg(windows)]
 fn create(path: &Path) -> io::Result<File> {
     use std::os::windows::{ffi::OsStrExt, io::FromRawHandle};
-    use std::ptr::null_mut;
     use windows_sys::Win32::Foundation::{GENERIC_READ, GENERIC_WRITE, INVALID_HANDLE_VALUE};
     use windows_sys::Win32::Storage::FileSystem::*;
-    use windows_sys::Win32::System::SystemServices::FILE_PERSISTENT_ACLS;
     let security = crate::control::Security::current_user_only()?;
     let path: Vec<_> = path.as_os_str().encode_wide().chain(Some(0)).collect();
     // SAFETY: terminated path, descriptor alive for the call. CREATE_NEW never opens a link.
@@ -157,13 +160,27 @@ fn create(path: &Path) -> io::Result<File> {
         return Err(io::Error::last_os_error());
     }
     // SAFETY: sole owner of the newly created handle.
-    let file = unsafe { File::from_raw_handle(handle) };
+    Ok(unsafe { File::from_raw_handle(handle) })
+}
+
+#[cfg(windows)]
+fn check_volume(dir: &Path) -> io::Result<()> {
+    use std::os::windows::{fs::OpenOptionsExt, io::AsRawHandle};
+    use std::ptr::null_mut;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_FLAG_BACKUP_SEMANTICS, GetVolumeInformationByHandleW,
+    };
+    use windows_sys::Win32::System::SystemServices::FILE_PERSISTENT_ACLS;
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+        .open(dir)?;
     // FAT, for example, can accept a security descriptor without enforcing it.
     let mut flags = 0;
     // SAFETY: the file is alive, flags writable, unused outputs null.
     let ok = unsafe {
         GetVolumeInformationByHandleW(
-            handle,
+            file.as_raw_handle(),
             null_mut(),
             0,
             null_mut(),
@@ -175,6 +192,33 @@ fn create(path: &Path) -> io::Result<File> {
     };
     if ok == 0 || flags & FILE_PERSISTENT_ACLS == 0 {
         return Err(io::ErrorKind::PermissionDenied.into());
+    }
+    Ok(())
+}
+
+// A failed initialization cannot leave a valid ownership header for a later sweep.
+// Only unlink our own new file, never a collision or a replacement at the same path.
+fn initialize(path: &Path, init: impl FnOnce(&mut File) -> io::Result<()>) -> io::Result<File> {
+    let mut file = create(path)?;
+    #[cfg(unix)]
+    let permissions = file.metadata().and_then(|meta| {
+        use std::os::unix::fs::MetadataExt;
+        if meta.mode() & 0o077 != 0 {
+            Err(io::ErrorKind::PermissionDenied.into())
+        } else {
+            Ok(())
+        }
+    });
+    #[cfg(windows)]
+    let permissions = Ok(());
+    let result = permissions.and_then(|()| init(&mut file));
+    if let Err(error) = result {
+        if let Ok(identity) = fsutil::file_identity(&file)
+            && fsutil::identity(path).is_ok_and(|at_path| at_path == identity)
+        {
+            let _ = fs::remove_file(path);
+        }
+        return Err(error);
     }
     Ok(file)
 }
@@ -193,18 +237,22 @@ impl Run {
             return Err(e);
         }
         check_dir(&dir, true)?;
+        #[cfg(windows)]
+        check_volume(&dir)?;
         let mut bytes = [0; 16];
         getrandom::fill(&mut bytes).map_err(|_| io::ErrorKind::Other)?;
         let id = format!("{:032x}", u128::from_le_bytes(bytes));
-        let mut file = create(&dir.join(format!("{id}.jsonl")))?;
-        // No ownership header before the lock: even a concurrent sweep cannot remove this file.
-        file.try_lock()?;
-        file.write_all(header(&id).as_bytes())?;
+        let file = initialize(&dir.join(format!("{id}.jsonl")), |file| {
+            // No ownership header before the lock: a concurrent sweep cannot remove it.
+            file.try_lock()?;
+            file.write_all(header(&id).as_bytes())
+        })?;
         Ok(Self {
             dir,
             id,
             file,
             broken: false,
+            started: Instant::now(),
         })
     }
 
@@ -239,10 +287,9 @@ pub(crate) fn outcome(pod: &str, failed: bool) {
             Err(_) => return,
         }
         let tmp = run.dir.join(format!("{}.tmp", run.id));
-        if let Ok(mut file) = create(&tmp) {
-            let result = file.write_all(header(&run.id).as_bytes());
+        if let Ok(file) = initialize(&tmp, |f| f.write_all(header(&run.id).as_bytes())) {
             drop(file);
-            if result.is_err() || fs::rename(&tmp, dst).is_err() {
+            if fs::rename(&tmp, dst).is_err() {
                 let _ = fs::remove_file(tmp);
             }
         }
@@ -274,7 +321,8 @@ pub(crate) fn incident(pod: &str) -> Option<PathBuf> {
         let dir = &run.as_ref()?.dir;
         let id = previous(&marker(dir, pod)?).ok()?;
         let path = dir.join(format!("{id}.jsonl"));
-        owned(&path, &id, Access::Read).ok()?;
+        let reader = owned(&path, &id, Access::Read).ok()?;
+        let _ = reader.unlock();
         Some(path)
     })
 }
@@ -368,6 +416,8 @@ fn rotate(dir: &Path, now: SystemTime, budget: u64) -> io::Result<()> {
         if age >= minimum && (age >= maximum || *total > budget) {
             let _ = fs::remove_file(path);
         }
+        // Release even if another thread forked and its child has not reached exec yet.
+        let _ = file.unlock();
     }
     Ok(())
 }
@@ -394,6 +444,28 @@ mod tests {
     }
 
     #[test]
+    fn failed_initialization_only_removes_its_own_file() {
+        let home = tempfile::tempdir().unwrap();
+        let path = home.path().join("run.jsonl");
+        let partial = |file: &mut File| {
+            file.write_all(b"partial")?;
+            Err(io::ErrorKind::WriteZero.into())
+        };
+        assert!(initialize(&path, partial).is_err());
+        assert!(!path.exists());
+        assert!(
+            initialize(&path, |_| {
+                fs::rename(&path, home.path().join("moved"))?;
+                fs::write(&path, "replacement")?;
+                Err(io::ErrorKind::Other.into())
+            })
+            .is_err()
+        );
+        assert!(initialize(&path, partial).is_err());
+        assert_eq!(fs::read_to_string(path).unwrap(), "replacement");
+    }
+
+    #[test]
     fn rotation_protects_active_unknown_and_recent_incidents() {
         let home = tempfile::tempdir().unwrap();
         let run = || Run::start(home.path()).unwrap();
@@ -406,14 +478,17 @@ mod tests {
         let mut ok = run();
         ok.write(json!({"exit":0}));
         let success = path(&ok);
+        ok.file.unlock().unwrap();
         drop(ok);
         let mut failed = run();
         failed.write(json!({"exit":1}));
         let failure = path(&failed);
+        failed.file.unlock().unwrap();
         drop(failed);
         let mut crash = run();
         crash.file.write_all(b"{\"exit\":0}").unwrap(); // no newline
         let torn = path(&crash);
+        crash.file.unlock().unwrap();
         drop(crash);
         let now = SystemTime::now();
         rotate(dir, now, 0).unwrap();
@@ -434,11 +509,13 @@ mod tests {
         let failed = CURRENT.take().unwrap();
         let log = path(&failed);
         let id = failed.id.clone();
+        failed.file.unlock().unwrap();
         drop(failed);
         CURRENT.set(Some(Run::start(home.path()).unwrap()));
         let reader = owned(&log, &id, Access::Read).unwrap();
         assert_eq!(incident("pod").as_ref(), Some(&log));
         assert!(owned(&log, &id, Access::Rotate).is_err());
+        reader.unlock().unwrap();
         drop(reader);
         assert!(owned(&log, &id, Access::Rotate).is_ok());
         drop(CURRENT.take());

@@ -1049,3 +1049,32 @@ fn parallel_invocations_have_separate_run_files() {
     }
     assert_eq!(count, 6);
 }
+
+#[test]
+fn status_does_not_advertise_a_run_it_rotates_away() {
+    let fail = script("exit 3", "exit 3");
+    let s = Setup::new(Some(&format!(
+        "[[command]]\nname = 'app'\ncreate = {fail}\n"
+    )));
+    assert_eq!(s.json("up").0, 1);
+    let status = || s.run(&["status".as_ref(), s.worktree.as_os_str()]).1;
+    let first = status();
+    let log = Path::new(
+        first
+            .lines()
+            .find_map(|line| line.strip_prefix("Last failed up/down: "))
+            .unwrap(),
+    );
+    let old = std::time::SystemTime::now() - std::time::Duration::from_secs(40 * 86400);
+    for path in [log, &s.home().join("runs/rotate.lock")] {
+        fs::OpenOptions::new()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_modified(old)
+            .unwrap();
+    }
+    let after = status();
+    assert!(!log.exists());
+    assert!(!after.contains("Last failed"), "{after}");
+}

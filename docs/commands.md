@@ -445,13 +445,14 @@ record can mean a running command, an interruption or a write failure. An incomp
 can be ignored. Help, usage errors and the internal supervisor are not logged here.
 
 **Review before sharing.** Arguments, paths and resource names can be sensitive. This first version
-records no environment, child arguments, child output, raw errors or ledger payloads. It does not
+records no environment, rendered child arguments, child output, raw errors or ledger payloads.
+The original `exec` arguments after `--` are part of the CLI arguments and **are recorded**. It does not
 trace individual steps or lock waits. Files are created with mode 0600 in a 0700 directory on Unix,
 with access for the current user and SYSTEM on Windows. Use a private state directory on a filesystem
 that enforces these permissions. Logging is best effort; a linked home or `runs/`, unsafe Unix
 permissions or a write failure can leave no log. Diagnostics never replace a command's result.
 
-Cleanup runs at most once a minute when commands finish. Successful runs keep up to 16 MiB for up
+Cleanup runs at most once a minute when commands start. Successful runs keep up to 16 MiB for up
 to seven days. Nonzero exits and interrupted runs have a separate 16 MiB budget and stay for seven
 days even over budget, at most thirty days before the next cleanup. Active writers are skipped.
 These limits do not apply to service logs or ledger history.
