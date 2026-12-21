@@ -5,6 +5,59 @@ use std::io::{self, Write};
 use std::path::Path;
 use std::time::Duration;
 
+/// A FIFO can block open itself, before the caller even gets to try_lock. Check both the
+/// name and the handle; on Unix also guard against a substitution between the two.
+pub(crate) fn open_regular(path: &Path, options: &mut fs::OpenOptions) -> io::Result<fs::File> {
+    let invalid = || {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("not a regular file: {}", path.display()),
+        )
+    };
+    match fs::symlink_metadata(path) {
+        Ok(meta) if !meta.is_file() => return Err(invalid()),
+        Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
+        _ => {}
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        options.custom_flags(windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    let file = options.open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(invalid());
+    }
+    Ok(file)
+}
+
+#[cfg(unix)]
+pub(crate) fn single_link(_: &Path, file: &fs::Metadata) -> io::Result<bool> {
+    use std::os::unix::fs::MetadataExt;
+    Ok(file.nlink() == 1)
+}
+
+#[cfg(windows)]
+pub(crate) fn single_link(path: &Path, _: &fs::Metadata) -> io::Result<bool> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle,
+    };
+
+    let file = fs::File::open(path)?;
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    // SAFETY: the open file owns the handle and info is writable for the call.
+    if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(info.nNumberOfLinks == 1)
+}
+
 /// Writes `bytes` to `dst` atomically and durably: a temporary file next to it, flushed to disk,
 /// then renamed over it; on Unix the directory is flushed as well, so the rename survives a crash.
 ///

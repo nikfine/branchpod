@@ -46,6 +46,190 @@ destroy = ["git", "--version"]
 }
 
 #[test]
+fn sweeps_only_missing_pod_directories_and_retries_busy_owners() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path();
+    let pods = home.join("pods");
+    let file = home.join("ports.json");
+    let busy = "busy-12345678";
+    let gone = "gone-12345678";
+    let partial = "partial-12345678";
+    let registry = json!({"v":1,"ports":{
+        "20000":{"pod":gone,"name":"web"},
+        "20001":{"pod":partial,"name":"web"},
+        "20002":{"pod":busy,"name":"web"},
+        "20003":{"pod":gone,"name":"api"}
+    }});
+    fs::write(&file, registry.to_string()).unwrap();
+    // Missing the entire parent is not evidence that every owner is gone.
+    assert_eq!(bp(home, &["gc"], 1)["port_gc"][0]["outcome"], "failed");
+    assert_eq!(fs::read_to_string(&file).unwrap(), registry.to_string());
+    fs::create_dir_all(pods.join(partial)).unwrap();
+    fs::create_dir_all(home.join("locks")).unwrap();
+    fs::write(home.join("locks").join(format!("{busy}.lock")), "").unwrap();
+    let lock = lock_pod(home, &pods.join(busy));
+    let doc = bp(home, &["gc"], 0);
+    assert_eq!(doc["pods"], json!([]));
+    assert_eq!(
+        doc["port_gc"],
+        json!([
+            {"id":busy,"outcome":"busy"},
+            {"id":gone,"outcome":"released","ports":[20000,20003]}
+        ])
+    );
+    drop(lock);
+    assert_eq!(
+        bp(home, &["gc"], 0)["port_gc"],
+        json!([
+            {"id":busy,"outcome":"released","ports":[20002]}
+        ])
+    );
+    assert_eq!(bp(home, &["gc"], 0), json!({"schema":1,"pods":[]}));
+    assert_eq!(
+        serde_json::from_slice::<Value>(&fs::read(file).unwrap()).unwrap(),
+        json!({"v":1,"ports":{"20001":{"pod":partial,"name":"web"}}})
+    );
+}
+
+#[test]
+fn a_broken_pod_does_not_hide_unrelated_orphans_or_lose_its_ports() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path().join("home");
+    let root = tmp.path().join("live");
+    let live = gone(&home, &root);
+    fs::rename(root.with_extension("old"), root).unwrap();
+    let broken = gone(&home, &tmp.path().join("broken"));
+    fs::write(broken.join("pod.json"), "{").unwrap();
+    let file = home.join("ports.json");
+    let mut registry = json!({"v":1,"ports":{
+        "20000":{"pod":live.file_name().unwrap().to_str().unwrap(),"name":"web"},
+        "20001":{"pod":broken.file_name().unwrap().to_str().unwrap(),"name":"web"},
+        "20002":{"pod":"gone-12345678","name":"web"}
+    }});
+    fs::write(&file, registry.to_string()).unwrap();
+    let doc = bp(&home, &["gc"], 1);
+    assert_eq!(doc["pods"].as_array().unwrap().len(), 1);
+    assert_eq!(doc["pods"][0]["outcome"], "failed");
+    assert_eq!(
+        doc["port_gc"],
+        json!([
+            {"id":"gone-12345678","outcome":"released","ports":[20002]}
+        ])
+    );
+    registry["ports"].as_object_mut().unwrap().remove("20002");
+    assert_eq!(
+        serde_json::from_slice::<Value>(&fs::read(file).unwrap()).unwrap(),
+        registry
+    );
+}
+
+const ORPHAN: &str = r#"{"v":1,"ports":{"20000":{"pod":"a-12345678","name":"web"}}}"#;
+
+#[test]
+fn a_redirected_locks_directory_cannot_lose_a_foreign_holder() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path().join("home");
+    let other = tmp.path().join("other");
+    fs::create_dir_all(home.join("pods")).unwrap();
+    fs::create_dir(&other).unwrap();
+    let holder = other.join("a-12345678.holder");
+    fs::write(&holder, "foreign").unwrap();
+    fs::write(home.join("ports.json"), ORPHAN).unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&other, home.join("locks")).unwrap();
+    #[cfg(windows)]
+    junction::create(&other, home.join("locks")).unwrap();
+    assert_eq!(bp(&home, &["gc"], 1)["port_gc"][0]["outcome"], "failed");
+    assert_eq!(fs::read_to_string(holder).unwrap(), "foreign");
+    assert!(!other.join("a-12345678.lock").exists());
+    assert_eq!(fs::read_to_string(home.join("ports.json")).unwrap(), ORPHAN);
+}
+
+#[cfg(unix)]
+#[test]
+fn lock_fifos_and_symlinks_are_rejected_without_waiting_for_a_reader() {
+    use std::process::Stdio;
+    use std::time::{Duration, Instant};
+    for path in ["ports.lock", "locks/a-12345678.lock"] {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path();
+        fs::create_dir(home.join("pods")).unwrap();
+        fs::create_dir(home.join("locks")).unwrap();
+        let file = home.join("ports.json");
+        fs::write(&file, ORPHAN).unwrap();
+        let lock = home.join(path);
+        assert!(
+            Command::new("mkfifo")
+                .arg(&lock)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let mut child = Command::new(env!("CARGO_BIN_EXE_branchpod"))
+            .env("BRANCHPOD_HOME", home)
+            .args(["gc", "--json"])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while child.try_wait().unwrap().is_none() {
+            if Instant::now() >= deadline {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!("gc blocked opening {path}");
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let out = child.wait_with_output().unwrap();
+        assert_eq!(out.status.code(), Some(1), "{out:?}");
+        assert_eq!(fs::read_to_string(&file).unwrap(), ORPHAN);
+        fs::remove_file(&lock).unwrap();
+        fs::write(home.join("target"), "").unwrap();
+        std::os::unix::fs::symlink(home.join("target"), &lock).unwrap();
+        assert_eq!(bp(home, &["gc"], 1)["port_gc"][0]["outcome"], "failed");
+        assert_eq!(fs::read_to_string(file).unwrap(), ORPHAN);
+    }
+}
+
+#[test]
+fn sweep_never_repairs_or_replaces_an_ambiguous_registry() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path();
+    fs::create_dir(home.join("pods")).unwrap();
+    let file = home.join("ports.json");
+    for data in [
+        "{",
+        r#"{"v":2,"ports":{}}"#,
+        r#"[1,{"20000":{"pod":"a-12345678","name":"web"}}]"#,
+        r#"{"v":1,"ports":{"20000":["a-12345678","web"]}}"#,
+        r#"{"v":1,"ports":{"20000":{"pod":"a-12345678","name":"web","name":"api"}}}"#,
+        r#"{"v":1,"ports":{"20000":{"pod":"../bad-12345678","name":"web"}}}"#,
+        r#"{"v":1,"ports":{"20000":{"pod":"a-12345678","name":"web","extra":1}}}"#,
+        r#"{"v":1,"ports":{"20000":{"pod":"a-12345678","name":"web"},"20000":{"pod":"b-12345678","name":"web"}}}"#,
+    ] {
+        fs::write(&file, data).unwrap();
+        let doc = bp(home, &["gc"], 1);
+        assert_eq!(doc["port_gc"][0]["outcome"], "failed");
+        assert_eq!(fs::read_to_string(&file).unwrap(), data);
+        assert!(!home.join("ports.json.corrupt").exists());
+    }
+    let data = r#"{"v":1,"ports":{"20000":{"pod":"a-12345678","name":"web"}}}"#;
+    fs::write(&file, data).unwrap();
+    fs::hard_link(&file, home.join("other")).unwrap();
+    assert_eq!(bp(home, &["gc"], 1)["port_gc"][0]["outcome"], "failed");
+    assert_eq!(fs::read_to_string(&file).unwrap(), data);
+    #[cfg(unix)]
+    {
+        fs::remove_file(&file).unwrap();
+        std::os::unix::fs::symlink(home.join("other"), &file).unwrap();
+        assert_eq!(bp(home, &["gc"], 1)["port_gc"][0]["outcome"], "failed");
+        assert!(file.is_symlink());
+        assert_eq!(fs::read_to_string(file).unwrap(), data);
+    }
+}
+
+#[test]
 fn skips_busy_and_occupied_paths_and_retries_only_what_is_left() {
     let tmp = tempfile::tempdir().unwrap();
     let base = tmp.path();

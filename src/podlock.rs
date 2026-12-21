@@ -26,7 +26,7 @@
 use std::collections::BTreeSet;
 use std::fmt;
 use std::fs::{self, File, OpenOptions, TryLockError};
-use std::io::{ErrorKind, Write};
+use std::io::{self, ErrorKind, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -34,6 +34,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 
+use crate::fsutil;
 use crate::pod::Store;
 
 const HOLDER_VERSION: u32 = 1;
@@ -79,7 +80,9 @@ impl Drop for PodLock {
     fn drop(&mut self) {
         // Still locked here (fields are dropped after this body), so this never removes the record
         // of the next holder.
-        let _ = fs::remove_file(&self.holder);
+        if check_locks(&self.holder).is_ok() {
+            let _ = fs::remove_file(&self.holder);
+        }
     }
 }
 
@@ -151,7 +154,7 @@ impl Store {
                 return Err(e).with_context(|| format!("cannot lock {}", path.display()));
             }
         }
-        Ok(self.record_holder(id, command, file, claim))
+        self.record_holder(id, command, file, claim)
     }
 
     /// Takes the lock of pod `id` only if it is free right now (for `gc`, which skips busy pods).
@@ -161,7 +164,7 @@ impl Store {
         let claim = Claim::new(&path)?;
         let file = open(&path)?;
         match file.try_lock() {
-            Ok(()) => Ok(Some(self.record_holder(id, command, file, claim))),
+            Ok(()) => self.record_holder(id, command, file, claim).map(Some),
             Err(TryLockError::WouldBlock) => Ok(None),
             Err(TryLockError::Error(e)) => {
                 Err(e).with_context(|| format!("cannot lock {}", path.display()))
@@ -173,7 +176,7 @@ impl Store {
     /// leaves no trace: a held lock is not touched, and a free one is taken for a moment only,
     /// without becoming its recorded holder. When it cannot tell, the lock counts as held.
     pub(crate) fn is_pod_locked(&self, id: &str) -> bool {
-        match File::open(self.lock_path(id)) {
+        match read_lock_file(&self.lock_path(id)) {
             Ok(file) => file.try_lock_shared().is_err(),
             Err(e) => e.kind() != ErrorKind::NotFound,
         }
@@ -181,13 +184,16 @@ impl Store {
 
     /// The recorded holder of pod `id`'s lock, if any. Unreadable or damaged records count as none.
     pub(crate) fn holder(&self, id: &str) -> Option<Holder> {
-        let bytes = fs::read(self.holder_path(id)).ok()?;
-        serde_json::from_slice(&bytes).ok()
+        let file = read_lock_file(&self.holder_path(id)).ok()?;
+        serde_json::from_reader(io::BufReader::new(file)).ok()
     }
 
-    fn record_holder(&self, id: &str, command: &str, file: File, claim: Claim) -> PodLock {
+    fn record_holder(&self, id: &str, command: &str, file: File, claim: Claim) -> Result<PodLock> {
+        let holder = self.holder_path(id);
+        // The directory may have changed while we waited for the lock.
+        check_locks(&holder)?;
         let lock = PodLock {
-            holder: self.holder_path(id),
+            holder,
             _file: file,
             _claim: claim,
         };
@@ -215,19 +221,33 @@ impl Store {
                 lock.holder.display()
             );
         }
-        lock
+        Ok(lock)
     }
+}
+
+// Check only locks/ itself: the configured home may be reached through a link.
+fn check_locks(path: &Path) -> io::Result<()> {
+    let dir = path.parent().expect("lock files have a parent");
+    if !fs::symlink_metadata(dir)?.is_dir() {
+        return Err(io::Error::new(
+            ErrorKind::InvalidData,
+            format!("not a lock directory: {}", dir.display()),
+        ));
+    }
+    Ok(())
+}
+
+fn read_lock_file(path: &Path) -> io::Result<File> {
+    check_locks(path)?;
+    fsutil::open_regular(path, OpenOptions::new().read(true))
 }
 
 fn open(path: &Path) -> Result<File> {
     if let Some(dir) = path.parent() {
         fs::create_dir_all(dir).with_context(|| format!("cannot create {}", dir.display()))?;
     }
-    OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .write(true)
-        .open(path)
+    check_locks(path)?;
+    fsutil::open_regular(path, OpenOptions::new().create(true).write(true))
         .with_context(|| format!("cannot open {}", path.display()))
 }
 
@@ -267,6 +287,29 @@ mod tests {
             assert!(Instant::now() < deadline, "lock of {id} was never released");
             std::thread::sleep(Duration::from_millis(20));
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn linked_home_is_allowed_but_a_redirected_locks_directory_is_not() {
+        use std::os::unix::fs::symlink;
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        let alias = tmp.path().join("alias");
+        fs::create_dir(&home).unwrap();
+        symlink(&home, &alias).unwrap();
+        let store = Store::at(alias);
+        let lock = store.lock_pod(POD, "up", |_| panic!()).unwrap();
+        assert_eq!(store.holder(POD).unwrap().command, "up");
+        let dir = home.join("locks");
+        let moved = home.join("moved");
+        fs::rename(&dir, &moved).unwrap();
+        symlink(&moved, &dir).unwrap();
+        assert!(store.holder(POD).is_none());
+        drop(lock);
+        assert!(store.holder_path(POD).exists());
+        assert!(store.is_pod_locked(POD));
+        assert!(store.lock_pod(POD, "up", |_| panic!()).is_err());
     }
 
     #[test]

@@ -47,6 +47,99 @@ struct RegistryFile {
     ports: BTreeMap<u16, Owner>,
 }
 
+// A registry owner supplies both a path component and a lock name. Accept only the
+// shape produced by pod_id, even if a different spelling would work on this host.
+fn valid_id(id: &str) -> bool {
+    id.rsplit_once('-').is_some_and(|(slug, hash)| {
+        slug.len() <= 24
+            && slug.split('-').all(|part| {
+                !part.is_empty()
+                    && part
+                        .bytes()
+                        .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit())
+            })
+            && hash.len() == 8
+            && hash
+                .bytes()
+                .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
+    })
+}
+
+// Derived struct deserializers also accept positional arrays. Require an object without
+// going through serde_json::Value, which would lose duplicate keys before validation.
+struct Object<T>(T);
+
+impl<'de, T: Deserialize<'de>> Deserialize<'de> for Object<T> {
+    fn deserialize<D: serde::Deserializer<'de>>(de: D) -> Result<Self, D::Error> {
+        struct Fields<T>(std::marker::PhantomData<T>);
+        impl<'de, T: Deserialize<'de>> serde::de::Visitor<'de> for Fields<T> {
+            type Value = Object<T>;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("a JSON object")
+            }
+
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                map: A,
+            ) -> Result<Self::Value, A::Error> {
+                T::deserialize(serde::de::value::MapAccessDeserializer::new(map)).map(Object)
+            }
+        }
+        de.deserialize_map(Fields(std::marker::PhantomData))
+    }
+}
+
+// A plain BTreeMap silently keeps the last of two registrations for the same port.
+// A sweep must not discard either entry, or fields from a different format.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SweepFile {
+    v: u32,
+    #[serde(deserialize_with = "sweep_ports")]
+    ports: BTreeMap<u16, Owner>,
+}
+
+fn sweep_ports<'de, D: serde::Deserializer<'de>>(de: D) -> Result<BTreeMap<u16, Owner>, D::Error> {
+    use serde::de::{Error, MapAccess, Visitor};
+    struct Ports;
+    impl<'de> Visitor<'de> for Ports {
+        type Value = BTreeMap<u16, Owner>;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+            f.write_str("unique port registrations")
+        }
+
+        fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+            #[derive(Deserialize)]
+            #[serde(deny_unknown_fields)]
+            struct Entry {
+                pod: String,
+                name: String,
+            }
+            let mut ports = BTreeMap::new();
+            let mut owners = std::collections::BTreeSet::new();
+            while let Some((port, Object(Entry { pod, name }))) =
+                map.next_entry::<u16, Object<Entry>>()?
+            {
+                if port == 0
+                    || !valid_id(&pod)
+                    || ports.contains_key(&port)
+                    || !owners.insert((pod.clone(), name.clone()))
+                {
+                    return Err(A::Error::custom(format!(
+                        "invalid or duplicate registration for {port}"
+                    )));
+                }
+                crate::config::check_name("port", &name).map_err(A::Error::custom)?;
+                ports.insert(port, Owner { pod, name });
+            }
+            Ok(ports)
+        }
+    }
+    de.deserialize_map(Ports)
+}
+
 /// The registry stored under `home`. Every operation takes the lock for its whole duration.
 pub(crate) struct Registry {
     file: PathBuf,
@@ -140,26 +233,35 @@ impl Registry {
         Ok(port)
     }
 
-    /// Releases every port of a pod (used by `gc`).
-    #[cfg_attr(not(test), expect(dead_code, reason = "for `bp gc` (#20)"))]
-    pub(crate) fn release_pod(&self, pod: &str) -> Result<Vec<u16>> {
+    /// The caller holds the pod lock. Never act on a reassigned port from the snapshot.
+    pub(crate) fn release_pod(
+        &self,
+        pod: &str,
+        snapshot: &BTreeMap<u16, Owner>,
+        absent: impl FnOnce() -> Result<bool>,
+    ) -> Result<Vec<u16>> {
         let _lock = self.lock()?;
-        let mut reg = self.load()?;
-        let ports: Vec<u16> = reg
-            .ports
-            .iter()
-            .filter(|(_, o)| o.pod == pod)
-            .map(|(p, _)| *p)
-            .collect();
+        let mut reg = self.load_for_gc()?;
+        let mut ports = Vec::new();
+        reg.ports.retain(|port, owner| {
+            if owner.pod == pod && snapshot.get(port) == Some(owner) {
+                ports.push(*port);
+                false
+            } else {
+                true
+            }
+        });
         if !ports.is_empty() {
-            reg.ports.retain(|_, o| o.pod != pod);
+            if !absent()? {
+                return Ok(Vec::new());
+            }
             self.save(&reg)?;
         }
         Ok(ports)
     }
 
     /// The port currently registered to `(pod, name)`, if any.
-    #[cfg_attr(not(test), expect(dead_code, reason = "for `bp gc` (#22)"))]
+    #[cfg(test)]
     pub(crate) fn registered(&self, pod: &str, name: &str) -> Result<Option<u16>> {
         let _lock = self.lock()?;
         Ok(self
@@ -170,10 +272,38 @@ impl Registry {
             .map(|(p, _)| *p))
     }
 
-    #[cfg_attr(not(test), expect(dead_code, reason = "for `bp gc` (#22)"))]
     pub(crate) fn list(&self) -> Result<BTreeMap<u16, Owner>> {
         let _lock = self.lock()?;
-        Ok(self.load()?.ports)
+        Ok(self.load_for_gc()?.ports)
+    }
+
+    // Unlike allocation and ledger teardown, a sweep must not reset a damaged registry.
+    fn load_for_gc(&self) -> Result<RegistryFile> {
+        let meta = match fs::symlink_metadata(&self.file) {
+            Ok(meta) => meta,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(RegistryFile {
+                    v: REGISTRY_VERSION,
+                    ports: BTreeMap::new(),
+                });
+            }
+            Err(e) => return Err(e.into()),
+        };
+        if !meta.is_file() || !fsutil::single_link(&self.file, &meta)? {
+            bail!(
+                "expected a regular registry file with a single link: {}",
+                self.file.display()
+            );
+        }
+        let Object(reg): Object<SweepFile> = serde_json::from_slice(&fs::read(&self.file)?)
+            .with_context(|| format!("cannot read {}", self.file.display()))?;
+        if reg.v != REGISTRY_VERSION {
+            bail!("unsupported port registry version {}", reg.v);
+        }
+        Ok(RegistryFile {
+            v: reg.v,
+            ports: reg.ports,
+        })
     }
 
     /// Takes the registry lock, waiting up to `lock_timeout` so that one hung `bp` cannot block
@@ -182,11 +312,7 @@ impl Registry {
         if let Some(dir) = self.lock.parent() {
             fs::create_dir_all(dir).with_context(|| format!("cannot create {}", dir.display()))?;
         }
-        let file = OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .write(true)
-            .open(&self.lock)
+        let file = fsutil::open_regular(&self.lock, OpenOptions::new().create(true).write(true))
             .with_context(|| format!("cannot open {}", self.lock.display()))?;
         let deadline = Instant::now() + self.lock_timeout;
         loop {
@@ -337,10 +463,47 @@ mod tests {
     }
 
     #[test]
+    fn sweep_rechecks_absence_and_exact_registrations_under_lock() {
+        let (_dir, reg) = registry();
+        let id = "pod-abcd1234";
+        let assign = |pod, name, port| {
+            reg.allocate_with(pod, name, [port, port], |_| true)
+                .unwrap()
+        };
+        assign(id, "web", 20000);
+        assign(id, "api", 20001);
+        let snapshot = reg.list().unwrap();
+        let released = reg
+            .release_pod(id, &snapshot, || {
+                assert!(matches!(
+                    File::open(&reg.lock)?.try_lock(),
+                    Err(TryLockError::WouldBlock)
+                ));
+                Ok(false) // The pod appeared after the first check.
+            })
+            .unwrap();
+        assert!(released.is_empty());
+        assert_eq!(reg.list().unwrap(), snapshot);
+
+        reg.release(id, "web").unwrap();
+        assign(id, "other", 20000);
+        assign(id, "web", 20002);
+        reg.release(id, "api").unwrap();
+        assign("new-abcd1234", "api", 20001);
+        let current = reg.list().unwrap();
+        assert!(
+            reg.release_pod(id, &snapshot, || Ok(true))
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(reg.list().unwrap(), current);
+    }
+
+    #[test]
     fn owners_never_share_a_port() {
         let (_dir, reg) = registry();
         let mut seen = BTreeSet::new();
-        for pod in ["a", "b", "c", "d"] {
+        for pod in ["a-00000000", "b-00000000", "c-00000000", "d-00000000"] {
             for name in ["web", "vite"] {
                 let port = reg
                     .allocate_with(pod, name, [20000, 20007], |_| true)
@@ -352,7 +515,12 @@ mod tests {
             reg.allocate_with("e", "web", [20000, 20007], |_| true)
                 .is_err()
         );
-        assert_eq!(reg.release_pod("a").unwrap().len(), 2);
+        assert_eq!(
+            reg.release_pod("a-00000000", &reg.list().unwrap(), || Ok(true))
+                .unwrap()
+                .len(),
+            2
+        );
         assert!(
             reg.allocate_with("e", "web", [20000, 20007], |_| true)
                 .is_ok()
@@ -382,13 +550,13 @@ mod tests {
             .unwrap();
         // A new owner never gets a busy or registered port.
         let other = reg
-            .allocate_with("p", "web", [20000, 20003], |port| port != 20001)
+            .allocate_with("p-00000000", "web", [20000, 20003], |port| port != 20001)
             .unwrap();
         assert!(other != first && other != 20001);
         reg.release("q", "web").unwrap();
         // A changed range drops a registration outside it.
         let third = reg
-            .allocate_with("p", "web", [20010, 20010], |_| true)
+            .allocate_with("p-00000000", "web", [20010, 20010], |_| true)
             .unwrap();
         assert_eq!(third, 20010);
         assert_eq!(
@@ -407,7 +575,7 @@ mod tests {
                 std::thread::spawn(move || {
                     // A separate registry handle per thread, as separate processes would have.
                     Registry::new(&home).allocate_with(
-                        &format!("pod-{i}"),
+                        &format!("pod-{i:08x}"),
                         "web",
                         [20000, 20007],
                         |_| true,
