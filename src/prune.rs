@@ -8,6 +8,7 @@ use std::process::Command;
 use anyhow::{Context, Result, ensure};
 use serde::Serialize;
 
+use crate::fsutil::identity;
 use crate::pod::{self, Store, same_path};
 use crate::worktree::{canonical, normalize, reject_placeholder, run_git};
 use crate::{files, fsutil, inuse};
@@ -515,36 +516,6 @@ fn mount_id(_: &Path) -> Result<()> {
 #[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
 fn mount_id(_: &Path) -> Result<()> {
     anyhow::bail!("cannot verify mount boundaries on this platform")
-}
-
-#[cfg(unix)]
-fn identity(path: &Path) -> io::Result<(u64, u64)> {
-    use std::os::unix::fs::MetadataExt;
-    let m = path.symlink_metadata()?;
-    Ok((m.dev(), m.ino()))
-}
-
-#[cfg(windows)]
-fn identity(path: &Path) -> io::Result<(u32, u32, u32)> {
-    use std::os::windows::{fs::OpenOptionsExt, io::AsRawHandle};
-    use windows_sys::Win32::Storage::FileSystem::{
-        BY_HANDLE_FILE_INFORMATION, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
-        GetFileInformationByHandle,
-    };
-    let f = fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
-        .open(path)?;
-    let mut info = BY_HANDLE_FILE_INFORMATION::default();
-    // SAFETY: the handle stays open and info is writable throughout the call.
-    if unsafe { GetFileInformationByHandle(f.as_raw_handle(), &mut info) } == 0 {
-        return Err(io::Error::last_os_error());
-    }
-    Ok((
-        info.dwVolumeSerialNumber,
-        info.nFileIndexHigh,
-        info.nFileIndexLow,
-    ))
 }
 
 #[cfg(test)]

@@ -47,7 +47,8 @@ pub fn config(path: Option<&OsStr>, json: bool) -> Result<ExitCode> {
 
 /// `bp doctor`.
 pub fn doctor(path: Option<&OsStr>, json: bool) -> Result<ExitCode> {
-    let wt = worktree::Worktree::resolve(path)?;
+    const EMPTY: &str = "No uncovered ignored paths.";
+    let wt = worktree::Worktree::resolve_with_git(path, crate::doctor::git())?;
     let config = config::Config::load(&wt.root, wt.main_checkout.as_deref())?;
     let Some(main) = wt.main_checkout.as_deref() else {
         bail!("doctor needs a main checkout with a .git directory");
@@ -56,10 +57,14 @@ pub fn doctor(path: Option<&OsStr>, json: bool) -> Result<ExitCode> {
     if json {
         print_document(&json!({ "schema": SCHEMA, "uncovered": uncovered }))?;
     } else if uncovered.is_empty() {
-        print_out("No uncovered ignored paths.")?;
+        print_out(EMPTY)?;
     } else {
         for path in uncovered {
-            if path.contains(char::is_control) || path.starts_with('"') || path.trim() != path {
+            if path == EMPTY
+                || path.contains(char::is_control)
+                || path.starts_with('"')
+                || path.trim() != path
+            {
                 print_out(&format!("{path:?}"))?;
             } else {
                 print_out(&path)?;

@@ -38,6 +38,23 @@ impl Setup {
         s
     }
 
+    fn doctor_repo(config: Option<&str>) -> Setup {
+        let s = Setup::new(config);
+        // Global excludes (even branchpod.toml itself) are not part of the fixture.
+        let excludes = s.base.join("empty-excludes");
+        fs::write(&excludes, "").unwrap();
+        assert!(
+            Command::new("git")
+                .current_dir(&s.worktree)
+                .args(["config", "core.excludesFile"])
+                .arg(excludes)
+                .status()
+                .unwrap()
+                .success()
+        );
+        s
+    }
+
     fn configure(&self, config: &str) {
         let text = format!("version = 1\n{config}");
         fs::write(self.worktree.join("branchpod.toml"), text).unwrap();
@@ -526,7 +543,7 @@ fn a_document_that_cannot_be_written_is_an_error_for_commands_that_only_look() {
 
 #[test]
 fn doctor_checks_main_sources_with_the_linked_worktrees_rules() {
-    let s = Setup::new(None);
+    let s = Setup::doctor_repo(None);
     let git = |args: &[&str]| {
         assert!(
             Command::new("git")
@@ -607,7 +624,7 @@ mode = "ignore"
 
 #[test]
 fn doctor_does_not_expand_a_link_inside_an_ignored_directory() {
-    let s = Setup::new(Some("[[file]]\npath = 'cache/link/skip'\nmode = 'ignore'"));
+    let s = Setup::doctor_repo(Some("[[file]]\npath = 'cache/link/skip'\nmode = 'ignore'"));
     fs::write(s.worktree.join(".gitignore"), "cache/\n").unwrap();
     fs::create_dir(s.worktree.join("cache")).unwrap();
     let outside = s.base.join("outside");
@@ -627,7 +644,7 @@ fn doctor_does_not_expand_a_link_inside_an_ignored_directory() {
 #[test]
 fn doctor_preserves_newlines_and_refuses_lossy_names() {
     use std::os::unix::ffi::OsStrExt;
-    let s = Setup::new(Some(""));
+    let s = Setup::doctor_repo(Some(""));
     fs::write(s.worktree.join(".gitignore"), "*.log\n").unwrap();
     assert_eq!(s.json("doctor").1["uncovered"], json!([]));
     fs::write(s.worktree.join("a\nb.log"), "").unwrap();
@@ -640,6 +657,80 @@ fn doctor_preserves_newlines_and_refuses_lossy_names() {
     assert_eq!(code, 1);
     assert!(stderr.contains("non-UTF-8"), "{stderr}");
     assert!(doc.get("uncovered").is_none());
+}
+
+#[test]
+fn doctor_uses_the_requested_repository_even_from_a_git_hook() {
+    let target = Setup::doctor_repo(Some(""));
+    let other = Setup::doctor_repo(Some(""));
+    for (repo, name) in [(&target, "wanted.log"), (&other, "foreign.log")] {
+        fs::write(repo.worktree.join(".gitignore"), "*.log\n").unwrap();
+        fs::write(repo.worktree.join(name), "").unwrap();
+    }
+    let out = Command::new(env!("CARGO_BIN_EXE_branchpod"))
+        .args(["doctor", "--json"])
+        .arg(&target.worktree)
+        .env("BRANCHPOD_HOME", target.home())
+        .env("GIT_DIR", other.worktree.join(".git"))
+        .env("GIT_WORK_TREE", &other.worktree)
+        .env("GIT_COMMON_DIR", other.worktree.join(".git"))
+        .env("GIT_INDEX_FILE", other.worktree.join(".git/index"))
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let doc: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(doc["uncovered"], json!(["wanted.log"]));
+}
+
+#[test]
+fn doctor_respects_the_filesystems_case_rules_and_preserves_spelling() {
+    let s = Setup::doctor_repo(Some("[[file]]\npath = 'cache/kept'\nmode = 'ignore'"));
+    fs::write(s.worktree.join(".gitignore"), "Cache/\n").unwrap();
+    let dir = s.worktree.join("Cache");
+    fs::create_dir(&dir).unwrap();
+    fs::write(dir.join("Kept"), "").unwrap();
+    fs::write(dir.join("Other"), "").unwrap();
+    let case_sensitive = !s.worktree.join("cache").exists();
+    let expected = if case_sensitive {
+        json!(["Cache/"])
+    } else {
+        json!(["Cache/Other"])
+    };
+    assert_eq!(s.json("doctor").1["uncovered"], expected);
+    if case_sensitive {
+        s.configure("[[file]]\npath = 'Cache/kept'\nmode = 'ignore'");
+        fs::hard_link(dir.join("Kept"), dir.join("kept")).unwrap();
+        assert_eq!(
+            s.json("doctor").1["uncovered"],
+            json!(["Cache/Kept", "Cache/Other"])
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn doctor_rejects_git_warnings_instead_of_reporting_partial_results() {
+    let s = Setup::doctor_repo(Some(""));
+    // Git warns and skips a symlinked ignore file, even when the test runs as root.
+    std::os::unix::fs::symlink("missing", s.worktree.join(".gitignore")).unwrap();
+    fs::write(s.worktree.join(".git/info/exclude"), "ignored\n").unwrap();
+    fs::write(s.worktree.join("ignored"), "").unwrap();
+    let (code, doc, stderr) = s.json("doctor");
+    assert_eq!(code, 1);
+    assert!(stderr.contains("git status may be incomplete"), "{stderr}");
+    assert!(doc.get("uncovered").is_none());
+}
+
+#[cfg(unix)]
+#[test]
+fn doctor_quotes_a_filename_equal_to_its_empty_message() {
+    let s = Setup::doctor_repo(Some(""));
+    let message = "No uncovered ignored paths.";
+    fs::write(s.worktree.join(".gitignore"), message).unwrap();
+    fs::write(s.worktree.join(message), "").unwrap();
+    let (code, text, _) = s.run(&["doctor".as_ref(), s.worktree.as_os_str()]);
+    assert_eq!(code, 0);
+    assert_eq!(text.trim_end(), format!("{message:?}"));
 }
 
 #[test]

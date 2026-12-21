@@ -54,7 +54,8 @@ out deliberately, use `mode = "ignore"` with its `path`. There are no implicit e
 
 Paths are sorted, relative to the main checkout, with `/` between components. A trailing `/` stands for an
 ignored directory. If `cache/` is ignored but a rule covers `cache/a`, the report lists uncovered siblings
-such as `cache/b/` instead of `cache/`. Directory links are not expanded. Text shows one path per line,
+such as `cache/b/` instead of `cache/`. Matching respects the file system's case sensitivity and the report
+keeps the original spelling. Directory links are not expanded. Text shows one path per line,
 escaping control characters. Use `--json` for the exact names:
 
 ```json
@@ -62,7 +63,11 @@ escaping control characters. Use `--json` for the exact names:
 ```
 
 An empty array means nothing is uncovered. Names that cannot be decoded as UTF-8 cause an error rather
-than being replaced with an approximation.
+than being replaced with an approximation. Git can skip unreadable directories and still exit successfully,
+so any diagnostic on `git status`'s stderr fails the scan. When expanding an ignored directory, `doctor`
+checks the path for links and the directory's identity before and after reading it. A detected replacement
+fails the scan without a partial report. This is not an atomic snapshot: a change reversed between checks
+can go unnoticed.
 
 ## Garbage collection
 
