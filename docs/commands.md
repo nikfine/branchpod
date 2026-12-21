@@ -55,7 +55,9 @@ links qualify too. Links are removed as links, not their targets. For links alon
 removed while empty. With a dead gitfile **all contents go, including edits**.
 
 `--force` allows an ordinary directory without evidence, including all its files. It still needs `--yes`
-and cannot override repository, pod or protected path checks. Use `down` for a pod. If removal fails
+and cannot override repository, pod or protected path checks. Use `down` for a pod. Unreadable Git
+registrations, a `..` after a directory name in a gitfile, and Unix mount boundaries block removal.
+On Linux the kernel must report mount IDs through `statx`. If removal fails
 after the move, inspect the reported trash directory for what remains. Git registrations are not cleaned up.
 
 With `--json`, success has `schema`, `outcome` (`scan`, `dry_run` or `removed`) and `candidates`, an array

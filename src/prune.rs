@@ -72,16 +72,60 @@ fn git(dir: &Path, args: &[&str]) -> Result<String> {
     run_git(cmd, dir, args)
 }
 
+fn common_dir(repo: &Path) -> Result<PathBuf> {
+    let actual = git(
+        repo,
+        &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+    )?;
+    canonical(Path::new(actual.trim_end_matches(['\r', '\n'])))
+}
+
 fn registrations(repo: &Path) -> Result<Vec<PathBuf>> {
     let list = git(repo, &["worktree", "list", "--porcelain", "-z"])?;
     ensure!(
         list.starts_with("worktree "),
         "unexpected git worktree list"
     );
-    list.split('\0')
+    let paths = list
+        .split('\0')
         .filter_map(|s| s.strip_prefix("worktree "))
         .map(|path| normalize(Path::new(path)))
-        .collect()
+        .collect::<Result<Vec<_>>>()?;
+    // Git can exit successfully after silently skipping unreadable registrations.
+    // Independently enumerate the admin directories and verify each backlink.
+    let worktrees = common_dir(repo)?.join("worktrees");
+    if exists(&worktrees)? {
+        ensure!(
+            worktrees.symlink_metadata()?.is_dir(),
+            "not a worktrees directory"
+        );
+        for entry in fs::read_dir(&worktrees)
+            .with_context(|| format!("cannot list {}", worktrees.display()))?
+        {
+            let dir = entry?.path();
+            let file = dir.join("gitdir");
+            ensure!(
+                dir.symlink_metadata()?.is_dir() && file.symlink_metadata()?.is_file(),
+                "invalid worktree registration: {}",
+                dir.display()
+            );
+            let text = fs::read_to_string(&file)
+                .with_context(|| format!("cannot read {}", file.display()))?;
+            let path = dir.join(text.trim_end_matches(['\r', '\n']));
+            ensure!(
+                path.ends_with(".git"),
+                "invalid backlink: {}",
+                file.display()
+            );
+            let root = normalize(path.parent().context("missing worktree path")?)?;
+            ensure!(
+                paths.iter().any(|p| same_path(p, &root)),
+                "git omitted a registration: {}",
+                root.display()
+            );
+        }
+    }
+    Ok(paths)
 }
 
 fn unregistered(root: &Path, paths: &[PathBuf]) -> Result<()> {
@@ -113,7 +157,17 @@ fn dead_gitfile(file: &Path, original: &Path) -> Result<Proof> {
         }
         relative.next();
     }
+    ensure!(
+        !relative
+            .clone()
+            .any(|part| part == std::path::Component::ParentDir),
+        "unsupported gitdir: .. after a directory name"
+    );
     let gitdir = base.join(relative.as_path());
+    ensure!(
+        !contains(original, &gitdir),
+        "gitdir depends on the directory being removed"
+    );
     let worktrees = gitdir.parent().context("invalid gitdir")?;
     let common = worktrees.parent().context("missing common git directory")?;
     ensure!(
@@ -124,23 +178,10 @@ fn dead_gitfile(file: &Path, original: &Path) -> Result<Proof> {
     );
     let repo = common.parent().context("missing main checkout")?;
     ensure!(common.symlink_metadata()?.is_dir(), "not a .git directory");
-    let actual = git(
-        repo,
-        &["rev-parse", "--path-format=absolute", "--git-common-dir"],
-    )?;
     ensure!(
-        same_path(
-            &canonical(common)?,
-            &canonical(Path::new(actual.trim_end_matches(['\r', '\n'])))?
-        ),
+        same_path(&canonical(common)?, &common_dir(repo)?),
         "wrong common git directory"
     );
-    if exists(worktrees)? {
-        ensure!(
-            worktrees.symlink_metadata()?.is_dir(),
-            "not a worktrees directory"
-        );
-    }
     ensure!(!exists(&gitdir)?, "worktree gitdir still exists");
     unregistered(original, &registrations(repo)?)?;
     Ok(Proof::DeadGitfile { gitdir })
@@ -162,11 +203,8 @@ impl Guards {
         let mut repos = Vec::new();
         for start in [cwd.as_path(), parent] {
             for dir in start.ancestors() {
-                if exists(&dir.join(".git"))? || admin(dir)? {
-                    if !repos.contains(&dir) {
-                        repos.push(dir);
-                    }
-                    break;
+                if !repos.contains(&dir) && (exists(&dir.join(".git"))? || admin(dir)?) {
+                    repos.push(dir);
                 }
             }
         }
@@ -192,7 +230,7 @@ impl Guards {
             "protected directory: {}",
             root.display()
         );
-        for dir in root.ancestors() {
+        for dir in root.ancestors().skip(1) {
             ensure!(!admin(dir)?, "inside a git directory: {}", dir.display());
         }
         unregistered(root, &self.registered)?;
@@ -213,6 +251,25 @@ impl Guards {
 
 // Always inspect the whole tree, even with --force: a nested repository is a veto.
 fn inspect(tree: &Path, original: &Path, force: bool) -> Result<Proof> {
+    inspect_with(tree, original, force, mount_id)
+}
+
+fn inspect_with<M: Eq>(
+    tree: &Path,
+    original: &Path,
+    force: bool,
+    mount: impl Fn(&Path) -> Result<M>,
+) -> Result<Proof> {
+    let parent_mount = mount(tree.parent().context("no parent directory")?)?;
+    let check_mount = |path: &Path| -> Result<()> {
+        ensure!(
+            mount(path)? == parent_mount,
+            "refusing to cross a mount at {}",
+            path.display()
+        );
+        Ok(())
+    };
+    check_mount(tree)?;
     let mut pending = vec![tree.to_owned()];
     let mut proof = None;
     let mut links = false;
@@ -226,6 +283,10 @@ fn inspect(tree: &Path, original: &Path, force: bool) -> Result<Proof> {
         for entry in fs::read_dir(&dir)? {
             let path = entry?.path();
             let meta = path.symlink_metadata()?;
+            // Linux can bind-mount a single file as well as a directory. Never statfs a link.
+            if !meta.is_symlink() && (meta.is_dir() || cfg!(target_os = "linux")) {
+                check_mount(&path)?;
+            }
             if git_name(&path) {
                 ensure!(
                     dir == tree && path.ends_with(".git") && meta.is_file() && proof.is_none(),
@@ -255,13 +316,13 @@ fn inspect(tree: &Path, original: &Path, force: bool) -> Result<Proof> {
     Ok(Proof::Forced)
 }
 
-fn root(path: &Path) -> Result<PathBuf> {
+fn directory(path: &Path) -> Result<PathBuf> {
     reject_placeholder(path.as_os_str())?;
     // Strip trailing separators before lstat: `link/` can otherwise resolve to a directory.
     let clean: PathBuf = path.components().collect();
     ensure!(
-        clean.file_name().is_some() && clean.symlink_metadata()?.is_dir(),
-        "expected a directory, not a link or root"
+        clean.symlink_metadata()?.is_dir(),
+        "expected a directory, not a link"
     );
     ensure!(
         !clean.ancestors().any(git_name),
@@ -279,13 +340,7 @@ fn root(path: &Path) -> Result<PathBuf> {
 
 pub(crate) fn scan(store: &Store, dir: &Path) -> Result<Vec<Candidate>> {
     let mut found = Vec::new();
-    reject_placeholder(dir.as_os_str())?;
-    let clean: PathBuf = dir.components().collect();
-    ensure!(
-        clean.symlink_metadata()?.is_dir(),
-        "scan expects a directory, not a link"
-    );
-    let dir = canonical(&clean)?;
+    let dir = directory(dir)?;
     let guards = Guards::load(store, &dir)?;
     for entry in fs::read_dir(&dir)? {
         let entry = entry?;
@@ -305,7 +360,8 @@ pub(crate) fn scan(store: &Store, dir: &Path) -> Result<Vec<Candidate>> {
 }
 
 pub(crate) fn one(store: &Store, path: &Path, yes: bool, force: bool) -> Result<Candidate> {
-    let path = root(path)?;
+    ensure!(path.file_name().is_some(), "expected a named directory");
+    let path = directory(path)?;
     let parent = path.parent().context("cannot prune a filesystem root")?;
     let check = || Guards::load(store, parent)?.check(store, &path);
     check()?;
@@ -362,23 +418,32 @@ fn retry(path: &Path, op: impl FnMut() -> io::Result<()>) -> Result<()> {
     fsutil::retry(op).map_err(|e| inuse::error(path, e))
 }
 
-fn remove_links(dir: &Path, slot: &Path) -> Result<()> {
-    ensure!(dir.symlink_metadata()?.is_dir(), "directory replaced");
-    for entry in fs::read_dir(dir)? {
-        let path = entry?.path();
-        let meta = path.symlink_metadata()?;
-        if meta.is_dir() {
-            remove_links(&path, slot)?;
-        } else {
-            ensure!(meta.is_symlink(), "unexpected file: {}", path.display());
-            // A regular file substituted just before rename must survive, even on Unix
-            // where unlink would otherwise happily delete it instead of the link.
-            ensure!(!exists(slot)?, "link slot occupied");
-            retry(&path, || fs::rename(&path, slot))?;
-            retry(slot, || unlink(slot))?;
+fn remove_links(tree: &Path, slot: &Path) -> Result<()> {
+    // Close each ReadDir before descending. A deep tree must not cost one handle per level.
+    let mut pending = vec![tree.to_owned()];
+    let mut empty = Vec::new();
+    while let Some(dir) = pending.pop() {
+        ensure!(dir.symlink_metadata()?.is_dir(), "directory replaced");
+        for entry in fs::read_dir(&dir)? {
+            let path = entry?.path();
+            let meta = path.symlink_metadata()?;
+            if meta.is_dir() {
+                pending.push(path);
+            } else {
+                ensure!(meta.is_symlink(), "unexpected file: {}", path.display());
+                // A regular file substituted just before rename must survive, even on Unix
+                // where unlink would otherwise happily delete it instead of the link.
+                ensure!(!exists(slot)?, "link slot occupied");
+                retry(&path, || fs::rename(&path, slot))?;
+                retry(slot, || unlink(slot))?;
+            }
         }
+        empty.push(dir);
     }
-    retry(dir, || fs::remove_dir(dir))
+    for dir in empty.into_iter().rev() {
+        retry(&dir, || fs::remove_dir(&dir))?;
+    }
+    Ok(())
 }
 
 fn unlink(slot: &Path) -> io::Result<()> {
@@ -387,6 +452,69 @@ fn unlink(slot: &Path) -> io::Result<()> {
         return Err(io::Error::other("link replaced by a file"));
     }
     files::remove_link(slot, &meta)
+}
+
+// Device numbers cannot distinguish a bind mount of another directory on the same volume.
+#[cfg(target_os = "linux")]
+fn mount_id(path: &Path) -> Result<u64> {
+    use std::os::unix::ffi::OsStrExt;
+    let name = std::ffi::CString::new(path.as_os_str().as_bytes())?;
+    let mut info = std::mem::MaybeUninit::<libc::statx>::uninit();
+    // SAFETY: name is NUL terminated, statx writes the output buffer on success.
+    let rc = unsafe {
+        libc::statx(
+            libc::AT_FDCWD,
+            name.as_ptr(),
+            libc::AT_SYMLINK_NOFOLLOW,
+            libc::STATX_MNT_ID,
+            info.as_mut_ptr(),
+        )
+    };
+    if rc != 0 {
+        return Err(io::Error::last_os_error())
+            .with_context(|| format!("cannot check mount at {}", path.display()));
+    }
+    // SAFETY: statx succeeded; check the returned mask before using the requested field.
+    let info = unsafe { info.assume_init() };
+    ensure!(
+        info.stx_mask & libc::STATX_MNT_ID != 0,
+        "kernel did not report a mount ID"
+    );
+    Ok(info.stx_mnt_id)
+}
+
+#[cfg(target_os = "macos")]
+fn mount_id(path: &Path) -> Result<Vec<libc::c_char>> {
+    use std::os::unix::ffi::OsStrExt;
+    let name = std::ffi::CString::new(path.as_os_str().as_bytes())?;
+    let mut info = std::mem::MaybeUninit::<libc::statfs>::uninit();
+    // SAFETY: name is NUL terminated, statfs writes the output buffer on success.
+    if unsafe { libc::statfs(name.as_ptr(), info.as_mut_ptr()) } != 0 {
+        return Err(io::Error::last_os_error())
+            .with_context(|| format!("cannot check mount at {}", path.display()));
+    }
+    // SAFETY: statfs succeeded. Compare mount paths, not the underlying devices.
+    let mount = unsafe { info.assume_init() }.f_mntonname;
+    let end = mount
+        .iter()
+        .position(|&b| b == 0)
+        .context("truncated mount path")?;
+    ensure!(
+        end > 0 && end + 1 < mount.len(),
+        "unknown or truncated mount path"
+    );
+    Ok(mount[..end].to_vec())
+}
+
+#[cfg(windows)]
+fn mount_id(_: &Path) -> Result<()> {
+    // Windows directory mount points are reparse points, handled as links, not directories.
+    Ok(())
+}
+
+#[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
+fn mount_id(_: &Path) -> Result<()> {
+    anyhow::bail!("cannot verify mount boundaries on this platform")
 }
 
 #[cfg(unix)]
@@ -422,6 +550,27 @@ fn identity(path: &Path) -> io::Result<(u32, u32, u32)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mount_boundaries_stop_inspection_before_descent_even_in_trash() {
+        let t = tempfile::tempdir().unwrap();
+        let original = t.path().join("old");
+        for tree in [&original, &t.path().join("trash")] {
+            let nested = tree.join("nested");
+            let volume = nested.join("volume");
+            fs::create_dir_all(volume.join(".git")).unwrap();
+            for boundary in [tree, &volume] {
+                // Everything is on the same real device; only the synthetic mount ID differs.
+                let err = inspect_with(tree, &original, true, |path| {
+                    assert!(!path.starts_with(boundary) || path == boundary);
+                    Ok(if path == boundary { 2 } else { 1 })
+                })
+                .unwrap_err();
+                assert!(err.to_string().contains("cross a mount"), "{err}");
+                assert!(volume.join(".git").is_dir());
+            }
+        }
+    }
 
     #[test]
     fn files_appearing_after_inspection_or_in_place_of_a_link_survive() {

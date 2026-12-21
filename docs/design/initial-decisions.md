@@ -143,11 +143,15 @@ directory there; teardown must never stop halfway through such a directory.
   a main checkout, a registered worktree, nested repositories, Git administrative directories or
   paths within them, a pod, a link as the root, a filesystem root, the current or home directory
   or an ancestor of either, or the branchpod state directory. A stale pod needs `down` first.
-- Git has no global registry. Check `git worktree list` in the repositories around the working
-  directory and the candidate's parent, and in the repository identified by the gitfile. Without
+- Git has no global registry. Check `git worktree list` in every repository enclosing the working
+  directory or the candidate's parent, and in the repository identified by the gitfile. Independently
+  enumerate the registrations and check their backlinks: Git can silently skip unreadable entries. Without
   a gitfile a registration in another repository is invisible. Run from the owning repository.
   Do not run `git worktree prune`: it would act on unrelated registrations, while the entry that
   supplied evidence is already absent.
+- Do not cross Unix mounts, even with `--force`. Check before descent and again in trash. On Linux
+  require mount IDs from `statx` (device numbers miss bind mounts); on macOS compare mount paths
+  from `statfs`. If the mount cannot be determined, refuse removal.
 - For removal take the pod lock for the canonical path, check again, rename into a fresh sibling
   trash directory, verify directory identity and recheck the original location and evidence. Do
   not resume automatically or overwrite a reused path; report the trash on failure. As in teardown,
