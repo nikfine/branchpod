@@ -67,7 +67,10 @@ pub(crate) fn spawn(cmd: Command, path: &Path) -> io::Result<Tree> {
 
 // Command::spawn waits for exec or an error from pre_exec. The other end must
 // therefore run concurrently. Consume the command: its hook borrows raw fds.
-fn gated(mut cmd: Command, save: impl FnOnce(u32) -> io::Result<()> + Send) -> io::Result<Tree> {
+pub(super) fn gated(
+    mut cmd: Command,
+    save: impl FnOnce(u32) -> io::Result<()> + Send,
+) -> io::Result<Tree> {
     super::unix::Tree::prepare(&mut cmd);
     let (child, mut writer) = UnixStream::pair()?;
     let fd = child.as_raw_fd();
@@ -149,17 +152,20 @@ fn read(path: &Path) -> io::Result<Option<Receipt>> {
     Ok(Some(receipt))
 }
 
-/// Transfer the exact pre-exec scope identity to Created, never infer it from
+/// Transfer the boot and optional scope together to Created. Never infer them from
 /// a PID that could already have exited or a unit name that could be reused.
 #[cfg(target_os = "linux")]
-pub(crate) fn confirmed(path: &Path, process: ProcId) -> io::Result<Option<super::scope::Scope>> {
+pub(crate) fn confirmed(
+    path: &Path,
+    process: ProcId,
+) -> io::Result<(String, Option<super::scope::Scope>)> {
     let receipt = read(path)?.ok_or_else(|| io::Error::other("missing service receipt"))?;
     if receipt.process != process || receipt.boot != boot()? {
         return Err(io::Error::other(
             "service receipt does not match the started process",
         ));
     }
-    Ok(receipt.scope)
+    Ok((receipt.boot, receipt.scope))
 }
 
 /// The intent, unlike a committed service, does not establish that exec ever
@@ -180,7 +186,7 @@ pub(crate) fn recover(path: &Path, grace: Duration) -> io::Result<()> {
     }
     #[cfg(target_os = "linux")]
     if let Some(scope) = receipt.scope {
-        return scope.stop();
+        return scope.stop_recorded(leader);
     }
     for (signal, wait) in [
         (libc::SIGTERM, grace),

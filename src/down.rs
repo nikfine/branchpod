@@ -289,11 +289,7 @@ pub(crate) fn stop_service(
                 record.boot.as_ref() == Some(&boot),
                 "missing service scope boot identity"
             );
-            scope.stop()?;
-            anyhow::ensure!(
-                proc::wait_gone(process, Duration::from_secs(2)),
-                "service leader survived scope stop"
-            );
+            scope.stop_recorded(process)?;
             return Ok(());
         }
         proc::stop_recorded_tree(process, supervisor::GRACE)?;

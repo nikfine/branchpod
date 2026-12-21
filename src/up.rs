@@ -435,13 +435,11 @@ pub(crate) fn start_service(
         let request = Request::Start(plan.start.clone());
         let data = supervisor::ask(pod, supervisor, &request)?;
         let process = serde_json::from_value(data)?;
-        let record = plan.record.started(process);
-        #[cfg(target_os = "linux")]
-        let record = services::Record {
-            scope: crate::proc::receipt::confirmed(&path, process)?,
-            ..record
-        };
-        Ok(record)
+        Ok(plan.record.started(
+            process,
+            #[cfg(target_os = "linux")]
+            crate::proc::receipt::confirmed(&path, process)?,
+        ))
     })
     .with_context(|| format!("service {name:?}"))?;
     // Only after Created has been synced. A leftover receipt is ignored and goes

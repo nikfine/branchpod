@@ -69,11 +69,15 @@ fn populated(group: &str) -> io::Result<bool> {
 }
 
 pub(crate) fn attach(pid: u32, token: &str) -> io::Result<Option<Scope>> {
-    let name = unit(token)?;
     if !Path::new("/sys/fs/cgroup/cgroup.controllers").exists() {
         return Ok(None);
     }
-    let Ok(bus) = Bus::connect() else {
+    attach_with(pid, token, Bus::connect())
+}
+
+fn attach_with(pid: u32, token: &str, connection: io::Result<Bus>) -> io::Result<Option<Scope>> {
+    let name = unit(token)?;
+    let Ok(bus) = connection else {
         return Ok(None);
     };
     // SAFETY: pidfd_open with no flags returns a new descriptor on success.
@@ -137,7 +141,17 @@ impl Scope {
             == Some(&format!("start-{}.json", self.token))
     }
 
-    pub(crate) fn stop(&self) -> io::Result<()> {
+    /// Without a Child to reap, verify the recorded leader separately: it
+    /// could have moved out of the scope before the manager stopped it.
+    pub(crate) fn stop_recorded(&self, leader: super::ProcId) -> io::Result<()> {
+        self.stop()?;
+        if !super::wait_gone(leader, Duration::from_secs(2)) {
+            return Err(io::Error::other("service leader survived scope stop"));
+        }
+        Ok(())
+    }
+
+    pub(super) fn stop(&self) -> io::Result<()> {
         let name = unit(&self.token)?;
         if self.invocation == [0; 16] || !member(&self.group, name.to_str().unwrap()) {
             return Err(io::Error::other("invalid service scope"));
@@ -197,6 +211,25 @@ mod tests {
             object("0abc").as_c_str(),
             c"/org/freedesktop/systemd1/unit/_30abc"
         );
+    }
+
+    #[test]
+    fn an_unavailable_manager_releases_the_same_gated_child_without_a_scope() {
+        let mut cmd = std::process::Command::new("sleep");
+        cmd.arg("30");
+        let mut gated_pid = None;
+        let mut tree = super::super::receipt::gated(cmd, |pid| {
+            gated_pid = Some(pid);
+            let unavailable = Err(io::Error::from(io::ErrorKind::ConnectionRefused));
+            assert!(attach_with(pid, "0123456789abcdef", unavailable)?.is_none());
+            Ok(())
+        })
+        .unwrap();
+        let child = tree.child();
+        let pid = child.id();
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert_eq!(gated_pid, Some(pid));
     }
 
     #[test]
