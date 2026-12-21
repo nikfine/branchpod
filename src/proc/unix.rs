@@ -106,11 +106,21 @@ pub(crate) fn stop_recorded_tree(leader: ProcId, grace: Duration) -> io::Result<
     match identify(leader.pid) {
         // A pid is not reused while a process group with that id exists: another process
         // with the pid means the group is gone.
-        Some(now) if now != leader => Ok(()),
+        Some(now) if now != leader => return Ok(()),
         // The leader itself, or the leader gone and perhaps members of its group left. (A
         // process that reused the pid and is already a zombie also lands here; signalling a
         // group of that id then reaches nothing that is still running.)
-        _ => stop_group(leader.pid as libc::pid_t, grace, || {}),
+        _ => stop_group(leader.pid as libc::pid_t, grace, || {})?,
+    }
+    // Unlike stop_tree we cannot reap the leader. SIGKILL may still be in flight, so wait
+    // for its files to close before down releases its ports. The group may contain zombies.
+    if super::wait_gone(leader, Duration::from_secs(10)) {
+        Ok(())
+    } else {
+        Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            "service leader did not exit",
+        ))
     }
 }
 
@@ -245,11 +255,15 @@ pub(crate) fn start_token(pid: u32) -> Option<u64> {
     let (_, rest) = stat.rsplit_once(')')?;
     let mut fields = rest.split_whitespace();
     let state = fields.next()?;
-    if state == "Z" || state == "X" {
+    // Field 3 describes only the leader. Linux fs/proc/array.c (do_task_stat) samples it
+    // before num_threads (field 20). In kernel/exit.c each exiting thread drops its files
+    // and runs task work before __exit_signal takes it out of that count. A zombie leader
+    // can still have live threads, even indefinitely after pthread_exit.
+    let threads: u32 = fields.nth(16)?.parse().ok()?;
+    if state == "X" || (state == "Z" && threads <= 1) {
         return None;
     }
-    // Field 3 was the state; field 22 is the start time.
-    fields.nth(18)?.parse().ok()
+    fields.nth(1)?.parse().ok()
 }
 
 /// Start time in microseconds, from `proc_pidinfo`.
@@ -257,12 +271,16 @@ pub(crate) fn start_token(pid: u32) -> Option<u64> {
 pub(crate) fn start_token(pid: u32) -> Option<u64> {
     let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
     let size = std::mem::size_of::<libc::proc_bsdinfo>() as libc::c_int;
+    // XNU bsd/kern/proc_info.c: arg 1 also looks up an exiting process, which disappears
+    // from proc_find before its files close but reaches SZOMB afterwards. proc_find_zombref
+    // can sleep on P_LIST_WAITING, not on the parent collecting the child: in kern_exit.c
+    // wait and waitid clear the flag before sleeping for an exit, and reap wakes contenders.
     // SAFETY: the buffer is a `proc_bsdinfo` of the size passed.
     let n = unsafe {
         libc::proc_pidinfo(
             pid as libc::c_int,
             libc::PROC_PIDTBSDINFO,
-            0,
+            1,
             (&raw mut info).cast(),
             size,
         )
@@ -280,4 +298,81 @@ pub(crate) fn start_token(pid: u32) -> Option<u64> {
     let alive = unsafe { libc::kill(pid as libc::pid_t, 0) } == 0
         || io::Error::last_os_error().raw_os_error() == Some(libc::EPERM);
     alive.then_some(0)
+}
+
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+mod tests {
+    use super::*;
+    use crate::proc::wait_gone;
+    use std::io::BufRead;
+    use std::net::{SocketAddr, TcpListener};
+    use std::os::unix::net::{UnixListener, UnixStream};
+
+    #[test]
+    #[ignore = "the listening service of other tests"]
+    fn listener() {
+        let Some(socket) = std::env::var_os("BP_TEST_SOCKET") else {
+            return;
+        };
+        // SAFETY: ignore the graceful stop in this disposable process to exercise SIGKILL.
+        unsafe { libc::signal(libc::SIGTERM, libc::SIG_IGN) };
+        let _unix = UnixListener::bind(socket).unwrap();
+        let tcp = TcpListener::bind("127.0.0.1:0").unwrap();
+        for _ in 0..32 {
+            thread::spawn(thread::park);
+        }
+        println!("\nlistening {}", tcp.local_addr().unwrap());
+        thread::sleep(Duration::from_secs(30));
+    }
+
+    fn check_close(stop: impl FnOnce(&mut Child, ProcId)) {
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let socket = dir.path().join("listener");
+        let mut child = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "proc::unix::tests::listener",
+                "--ignored",
+                "--nocapture",
+            ])
+            .env("BP_TEST_SOCKET", &socket)
+            .process_group(0)
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let addr: SocketAddr = io::BufReader::new(child.stdout.take().unwrap())
+            .lines()
+            .find_map(|line| line.unwrap().strip_prefix("listening ")?.parse().ok())
+            .expect("listener did not start");
+        let id = identify(child.id()).unwrap();
+        stop(&mut child, id);
+        // Neither reap nor retry before checking: both would hide an early return.
+        let rebound = TcpListener::bind(addr);
+        let connection = UnixStream::connect(socket);
+        child.wait().unwrap();
+        rebound.unwrap();
+        assert_eq!(
+            connection.unwrap_err().kind(),
+            io::ErrorKind::ConnectionRefused
+        );
+    }
+
+    #[test]
+    fn wait_gone_includes_the_last_thread() {
+        for _ in 0..32 {
+            check_close(|child, id| {
+                child.kill().unwrap();
+                // Poll without the usual sleep to catch the leader exiting first.
+                let deadline = Instant::now() + Duration::from_secs(5);
+                while !wait_gone(id, Duration::ZERO) {
+                    assert!(Instant::now() < deadline);
+                }
+            });
+        }
+    }
+
+    #[test]
+    fn stopping_a_recorded_leader_releases_its_port() {
+        check_close(|_, id| stop_recorded_tree(id, Duration::ZERO).unwrap());
+    }
 }
