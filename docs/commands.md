@@ -25,9 +25,9 @@ the pod is already gone.
 
 **What `down` says about each resource** is `destroyed`, `left` (with the reason on stderr) or `nothing to undo`. The
 last is a command without [`destroy`](config.md#command): nothing was run for it. If it did create something, that is
-still there, although `down` prints `clean`. So it is for a command whose `destroy` needs the output of `create`, if that
-failed and printed nothing; a notice on stderr says so. It is also a file or directory that went with its worktree when
-there is a new worktree at the same path: what is there now is left alone.
+still there, although `down` prints `clean`. The same applies without a label query if `destroy` needs the output of a
+failed `create` that printed nothing; a notice on stderr says so. A file or directory that went with its worktree
+also counts as nothing to undo when a new worktree occupies the path: what is there now is left alone.
 
 **`down` deletes edited files.** A copied or rendered file goes whatever its content is now.
 
@@ -86,6 +86,17 @@ After teardown, `gc` also releases port registrations whose entire pod directory
 branchpod home. Even an empty directory keeps its registrations. If registrations exist but the parent
 `pods` directory is missing, `gc` leaves them alone and reports an error. This sweep does not stop
 listeners or decide ownership by testing whether a port is in use.
+
+For commands with a saved [label query](config.md#command-label-queries), `gc` can also find ids not
+recorded by `up`. It checks the full answer before deleting anything for that command. A query or deletion
+failure leaves the command `left` (exit 3 for leftovers). Fix the provider or access problem and repeat
+`branchpod gc`: it queries again and keeps unfinished ids even if the new answer omits them. Editing the
+config will not change a saved query. There is one JSON resource result per command, not per id.
+
+`down` never queries, even when given a missing path. If `create` may have run without a reliable id or collection
+was interrupted, it retains the plan and reports `left`. If the worktree is already missing, run
+`branchpod gc`. While it exists, inspect the labelled resources with the provider; there is no forced
+completion at that path. Do not delete a worktree to trigger cleanup.
 
 ## Prune
 
@@ -248,8 +259,8 @@ is known that could be undone (`nothing_to_undo`), or `destroy` was run with wha
 need not have been the id of what it made. Whoever wrote the command may want to look. The notice is given once, by the
 `down` that is done with the resource.
 
-A command whose [`destroy`](config.md#command) needs the output of `create` stays `left`, however often `down` is run, if
-that output is not known or cannot be used: `up` was killed while `create` ran, or it printed several lines, say. `up`
+Without a label query, a command whose [`destroy`](config.md#command) needs the output of `create` stays
+`left` if that output is not known or cannot be used: `up` was killed while `create` ran, or it printed several lines, say. `up`
 stays refused, too. The `error` of the resource says so: remove by hand what exists, and use a worktree at another path.
 
 `gc` returns `{"schema":1,"pods":[]}` when there is nothing to collect. Otherwise `pods` lists results by

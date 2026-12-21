@@ -38,6 +38,7 @@ pub(crate) struct Step {
     pub(crate) error: Option<String>,
     /// Left for good: another `bp down` cannot do better.
     pub(crate) stuck: bool,
+    pub(crate) needs_gc: bool,
 }
 
 impl Step {
@@ -119,13 +120,14 @@ fn run(store: &Store, meta: &PodMeta, mode: Mode) -> Result<Report> {
         for i in todo {
             let r = &resources[i];
             let supervisor = supervisor.as_ref();
-            let (undone, mut error, stuck) =
+            let (undone, mut error, stuck, needs_gc) =
                 match destroy(store, meta, r, supervisor, replaced, mode, &mut ledger) {
-                    Ok(undone) => (undone, None, false),
+                    Ok(undone) => (undone, None, false, false),
                     Err(e) => (
                         true,
                         Some(format!("{e:#}")),
                         e.is::<commands::NeverCaptured>(),
+                        e.is::<commands::labels::NeedsGc>(),
                     ),
                 };
             let event = match &error {
@@ -144,9 +146,10 @@ fn run(store: &Store, meta: &PodMeta, mode: Mode) -> Result<Report> {
                 });
             }
             let notice = match r.kind {
-                Kind::Command if error.is_none() => {
-                    data(r).ok().and_then(|record| commands::notice(&record))
-                }
+                Kind::Command if error.is_none() => data::<commands::Record>(r)
+                    .ok()
+                    .filter(|record| mode == Mode::Down || record.gc.is_none())
+                    .and_then(|record| commands::notice(&record)),
                 _ => None,
             };
             steps.push(Step {
@@ -156,6 +159,7 @@ fn run(store: &Store, meta: &PodMeta, mode: Mode) -> Result<Report> {
                 notice,
                 error,
                 stuck,
+                needs_gc,
             });
         }
     }
@@ -233,8 +237,27 @@ fn destroy(
             ports::Registry::new(store.home()).release(&meta.id, &r.name)?;
         }
         Kind::Command => {
-            let record: commands::Record = data(r)?;
-            return commands::destroy(&record, &command_cwd(store, meta, mode)?)
+            let mut record: commands::Record = data(r)?;
+            let cwd = command_cwd(store, meta, mode)?;
+            if let Some(plan) = &record.gc {
+                plan.validate(&record, &meta.id, &r.name)?;
+                if mode == Mode::Missing {
+                    return commands::labels::collect(
+                        &mut record,
+                        &meta.id,
+                        &r.name,
+                        &cwd,
+                        |data| ledger.record(r.kind, &r.name, Event::Moved { data }),
+                    );
+                }
+                if plan.needs_gc(&record) {
+                    return Err(commands::labels::NeedsGc(
+                        "label recovery required; down cannot query labels".into(),
+                    )
+                    .into());
+                }
+            }
+            return commands::destroy(&record, &cwd)
                 .with_context(|| format!("command {:?}", r.name));
         }
         Kind::Git => {

@@ -67,7 +67,8 @@ pub(crate) enum Event {
     },
     /// Teardown is about to move the resource (a directory renamed to a trash name before it is
     /// deleted): `data` replaces the recorded data and names the new location, so an interruption at
-    /// any point is finished from the ledger. Status and order are unchanged.
+    /// any point is finished from the ledger. Also checkpoints command gc progress (the ids
+    /// still to destroy). Status and order are unchanged.
     Moved { data: Value },
     /// Released by teardown or gc.
     Destroyed,

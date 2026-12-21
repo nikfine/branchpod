@@ -67,7 +67,8 @@ Rules:
   groups (pid + start time against pid reuse), unused registry ports, and user-defined `gc` queries
   (labels).
 - **Labels everywhere** (`bp.pod=<id>`) on containers, volumes, networks, sync sessions — `gc` finds
-  leftovers without the ledger.
+  leftovers without individual resource ids in the ledger, **not** without a trusted command plan.
+  A query also needs `bp.command=<name>`: the pod label alone cannot distinguish two commands.
 
 ## Teardown (`bp down`)
 
@@ -132,7 +133,27 @@ Rules:
   `(port, pod, name)` triples. The sweep never repairs a damaged registry or rewrites a linked or
   incompatible one. This does not change teardown of recorded port resources.
 - Skip busy pods successfully. Collect independent failures: `1` if any check, start or registry sweep failed,
-  otherwise `3` for leftovers, `0` otherwise. No search outside the ledger for processes or labelled resources yet.
+  otherwise `3` for leftovers, `0` otherwise.
+
+#### Command label queries
+
+- Opt in with `[[command]].gc`. Record the rendered query and `destroy` with one separate id slot
+  in the intent before `create`. Bind the plan to the pod id and command name. Global collection cannot
+  safely pick a project or read a fresh config.
+  Existing records without a plan get no query. This is not a sweep after a successful `down`.
+- At the ordinary command step of missing-root teardown, query once from the home. Validate the entire
+  [TSV result](../config.md#command-label-queries) against the pod id and command name before any
+  deletion for this command. The trusted provider assigns and reads the real labels, returns full,
+  immutable, non-reusable ids and deletes by exact id. `bp` cannot verify these properties by inspecting
+  tool-specific arguments. Saved argv do not freeze the executable, environment or provider account.
+- Take the union with ids still pending, initially the verified single id from a successful `create`.
+  Never treat a failed program's stdout as an id for these commands. Checkpoint pending ids with `Moved`
+  before deleting and after each success. Stop the batch on failure; retry the query, not completed ids
+  from the original `create`. An interruption before a checkpoint can repeat a call, so deletion must be
+  idempotent. One command still gives one teardown step, not a second pass or a new JSON result type.
+- Explicit `down` never queries. After a successful create it uses the usual recorded `destroy`. If
+  creation may have run without a reliable id, or label collection has begun, retain the plan and report
+  `left` instead of assuming there is nothing to undo. A program that never started made nothing.
 
 ### Files that are in use
 
@@ -485,7 +506,7 @@ a short secret gives it away. What is in `saved` already stays there: it is the 
   become part of it. Nor may it contain a NUL (UTF-16 output), which no process can be given. Both hold for
   the values it uses before filters too, since `json` would turn these characters into escapes. Output that
   no `destroy` depends on is kept whole.
-- **A `create` that fails** may have made something. Where `destroy` needs its output, what
+- **A `create` that fails** may have made something. Without a label query, where `destroy` needs its output, what
   it printed decides, and the ledger records that with the failure:
   - a single line that would do after a success: `destroy` is rendered with it. `docker run -d` prints the id of a
     container that it could not start. The output is recorded only as a part of `destroy`. The line may also be an error

@@ -17,6 +17,8 @@
 //!
 //! Recording in the ledger is the caller's job (`bp up` / `bp down`).
 
+pub(crate) mod labels;
+
 use std::collections::BTreeMap;
 use std::fmt;
 use std::fs;
@@ -61,6 +63,12 @@ pub(crate) struct Record {
     /// failed in a way that leaves it open what exists.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub(crate) create_failed: bool,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "labels::present"
+    )]
+    pub(crate) gc: Option<labels::Plan>,
 }
 
 /// A rendered command resource, ready to be created.
@@ -263,6 +271,7 @@ fn plan_inner(spec: &CommandSpec, cwd: &Path, vars: &Vars, pod_dir: &Path) -> Re
         destroy: None,
         destroy_unresolved: None,
         create_failed: false,
+        gc: None,
     };
 
     // Its own `destroy` may reference the file, whose path is known already.
@@ -290,6 +299,9 @@ fn plan_inner(spec: &CommandSpec, cwd: &Path, vars: &Vars, pod_dir: &Path) -> Re
         Some(argv) => (Some(render_destroy(&vars, argv)?), None),
     };
 
+    if let Some(query) = &spec.gc {
+        record.gc = Some(labels::Plan::new(spec, query, &vars)?);
+    }
     Ok(Plan {
         name: spec.name.clone(),
         record,
@@ -317,6 +329,9 @@ fn create_inner(plan: &Plan) -> Result<Output> {
     }
     let run = run(&plan.record.create, &plan.cwd)?;
     // stderr of a command that succeeded best explains output that cannot be used.
+    if plan.record.gc.is_some() {
+        labels::check_create(&run.stdout)?;
+    }
     let stdout = decode_stdout(run.stdout)
         .with_context(|| format!("{MAY_EXIST}{}", stderr_tail(&run.stderr)))?;
 
@@ -360,6 +375,11 @@ pub(crate) fn after_failure(plan: &Plan, error: &anyhow::Error) -> Option<Record
     record.create_failed = true;
     if error.is::<NotStarted>() {
         return Some(record);
+    }
+    // With a label query, only a successful create proves ownership. Keep the intent even
+    // if the failed program printed something that looks like an id.
+    if record.gc.is_some() {
+        return None;
     }
     // Any other error is not about a command that failed: it could not be waited for, or it
     // succeeded with output that is no use.
@@ -861,6 +881,7 @@ mod tests {
             destroy: None,
             destroy_unresolved: None,
             create_failed: false,
+            gc: None,
         };
         export("net", &empty, &mut vars);
         let dir = tempfile::tempdir().unwrap();
@@ -1019,6 +1040,7 @@ mod tests {
             destroy: Some(strings(&["docker", "version"])),
             destroy_unresolved: None,
             create_failed: false,
+            gc: None,
         };
         let err = format!("{:#}", destroy(&record, &gone).unwrap_err());
         assert!(err.contains("does not exist"), "{err}");
@@ -1243,6 +1265,7 @@ mod tests {
             destroy: Some(cat(&out)),
             destroy_unresolved: None,
             create_failed: false,
+            gc: None,
         };
         // The worktree is gone: any existing directory will do.
         let elsewhere = tempfile::tempdir().unwrap();
@@ -1266,6 +1289,7 @@ mod tests {
             destroy: None,
             destroy_unresolved: None,
             create_failed: false,
+            gc: None,
         };
         assert!(!destroy(&nothing, dir.path()).unwrap());
 
@@ -1291,6 +1315,7 @@ mod tests {
             destroy: Some(strings(&["docker", "rm", "-f", "-v", "abc"])),
             destroy_unresolved: None,
             create_failed: false,
+            gc: None,
         };
         let json = serde_json::to_value(&record).unwrap();
         assert!(json.get("destroy_unresolved").is_none(), "{json}");

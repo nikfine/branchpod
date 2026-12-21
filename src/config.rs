@@ -179,7 +179,7 @@ pub(crate) struct CommandSpec {
     /// Argument array run on teardown; may reference this command's captured output.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) destroy: Option<Vec<String>>,
-    /// Argument array listing leftovers by label, one id per line; used by `bp gc`.
+    /// Argument array listing leftovers by label, pod, command and id as TSV; used by `bp gc`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) gc: Option<Vec<String>>,
 }

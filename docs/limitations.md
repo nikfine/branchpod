@@ -19,11 +19,11 @@
   directory are copied by Windows, which then creates the target of such a link; `down` does not remove it. A link
   to an existing file, a file or a junction in the way fails `up`, as on other systems. See the
   [design decisions](design/initial-decisions.md#git-ignored-files).
-- **Only what `destroy` can undo is undone.** Without one, `down` says `nothing to undo`, whatever `create` made. So it
-  does if `destroy` needs the output of a `create` that failed and printed nothing: what that made all the same is not
-  found. If `destroy` fails, `down` exits with `3` until it succeeds, and `up` refuses at that path. If it needs output
-  that is not known or cannot be used, because `up` was killed while `create` ran, say, that stays so: for now the way
-  out is a worktree at another path. There is no command yet that cleans up or forgets such a resource.
+- **Only what `destroy` can undo is undone.** Without one, `down` says `nothing to undo`, whatever `create` made.
+  Without a label query, the same applies if `destroy` needs the output of a failed `create` that printed
+  nothing. A failed `destroy` means `down` exits with `3` until it succeeds, and `up` refuses at that path.
+  If `up` was killed before recording an id that `destroy` needs, repeating `down` cannot help. A saved
+  [label query](config.md#command-label-queries) allows recovery by `gc` only when the worktree is already missing.
 
 ## Services and commands
 
