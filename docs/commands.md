@@ -134,13 +134,21 @@ While `up` runs, more services may follow the first one. `logs -f` without a nam
 or until a second service makes it an error; `logs -f SERVICE` follows as soon as that service is there. Without
 `-f` nothing is waited for: the only service so far is printed, and a line on stderr says that `up` is running.
 
+## Before services start
+
+If there are services to start, `up` runs the optional [readiness hook](config.md#readiness) once after all
+commands, before starting the first service. It does not wait for the services themselves to become ready.
+A hook that cannot start, exits unsuccessfully or times out stops `up`. Fix the cause. On the first `up`,
+if resources were recorded (`incomplete`), run `down` before retrying; otherwise retry `up` (`failed`).
+
 ## Up again
 
 After a reboot, or when a service has died, `up` starts what does not run any more. It destroys nothing, creates
 nothing anew and does not touch services that run. It prints `up again`, or `already up` if no service had to be
 started.
 
-- Services are started again.
+- After the commands, the readiness hook runs only if at least one service needs starting. If the hook
+  fails, services are left alone; retry `up` after fixing the cause (`failed`).
 - The [`start`](config.md#command) of each command is run every time. A command that has a `destroy` but no `start` is
   `left as it is`.
 - Ports stay as they are and are not checked. Files stay as they are, and deleted ones are not brought back.

@@ -49,6 +49,9 @@ pub(crate) struct Config {
     #[serde(default)]
     pub(crate) command: Vec<CommandSpec>,
 
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) readiness: Option<ReadinessSpec>,
+
     /// Long-running processes under the supervisor.
     #[serde(default)]
     pub(crate) service: Vec<ServiceSpec>,
@@ -195,6 +198,13 @@ pub(crate) struct ServiceSpec {
     pub(crate) cwd: Option<String>,
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub(crate) env: std::collections::BTreeMap<String, String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ReadinessSpec {
+    pub(crate) run: Vec<String>,
+    pub(crate) timeout_seconds: u64,
 }
 
 impl Config {
@@ -364,6 +374,17 @@ impl Config {
                     check_argv(argv)
                         .with_context(|| format!("command.{}.{field}", command.name))?;
                 }
+            }
+        }
+
+        if let Some(hook) = &self.readiness {
+            check_argv(&hook.run).context("readiness.run")?;
+            if hook.timeout_seconds == 0
+                || std::time::Instant::now()
+                    .checked_add(std::time::Duration::from_secs(hook.timeout_seconds))
+                    .is_none()
+            {
+                bail!("readiness.timeout_seconds must be positive and fit a deadline");
             }
         }
 

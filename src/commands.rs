@@ -131,7 +131,7 @@ impl fmt::Display for NotStarted {
 impl std::error::Error for NotStarted {}
 
 /// `"; stderr:"` followed by the last lines of `stderr`, indented; empty if there is none.
-fn stderr_tail(stderr: &str) -> String {
+pub(crate) fn stderr_tail(stderr: &str) -> String {
     let lines: Vec<&str> = stderr.trim_end().lines().collect();
     if lines.is_empty() {
         return String::new();

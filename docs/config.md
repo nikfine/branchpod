@@ -99,6 +99,7 @@ range = [9001, 9020]
 | `[port.<name>]` | a port from a range, as `{{port.<name>}}` | releases it |
 | `[[file]]` | a file or directory from the main checkout: `copy`, `reflink`, `link`, `template` | removes it |
 | `[[command]]` | whatever the `create` command creates | runs `destroy` |
+| `[readiness]` | nothing: checks a prerequisite before starting services | nothing |
 | `[[service]]` | a long-running process | stops it, see [below](#service) |
 
 Unknown keys are errors. Names of ports, commands and services match `[a-z][a-z0-9_-]*`, at most 64 characters.
@@ -274,6 +275,24 @@ destroy = ["resource", "remove-if-present", "{{command.cache.stdout}}"]
   `create`, ordinary `down` still runs only the saved `destroy`: design it to clean up the entire resource
   in that case. No label search follows a completed teardown.
 
+### `[readiness]`
+
+An optional command to run once before starting any services, for example to flush a file sync:
+
+```toml
+[readiness]
+run = ["sync-tool", "flush", "{{pod.id}}"]
+timeout_seconds = 30
+```
+
+Both keys are required. `run` is an argument array, without a shell, run at the worktree root.
+`timeout_seconds` is a positive integer. Exit with zero to proceed. The hook must be safe to repeat and
+must not start background work: `branchpod` terminates the remaining process group (Windows: Job Object)
+even on success. A process that leaves the group on Unix is outside its reach.
+
+There is no input. Standard output is discarded. On failure the message can include the tail of standard
+error, so do not print secrets there. The hook is not a resource and has no `destroy`.
+
 ### `[[service]]`
 
 A long-running process. All services of a pod run under one supervisor process, which `up` starts.
@@ -313,7 +332,7 @@ UTF-8. A value is not substituted again.
 | template text, `replace.with` | built-in variables, ports |
 | `command.create`, `command.gc` | and the output of earlier commands |
 | `command.start`, `command.destroy` | and its own output |
-| `service.run`, values of `service.env` | built-in variables, ports, the output of all commands |
+| `readiness.run`, `service.run`, values of `service.env` | built-in variables, ports, the output of all commands |
 
 Nowhere else: not in names, paths, `cwd`, `find` or the keys of `env`.
 

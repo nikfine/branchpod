@@ -628,8 +628,17 @@ destroy = ["docker", "rm", "-f", "-v", "bp-{{pod.id}}"]
   ledger is stale (a lost ledger) and is released first, so the port is bind-checked again.
 - Built-in variables: `pod.id`, `worktree`, `main` (main checkout), `branch`. When one has no value (a
   detached HEAD, a bare repository, a path that is not UTF-8), a reference to it fails and says why.
-- `up` returns once every service is started (its process exists), not once it is ready: readiness
-  hooks are #18.
+- `up` returns once every service is started (its process exists), not once it is ready. The optional
+  `[readiness]` hook checks a prerequisite of starting services, not the services. Run its `run` argument
+  array once under the pod lock after the commands, before the supervisor starts. On resume run it after
+  `start` and the check for stopped services, before replacing any of them. If none need starting, skip
+  even rendering the hook: an unused command output may be empty. Check the supervisor and services
+  again after the hook; restart any that exited during it in the same batch, without repeating the hook.
+  It uses the same variables as services and must be safe to repeat. It creates no resource or ledger entry.
+- `timeout_seconds` is required and positive: a stalled sync must not hold the pod lock indefinitely.
+  Reuse process trees, not supervisor state. Terminate the group or job even after normal exit, before
+  reaping on Unix so its id cannot be reused. Bound the wait for cleanup and stderr separately from the
+  hook: a descendant may still hold the pipe. Failure follows the same retry rules as a failed command.
 - The text output is printed while `up` works: the pod and its worktree before the config is even read, a line
   per resource as soon as it is done, the outcome (`up`, `up again`, `already up`) last. The line tells how long
   the resource took: planning, creating and recording it. The output of commands is not streamed.

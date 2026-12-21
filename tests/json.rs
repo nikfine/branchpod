@@ -8,6 +8,8 @@ use std::process::Command;
 
 use serde_json::{Value, json};
 
+mod common;
+
 struct Setup {
     _tmp: tempfile::TempDir,
     base: PathBuf,
@@ -208,6 +210,36 @@ fn a_pod_from_up_to_down() {
         "schema": 1, "outcome": "no_pod", "path": s.path(), "pod": null, "resources": [],
     });
     assert_eq!((code, down), (0, nothing));
+}
+
+#[test]
+fn readiness_does_not_mix_output_or_arguments_into_json() {
+    common::enter_harmless_job();
+    let run = if cfg!(windows) {
+        r#"['cmd', '/d', '/c', 'echo private-{{port.web}} & echo blocked 1>&2 & exit 7']"#
+    } else {
+        r#"['sh', '-c', 'echo private-{{port.web}}; echo blocked >&2; exit 7']"#
+    };
+    let config = format!(
+        "[port.web]\nrange = [41000,41999]\n[readiness]\nrun = {run}\ntimeout_seconds = 10\n"
+    );
+    let s = Setup::new(Some(&config));
+    // No services: do not run the failing hook.
+    assert_eq!(s.json("up").0, 0);
+    assert_eq!(s.json("down").0, 0);
+    s.configure(&format!(
+        "{config}[[service]]\nname = 'web'\nrun = ['never-start']"
+    ));
+    let (code, doc, stderr) = s.json("up");
+    assert_eq!(code, 1);
+    assert_eq!(doc["error"]["code"], "incomplete");
+    let message = doc["error"]["message"].as_str().unwrap();
+    assert!(
+        message.contains("readiness") && message.contains("blocked"),
+        "{message}"
+    );
+    assert!(!format!("{doc}{stderr}").contains("private-"));
+    assert_eq!(s.json("down").0, 0);
 }
 
 #[test]
