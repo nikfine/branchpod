@@ -81,6 +81,7 @@ dependencies = [
  "clap",
  "directories",
  "dunce",
+ "getrandom",
  "junction",
  "libc",
  "reflink-copy",

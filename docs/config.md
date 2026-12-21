@@ -178,10 +178,11 @@ Anything created by one command and removed by another: a container, a volume, a
 | `start` | array of strings | none | Program and arguments, to start again what `create` made. See below. |
 | `destroy` | array of strings | none | Program and arguments. Without it, `down` runs nothing for this command and says `nothing to undo`. |
 | `output` | `"stdout"` or `"file"` | `"stdout"` | What becomes of the output of `create`, see below. |
-| `gc` | array of strings | none | Accepted but not used yet, and its variables are not checked. |
+| `gc` | array of strings | none | [Label query](#command-label-queries) for missing worktrees. |
 
 **How they run.** Without a shell: no pipes, `&&` or `$VAR`. Standard input is closed, the environment is that of
-`up` or `down`. An exit code other than 0 is a failure, and the end of stderr is shown. There is no time limit.
+`up`, `down` or `gc`. An exit code other than 0 is a failure. Except as described under label queries,
+the end of stderr is shown on failure and there is no time limit.
 
 - `create` and `start` run in the root of the worktree. `destroy` too while it exists, otherwise in the
   [state directory](commands.md#state): have it use absolute paths, such as `{{main}}`.
@@ -227,7 +228,7 @@ built-in variables, ports, the output of earlier commands, and its own output. `
 - Every value in it must be a single line without a NUL character, also before filters: a warning printed next to
   an id must not become part of it. Otherwise `up` fails.
 - If it uses its own `stdout`, `create` must print exactly one line: the id of what it made, and nothing else, also when
-  it fails.
+  it fails. With a label query, the stricter rules below apply instead.
   - If `create` fails and printed one line, `destroy` is run with that, as after a success. `docker run -d` prints the
     id of a container that it created but could not start. The line may be something else, such as an error message, so
     `down` adds a notice.
@@ -240,6 +241,68 @@ built-in variables, ports, the output of earlier commands, and its own output. `
   A name that is known beforehand, such as `example-{{pod.id}}`, or `output = "file"` does not have this problem.
 - It also runs when `create` failed, since the resource may exist in part. It should succeed if there is nothing to
   remove; otherwise `down` keeps exiting with 3. With `output = "file"` the file may then be missing.
+
+### Command label queries
+
+Use `gc` if a command can leave more resources than the id it prints, or if `create` might be
+interrupted before the id is saved. For example, with a hypothetical resource tool:
+
+```toml
+[[command]]
+name = "cache"
+create = ["resource", "make", "bp.pod={{pod.id}}", "bp.command=cache", "bp.attempt={{gc.attempt}}"]
+gc = ["resource", "list-tsv", "bp.pod={{pod.id}}", "bp.command=cache", "bp.attempt={{gc.attempt}}"]
+destroy = ["resource", "remove-if-present", "{{command.cache.stdout}}"]
+```
+
+- Use `output = "stdout"`. A successful `create` must print one full id matching
+  `[A-Za-z0-9][A-Za-z0-9_.-]{0,127}`, optionally followed by LF or CRLF. Use its variable exactly once
+  as a separate argument of `destroy`, not the program name. Use single-line arguments without NULs.
+- Bind each resource to all three labels. `{{gc.attempt}}` is a random 32-digit lowercase hex value
+  saved before `create` starts and reused on every recovery attempt. Include it without a filter in
+  an argument of both `create` and `gc`, not as the program. Neither the worktree path nor the command
+  name distinguishes two machines or two homes sharing a provider.
+- The query must print **actual values read from each resource**, not copies of its filters. Use four
+  fields separated by literal tabs: `bp.pod` value, `bp.command` value, `bp.attempt` value, full id.
+  Return all matches as UTF-8 lines (LF or CRLF), no header, diagnostics or duplicates. No matches means
+  zero bytes and exit 0 unless confirming completion below. A mismatched label, malformed row,
+  nonzero exit, more than 64 KiB of stdout or
+  a timeout (30 seconds, including waiting for stdout to close) rejects the whole result. The query
+  must not leave background processes: timing out the query does not terminate arbitrary descendants.
+- `branchpod gc` uses the saved query and `destroy` in the branchpod home, **not** the current config.
+  It suppresses output from both programs and runs `destroy` once per distinct id in the union of query
+  results and unfinished ids (at most 256), including the original successful id even if not listed.
+  Use a trusted executable and stable account. Ids must be immutable and never reused. `destroy` must
+  match only the exact id, never a prefix, and succeed if already absent. Branchpod cannot check these
+  guarantees or whether the tool reports the labels truthfully.
+- A failed `create` does not supply a trusted id, even if it printed one. If it may have created something,
+  `down` leaves the command for [label recovery](commands.md#garbage-collection). After a successful
+  `create`, ordinary `down` still runs only the saved `destroy`: design it to clean up the entire resource
+  in that case. No label search follows a completed teardown.
+
+#### Interrupted creation
+
+`create` must finish all work synchronously, including on failure. If branchpod recorded its exit
+code (even nonzero), no confirmation is required. If it could not start, there is nothing to query.
+If `up` dies, `create` may still be running. Neither an empty result nor any number of matches proves
+it has finished. Without a recorded exit code, including after a signal or a wait error, the query
+must confirm completion **after** listing all matches. Append one final row with five tab-separated
+fields: the same pod, command and attempt, an **empty** id, and the literal `!complete`:
+
+```text
+POD<TAB>COMMAND<TAB>ATTEMPT<TAB><TAB>!complete
+```
+
+This is a provider assertion, never a resource id. Reject tabs and line breaks in provider fields;
+never translate an id into this row. The provider should check a durable completion record for the
+attempt **before** listing resources, so the list cannot predate the final creation. If in doubt,
+omit the row. `gc` then reports `left` and deletes nothing for this command.
+
+The query receives the saved attempt in its arguments even if `up` died before spawning `create`.
+Expose that identifier in the provider's own inspection tools. If the completion record is missing,
+verify that no creator or queued work can still produce resources for that attempt. Only then mark
+that exact attempt finished at the provider and repeat `branchpod gc`. Absence of a record is not
+proof. Do not edit the ledger or blindly append a confirmation to the query.
 
 ### `[readiness]`
 
@@ -296,8 +359,8 @@ UTF-8. A value is not substituted again.
 | Where | Available |
 |---|---|
 | template text, `replace.with` | built-in variables, ports |
-| `command.create` | and the output of earlier commands |
-| `command.start`, `command.destroy` | and its own output |
+| `command.create`, `command.gc` | built-in variables, ports, earlier command outputs; also `gc.attempt` with a label query |
+| `command.start`, `command.destroy` | built-in variables, ports, earlier command outputs and its own output |
 | `readiness.run`, `service.run`, values of `service.env` | built-in variables, ports, the output of all commands |
 
 Nowhere else: not in names, paths, `cwd`, `find` or the keys of `env`.

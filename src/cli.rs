@@ -456,7 +456,10 @@ fn teardown_result(
         if left > 0 {
             notice(format_args!("{left} resource(s) left behind"));
         }
-        let hint = if left > 0 && report.leftovers().all(|s| s.stuck) {
+        let hint = if report.leftovers().any(|s| s.needs_gc) {
+            "inspect the labelled resources; if the worktree is already missing, run branchpod gc"
+                .to_owned()
+        } else if left > 0 && report.leftovers().all(|s| s.stuck) {
             "remove by hand what still exists, and use a worktree at another path".to_owned()
         } else if collecting {
             "fix the cause and run branchpod gc again".to_owned()

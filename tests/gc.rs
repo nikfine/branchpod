@@ -412,3 +412,7 @@ fn root_inspection_errors_are_reported_only_after_taking_the_lock() {
     assert_eq!(bp(&home, &["gc"], 1)["pods"][0]["outcome"], "failed");
     assert!(pod.join("pod.json").exists());
 }
+
+#[cfg(unix)]
+#[path = "gc/labels.rs"]
+mod labels;
