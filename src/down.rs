@@ -212,7 +212,7 @@ fn destroy(
     match r.kind {
         Kind::Service => {
             let record: services::Record = data(r)?;
-            stop_service(&meta.id, supervisor, &r.name, &record)
+            stop_service(store, &meta.id, supervisor, &r.name, &record)
                 .with_context(|| format!("service {:?}", r.name))?;
         }
         Kind::Supervisor => stop_supervisor(&meta.id, &data(r)?)?,
@@ -247,28 +247,36 @@ fn destroy(
 /// Asks the supervisor to stop the service. When it is gone, the service's process tree is
 /// stopped by its recorded leader or, for an unconfirmed macOS start, its launch receipt.
 pub(crate) fn stop_service(
+    _store: &Store,
     pod: &str,
     supervisor: Option<&supervisor::Record>,
     name: &str,
     record: &services::Record,
 ) -> Result<()> {
-    if let Some(sup) = supervisor {
+    let _stopped_by = if let Some(sup) = supervisor {
         let stop = Request::Stop {
             name: name.to_owned(),
         };
         match supervisor::ask(pod, sup, &stop) {
-            Ok(_) => {}
-            Err(e) if is_gone(sup, &e) => {}
+            Ok(_) => sup.process,
+            Err(e) if is_gone(sup, &e) => None,
             Err(e) => return Err(e),
         }
-    }
+    } else {
+        None
+    };
     // A lost Start reply or a failed ledger append leaves only the intent. Resume
     // uses this same stop before it can replace that intent with another attempt.
     #[cfg(target_os = "macos")]
     if record.process.is_none()
-        && let Some(path) = &record.receipt
+        && let Some(attempt) = &record.receipt
     {
-        proc::receipt::recover(path, supervisor::GRACE)?;
+        // Stop is serialized behind StartGated. A missing socket alone is not
+        // a barrier: the writer could still publish the receipt and allow exec.
+        if _stopped_by != Some(attempt.supervisor) {
+            attempt.require_gone()?;
+        }
+        proc::receipt::recover(&attempt.path(_store, pod), supervisor::GRACE)?;
     }
     // Also after the supervisor answered: it may not know a process recorded for this pod.
     if let Some(process) = record.process
@@ -676,6 +684,15 @@ mod tests {
         assert!(!s.store.pod_dir(&s.meta.id).exists());
     }
 
+    #[cfg(target_os = "macos")]
+    fn attempt(sup: &supervisor::Record) -> services::Attempt {
+        services::Attempt {
+            nonce: 42,
+            supervisor: sup.process.unwrap(),
+            boot: proc::boot_id().unwrap(),
+        }
+    }
+
     /// Starts a supervisor running one long service; records both as `bp up` would.
     fn supervised(s: &Setup, run: Vec<String>) -> (supervisor::Record, services::Record, Reaper) {
         let endpoint = control::new_endpoint(&s.meta.id).unwrap();
@@ -698,7 +715,7 @@ mod tests {
         #[cfg(target_os = "macos")]
         let request = Request::StartGated {
             start: start.clone(),
-            receipt: s.tmp.join("start.json"),
+            receipt: attempt(&sup).path(&s.store, &s.meta.id),
         };
         #[cfg(not(target_os = "macos"))]
         let request = Request::Start(start.clone());
@@ -756,14 +773,74 @@ mod tests {
 
     #[cfg(target_os = "macos")]
     #[test]
+    fn missing_worktree_gc_reopens_the_receipt_under_the_current_home() {
+        let mut s = setup(true);
+        s.store = Store::at(s.meta.worktree.join("../home"));
+        let (sup, mut web, _reaper) = supervised(&s, long_running("web"));
+        let pid = web.process.take().unwrap();
+        let receipt = attempt(&sup);
+        let before = receipt.path(&s.store, &s.meta.id);
+        assert!(before.exists());
+        web.receipt = Some(receipt);
+        let data = serde_json::to_value(web).unwrap();
+        s.record(Kind::Service, "web", vec![Event::Intent { data }]);
+        let supervisor = sup.process.unwrap();
+        proc::kill(supervisor).unwrap();
+        assert!(proc::wait_gone(supervisor, supervisor::EXIT_WAIT));
+        fs::rename(&s.meta.worktree, s.tmp.join("moved")).unwrap();
+        assert!(!before.exists() && proc::is_running(pid));
+
+        let reopened = Store::at(s.tmp.join("home"));
+        let Some(crate::gc::Outcome::Done(_, report)) =
+            crate::gc::collect(&reopened, &s.meta.id, |_| {}).unwrap()
+        else {
+            panic!("expected gc")
+        };
+        assert!(report.is_clean(), "{report:?}");
+        assert!(!proc::is_running(pid));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_missing_socket_is_not_a_barrier_to_a_late_receipt() {
+        let s = setup(true);
+        let (sup, mut web, _reaper) = supervised(&s, long_running("web"));
+        let pid = web.process.take().unwrap();
+        let receipt = attempt(&sup);
+        let path = receipt.path(&s.store, &s.meta.id);
+        // Hide the receipt until after the first stop, as if the writer had not
+        // published it yet. The supervisor still runs but cannot be contacted.
+        let delayed = s.tmp.join("delayed");
+        fs::rename(&path, &delayed).unwrap();
+        web.receipt = Some(receipt);
+        let data = serde_json::to_value(&web).unwrap();
+        s.record(Kind::Service, "web", vec![Event::Intent { data }]);
+        control::remove_stale(&sup.endpoint).unwrap();
+        assert!(stop_service(&s.store, &s.meta.id, None, "web", &web).is_err());
+        let report = s.teardown().unwrap();
+        assert!(
+            report.leftovers().any(|step| step.kind == Kind::Service),
+            "{report:?}"
+        );
+        assert!(!proc::is_running(sup.process.unwrap()) && proc::is_running(pid));
+
+        // Retry with only the service's own intent identifying the original writer.
+        fs::rename(delayed, path).unwrap();
+        let report = s.teardown().unwrap();
+        assert!(report.is_clean(), "{report:?}");
+        assert!(!proc::is_running(pid));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
     fn lost_start_reply_survives_a_failed_down() {
         let s = setup(true);
         let (sup, mut web, _reaper) = supervised(&s, long_running("web"));
         let pid = web.process.take().unwrap();
-        let path = s.tmp.join("start.json");
+        let path = attempt(&sup).path(&s.store, &s.meta.id);
         let receipt = fs::read(&path).unwrap();
         // Recreate what up knows if the supervisor died before answering.
-        web.receipt = Some(path.clone());
+        web.receipt = Some(attempt(&sup));
         web.boot = None;
         let data = serde_json::to_value(web).unwrap();
         s.record(Kind::Service, "web", vec![Event::Intent { data }]);

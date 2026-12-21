@@ -3,6 +3,7 @@
 
 use std::io::{self, Read, Write};
 use std::os::fd::{AsRawFd, RawFd};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
 use std::path::Path;
@@ -95,11 +96,23 @@ fn permit(fd: RawFd, peer: RawFd) -> io::Result<()> {
 /// happened. Never infer ownership from a missing leader. Keep the receipt on
 /// error for the next down; on success it can be removed with the pod.
 pub(crate) fn recover(path: &Path, grace: Duration) -> io::Result<()> {
-    let bytes = match std::fs::read(path) {
+    let file = match std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+    {
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
         result => result?,
     };
-    let receipt: Receipt = serde_json::from_slice(&bytes)?;
+    let metadata = file.metadata()?;
+    if !metadata.is_file() {
+        return Err(io::Error::other("not a regular service receipt"));
+    }
+    // Another pod's receipt could identify a perfectly valid but unrelated group.
+    if metadata.nlink() != 1 {
+        return Err(io::Error::other("service receipt has multiple links"));
+    }
+    let receipt: Receipt = serde_json::from_reader(file)?;
     let leader = receipt.process;
     let group = leader.pid as libc::pid_t;
     if group <= 1 {
@@ -142,6 +155,25 @@ pub(crate) fn recover(path: &Path, grace: Duration) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_receipt_link_cannot_redirect_recovery() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("receipt");
+        std::os::unix::fs::symlink(dir.path().join("missing"), &path).unwrap();
+        assert!(recover(&path, Duration::ZERO).is_err());
+    }
+
+    #[test]
+    fn reject_a_shared_receipt_before_parsing_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let other = dir.path().join("other-receipt");
+        let path = dir.path().join("receipt");
+        std::fs::write(&other, b"not JSON").unwrap();
+        std::fs::hard_link(&other, &path).unwrap();
+        let error = recover(&path, Duration::ZERO).unwrap_err();
+        assert!(error.to_string().contains("multiple links"), "{error}");
+    }
 
     #[test]
     fn no_exec_without_permission() {

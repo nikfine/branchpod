@@ -28,6 +28,8 @@ pub(crate) mod receipt;
 mod unix;
 #[cfg(unix)]
 use unix as sys;
+#[cfg(target_os = "macos")]
+pub(crate) use unix::checked_start_token;
 #[cfg(windows)]
 mod windows;
 #[cfg(windows)]

@@ -354,7 +354,7 @@ fn provision(
     let supervisor = start_supervisor(store, id, launcher, journal, on_item, warnings)?;
     for spec in &config.service {
         let plan = services::plan(spec, &wt.root, vars, &pod_dir)?;
-        start_service(id, &supervisor, &plan, journal, on_item)?;
+        start_service(store, id, &supervisor, &plan, journal, on_item)?;
     }
     Ok(())
 }
@@ -402,6 +402,7 @@ pub(crate) fn start_supervisor(
 
 /// Starts a service under `supervisor` of pod `pod` and records it.
 pub(crate) fn start_service(
+    _store: &Store,
     pod: &str,
     supervisor: &supervisor::Record,
     plan: &services::Plan,
@@ -410,16 +411,25 @@ pub(crate) fn start_service(
 ) -> Result<()> {
     let started = Instant::now();
     let name = &plan.start.name;
+    #[cfg(target_os = "macos")]
+    let (intent, path) = {
+        let attempt = services::Attempt {
+            nonce: u64::from_str_radix(&control::nonce(name), 16)?,
+            supervisor: supervisor.process.context("missing supervisor identity")?,
+            boot: crate::proc::boot_id().context("cannot identify the current boot")?,
+        };
+        let path = attempt.path(_store, pod);
+        let mut intent = plan.record.clone();
+        intent.receipt = Some(attempt);
+        (serde_json::to_value(intent)?, path)
+    };
+    #[cfg(not(target_os = "macos"))]
     let intent = serde_json::to_value(&plan.record)?;
     let record = step(journal, Kind::Service, name, intent, || {
         #[cfg(target_os = "macos")]
         let request = Request::StartGated {
             start: plan.start.clone(),
-            receipt: plan
-                .record
-                .receipt
-                .clone()
-                .context("missing service receipt path")?,
+            receipt: path.clone(),
         };
         #[cfg(not(target_os = "macos"))]
         let request = Request::Start(plan.start.clone());
@@ -430,9 +440,7 @@ pub(crate) fn start_service(
     // Only after Created has been synced. A leftover receipt is ignored and goes
     // away with the pod directory; the next attempt has a different name.
     #[cfg(target_os = "macos")]
-    if let Some(path) = &plan.record.receipt {
-        let _ = crate::fsutil::remove_file_if_exists(path);
-    }
+    let _ = crate::fsutil::remove_file_if_exists(&path);
     on_item(&Item {
         kind: Kind::Service,
         name: name.clone(),

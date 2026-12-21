@@ -318,6 +318,13 @@ pub(crate) fn start_token(pid: u32) -> Option<u64> {
 /// Start time in microseconds, from `proc_pidinfo`.
 #[cfg(target_os = "macos")]
 pub(crate) fn start_token(pid: u32) -> Option<u64> {
+    checked_start_token(pid).ok().flatten()
+}
+
+/// Unlike a status probe, an interrupted start needs evidence of death, not
+/// just the absence of a readable identity.
+#[cfg(target_os = "macos")]
+pub(crate) fn checked_start_token(pid: u32) -> io::Result<Option<u64>> {
     let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
     let size = std::mem::size_of::<libc::proc_bsdinfo>() as libc::c_int;
     // XNU bsd/kern/proc_info.c: arg 1 also looks up an exiting process, which disappears
@@ -334,10 +341,15 @@ pub(crate) fn start_token(pid: u32) -> Option<u64> {
             size,
         )
     };
-    if n != size || info.pbi_status == libc::SZOMB {
-        return None;
+    if n != size {
+        let error = io::Error::last_os_error();
+        if n <= 0 && error.raw_os_error() == Some(libc::ESRCH) {
+            return Ok(None);
+        }
+        return Err(error);
     }
-    Some(info.pbi_start_tvsec * 1_000_000 + info.pbi_start_tvusec)
+    Ok((info.pbi_status != libc::SZOMB)
+        .then_some(info.pbi_start_tvsec * 1_000_000 + info.pbi_start_tvusec))
 }
 
 /// Elsewhere: existence only, no protection against pid reuse.

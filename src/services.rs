@@ -33,7 +33,42 @@ pub(crate) struct Record {
     /// A single start attempt, only while the process identity is not yet committed.
     #[cfg(target_os = "macos")]
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) receipt: Option<PathBuf>,
+    pub(crate) receipt: Option<Attempt>,
+}
+
+/// A socket may disappear during StartGated. Keep the identity of the only
+/// process that can still grant permission, even if its own record is replaced.
+#[cfg(target_os = "macos")]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct Attempt {
+    pub(crate) nonce: u64,
+    pub(crate) supervisor: ProcId,
+    pub(crate) boot: String,
+}
+
+#[cfg(target_os = "macos")]
+impl Attempt {
+    // Never replay an absolute path from another invocation: even an absolute
+    // home can contain a worktree/.. component that no longer resolves.
+    pub(crate) fn path(&self, store: &crate::pod::Store, pod: &str) -> PathBuf {
+        store
+            .pod_dir(pod)
+            .join(format!("start-{:016x}.json", self.nonce))
+    }
+
+    pub(crate) fn require_gone(&self) -> Result<()> {
+        if proc::boot_id().context("cannot identify the current boot")? != self.boot {
+            return Ok(());
+        }
+        let pid = self.supervisor.pid;
+        let start = proc::checked_start_token(pid)
+            .with_context(|| format!("cannot verify that supervisor {pid} has exited"))?;
+        anyhow::ensure!(
+            start != Some(self.supervisor.start),
+            "supervisor {pid} can still authorize the service start; retry after it exits"
+        );
+        Ok(())
+    }
 }
 
 impl Record {
@@ -95,8 +130,6 @@ fn plan_inner(spec: &ServiceSpec, root: &Path, vars: &Vars, pod_dir: &Path) -> R
         None => root.to_path_buf(),
     };
     let log = log_path(pod_dir, &spec.name);
-    #[cfg(target_os = "macos")]
-    let receipt = pod_dir.join(format!("start-{}.json", crate::control::nonce(&spec.name)));
     Ok(Plan {
         start: Start {
             name: spec.name.clone(),
@@ -112,7 +145,7 @@ fn plan_inner(spec: &ServiceSpec, root: &Path, vars: &Vars, pod_dir: &Path) -> R
             process: None,
             boot: None,
             #[cfg(target_os = "macos")]
-            receipt: Some(receipt),
+            receipt: None,
         },
     })
 }
@@ -151,6 +184,19 @@ mod tests {
         assert_eq!(plan.record.log.as_ref(), Some(&plan.start.log));
         let json = serde_json::to_string(&plan.record).unwrap();
         assert!(!json.contains("s-8003"), "{json}");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_matching_writer_only_blocks_the_same_boot() {
+        let mut attempt = Attempt {
+            nonce: 1,
+            supervisor: proc::identify(std::process::id()).unwrap(),
+            boot: proc::boot_id().unwrap(),
+        };
+        assert!(attempt.require_gone().is_err());
+        attempt.boot.push_str("-other");
+        attempt.require_gone().unwrap();
     }
 
     #[test]

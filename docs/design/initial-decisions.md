@@ -258,14 +258,19 @@ One supervisor process per worktree, no global daemon; control over a local sock
     cgroups via `systemd-run --user --scope` when available remain planned (#15).
 - **macOS (#16).** Each service leads its own process group. A queue observes exits, but cannot stop
   a group when the supervisor itself is killed. Even before `up` receives the answer, a start must be
-  recoverable. The intent names a fresh receipt in the pod directory. Protocol v1 adds `start_gated`
-  with that required path: an old supervisor must reject it before spawning, not ignore an extra field
+  recoverable. The intent records a numeric nonce and the supervisor's pid, start token and boot id.
+  Resolve the receipt name from that nonce in the current pod directory: a former path to the same
+  home may no longer work after the worktree is removed. Protocol v1 adds `start_gated`
+  with the required receipt path: an old supervisor must reject it before spawning, not ignore an extra field
   on `start`. No retry with `start`; new supervisors still accept it from old clients without this guarantee.
   - After fork and before exec the child sends its pid over a private socket pair. A supervisor thread
     writes pid, start token and boot id atomically and durably to the receipt before permitting exec.
     No permission (including EOF) means no service. The supervisor still never writes the ledger.
     `up` may discard the receipt only after syncing the service identity to the ledger.
-  - With only the intent, `down` and a restart by `up` consult that receipt. No receipt means no permission.
+  - With only the intent, `down` and a restart by `up` consult the receipt only after the original
+    supervisor answers `stop` (serialized after the start) or is known to have exited. A missing socket,
+    an unreadable process or a replacement supervisor is not proof: leave the service for a retry.
+    Only then does a missing receipt mean no permission.
     A different boot rules out survivors. Otherwise check the leader's pid, start token and group before
     each signal, including escalation. These checks and `killpg` are not atomic. If the group exists but
     ownership cannot be proved (including a missing leader), leave it and the receipt for a retry rather
