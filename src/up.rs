@@ -773,11 +773,19 @@ pub(crate) mod tests {
         drop(ledger);
 
         let second = run(&r, &text).unwrap();
-        let summary = |report: Ran| -> Vec<(Kind, String, String)> {
-            let items = report.items.into_iter();
-            items.map(|i| (i.kind, i.name, i.detail)).collect()
-        };
-        assert_eq!(summary(second), summary(first));
+        for run in [first, second] {
+            let [port, command] = run.items.as_slice() else {
+                panic!("unexpected items: {:?}", run.items);
+            };
+            assert_eq!((port.kind, port.name.as_str()), (Kind::Port, "web"));
+            // Another process may have taken the first port between runs.
+            assert!((41000..=41999).contains(&port.detail.parse::<u16>().unwrap()));
+            assert_eq!(
+                (command.kind, command.name.as_str()),
+                (Kind::Command, "app")
+            );
+            assert_eq!(command.detail, "x");
+        }
         assert!(resources(&r).iter().all(|s| s.status == Status::Live));
     }
 

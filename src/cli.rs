@@ -162,6 +162,42 @@ fn document(document: &Value) {
     let _ = print_document(document);
 }
 
+/// `bp prune`.
+pub fn prune(
+    path: Option<&Path>,
+    scan: Option<&Path>,
+    yes: bool,
+    force: bool,
+    json: bool,
+) -> Result<ExitCode> {
+    let store = pod::Store::open()?;
+    let (outcome, candidates) = match (path, scan) {
+        (None, Some(dir)) if !yes && !force => ("scan", crate::prune::scan(&store, dir)?),
+        (Some(path), None) => (
+            if yes { "removed" } else { "dry_run" },
+            vec![crate::prune::one(&store, path, yes, force)?],
+        ),
+        _ => bail!("expected one path or --scan DIR"),
+    };
+    if json {
+        let result = json!({"schema": SCHEMA, "outcome": outcome, "candidates": candidates});
+        if yes {
+            document(&result);
+        } else {
+            print_document(&result)?;
+        }
+    } else {
+        for item in candidates {
+            print_out(&format!(
+                "{outcome}: {} ({})",
+                item.path.display(),
+                item.description()
+            ))?;
+        }
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
 /// `bp status`.
 pub fn status(path: Option<&OsStr>, json: bool) -> Result<ExitCode> {
     let store = pod::Store::open()?;

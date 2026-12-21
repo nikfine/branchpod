@@ -43,6 +43,7 @@ mod podlock;
 mod ports;
 mod proc;
 mod program;
+mod prune;
 mod report;
 mod resume;
 mod services;

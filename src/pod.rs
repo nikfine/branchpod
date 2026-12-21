@@ -177,6 +177,10 @@ impl Store {
     }
 
     pub(crate) fn list(&self) -> Result<Vec<PodMeta>> {
+        self.read_pods(false)
+    }
+
+    pub(crate) fn read_pods(&self, strict: bool) -> Result<Vec<PodMeta>> {
         let dir = self.home.join("pods");
         let entries = match fs::read_dir(&dir) {
             Ok(entries) => entries,
@@ -187,11 +191,14 @@ impl Store {
         for entry in entries {
             let path = entry?.path().join("pod.json");
             // Being replaced, it may not open for a moment on Windows.
-            if let Ok(bytes) = crate::fsutil::retry(|| fs::read(&path)) {
-                let meta: PodMeta = serde_json::from_slice(&bytes)
-                    .with_context(|| format!("cannot parse {}", path.display()))?;
-                pods.push(meta);
-            }
+            let bytes = match crate::fsutil::retry(|| fs::read(&path)) {
+                Ok(bytes) => bytes,
+                Err(e) if !strict || e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(e).with_context(|| format!("cannot read {}", path.display())),
+            };
+            let meta: PodMeta = serde_json::from_slice(&bytes)
+                .with_context(|| format!("cannot parse {}", path.display()))?;
+            pods.push(meta);
         }
         pods.sort_by(|a, b| a.id.cmp(&b.id));
         Ok(pods)
