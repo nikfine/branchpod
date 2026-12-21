@@ -29,6 +29,8 @@ use unix as sys;
 mod windows;
 #[cfg(windows)]
 use windows as sys;
+#[cfg(windows)]
+pub(crate) use windows::Security;
 
 /// Longest line accepted, so that a broken peer cannot make us read without end.
 const MAX_LINE: u64 = 1 << 20;

@@ -44,7 +44,7 @@ when the supervisor of the pod has not answered for 10 seconds, which it may nee
 ## Doctor
 
 `doctor` uses the same configuration as `config` for PATH but always asks Git about the **main checkout**.
-It needs a main checkout and a configuration, not a pod. It creates nothing. It checks which paths the rules
+It needs a main checkout and a configuration, not a pod. It creates no resources. It checks which paths the rules
 mention, not whether `up` would succeed.
 
 Each [`[[file]]`](config.md#file) covers its `source` (by default `path`) and everything under it, even with
@@ -393,3 +393,31 @@ before you pass it on.
 
 Version 0.2 kept edited files in `saved/<pod id>/<time>/`, and may have left a partial copy next to them. Nothing uses or
 removes them any more: delete the whole `saved` directory once you do not need it, and mind that it may hold secrets.
+
+## Run log
+
+If a hook failed without showing its output, look in `runs/` in the [state directory](#state).
+Text `branchpod status` points to the log if the last `up` or `down` to report a result under the
+pod lock failed. A waiter does not replace that result. Failures before taking the lock (including
+configuration errors), interruptions and a `down` that found no pod have no such update. Look for
+recent files in `runs/` directly in those cases. The hint is not part of `--json`.
+
+Each user command after argument parsing writes a separate `<run_id>.jsonl`, even `status` and
+`doctor`. It records the CLI arguments, start time, resolved pod when known, ledger operations
+(kind, name, operation and time), error code when available, exit code and elapsed milliseconds.
+For errors collected by `gc`, `pod` names the affected pod or is `null` for the registry as a whole.
+The same `run_id` is on new ledger entries, including those later moved to `history/`. No exit
+record can mean a running command, an interruption or a write failure. An incomplete last line
+can be ignored. Help, usage errors and the internal supervisor are not logged here.
+
+**Review before sharing.** Arguments, paths and resource names can be sensitive. This first version
+records no environment, child arguments, child output, raw errors or ledger payloads. It does not
+trace individual steps or lock waits. Files are created with mode 0600 in a 0700 directory on Unix,
+with access for the current user and SYSTEM on Windows. Use a private state directory on a filesystem
+that enforces these permissions. Logging is best effort; a linked home or `runs/`, unsafe Unix
+permissions or a write failure can leave no log. Diagnostics never replace a command's result.
+
+Cleanup runs at most once a minute when commands finish. Successful runs keep up to 16 MiB for up
+to seven days. Nonzero exits and interrupted runs have a separate 16 MiB budget and stay for seven
+days even over budget, at most thirty days before the next cleanup. Active writers are skipped.
+These limits do not apply to service logs or ledger history.

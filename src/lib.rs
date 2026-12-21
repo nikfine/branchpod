@@ -48,6 +48,7 @@ mod prune;
 mod readiness;
 mod report;
 mod resume;
+mod runlog;
 mod services;
 mod status;
 mod supervisor;

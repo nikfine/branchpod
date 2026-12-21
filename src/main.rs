@@ -162,7 +162,10 @@ fn main() -> ExitCode {
         | Cmd::Gc { json } => json,
         Cmd::Logs { .. } | Cmd::Supervise { .. } => false,
     };
-    run(cli).unwrap_or_else(|e| cli::fail(&e, json))
+    if matches!(cli.command, Cmd::Supervise { .. }) {
+        return run(cli).unwrap_or_else(|e| cli::fail(&e, false));
+    }
+    cli::logged(|| run(cli).unwrap_or_else(|e| cli::fail(&e, json)))
 }
 
 fn run(cli: Cli) -> Result<ExitCode> {

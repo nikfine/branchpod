@@ -134,7 +134,7 @@ pub(crate) fn up(
     config: &Config,
     launcher: &Launcher,
     on_wait: impl FnOnce(Option<&Holder>),
-    mut on_item: impl FnMut(&Item),
+    on_item: impl FnMut(&Item),
 ) -> Result<Report> {
     let main = wt.main_checkout.as_deref();
     let needs_main = config.file.iter().any(|f| f.mode != FileMode::Ignore);
@@ -158,6 +158,20 @@ pub(crate) fn up(
     let id = pod::pod_id(&wt.root);
     let _lock = store.lock_pod(&id, "up", on_wait)?;
 
+    let result = up_locked(store, wt, config, launcher, on_item, id.clone());
+    crate::runlog::outcome(&id, result.is_err());
+    result
+}
+
+fn up_locked(
+    store: &Store,
+    wt: &Worktree,
+    config: &Config,
+    launcher: &Launcher,
+    mut on_item: impl FnMut(&Item),
+    id: String,
+) -> Result<Report> {
+    let main = wt.main_checkout.as_deref();
     let existing = live(store.resources(&id)?);
     if !existing.is_empty() {
         let report = resume::resume(store, wt, config, launcher, &id, &existing, &mut on_item)?;

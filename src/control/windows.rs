@@ -120,10 +120,10 @@ fn wide(text: &str) -> Vec<u16> {
 
 /// A security descriptor granting access to the current user and SYSTEM only. The default
 /// one of a named pipe also lets everyone, anonymous included, open it for reading.
-struct Security(PSECURITY_DESCRIPTOR);
+pub(crate) struct Security(PSECURITY_DESCRIPTOR);
 
 impl Security {
-    fn current_user_only() -> io::Result<Security> {
+    pub(crate) fn current_user_only() -> io::Result<Security> {
         let sid = current_user_sid()?;
         Security::new(&format!("D:P(A;;GA;;;{sid})(A;;GA;;;SY)"))
     }
@@ -146,7 +146,7 @@ impl Security {
         Ok(Security(descriptor))
     }
 
-    fn attributes(&self) -> SECURITY_ATTRIBUTES {
+    pub(crate) fn attributes(&self) -> SECURITY_ATTRIBUTES {
         SECURITY_ATTRIBUTES {
             nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
             lpSecurityDescriptor: self.0,

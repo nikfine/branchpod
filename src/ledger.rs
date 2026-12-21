@@ -102,6 +102,8 @@ pub(crate) enum Event {
 pub(crate) struct Entry {
     pub(crate) v: u32,
     pub(crate) ts_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) run_id: Option<String>,
     pub(crate) kind: Kind,
     pub(crate) name: String,
     #[serde(flatten)]
@@ -196,6 +198,7 @@ impl Ledger {
         let entry = Entry {
             v: entry_version(kind, &event),
             ts_ms: now_ms(),
+            run_id: crate::runlog::id(),
             kind,
             name: name.to_owned(),
             event,
@@ -205,7 +208,9 @@ impl Ledger {
         self.file
             .write_all(&line)
             .and_then(|()| self.file.sync_data())
-            .with_context(|| format!("cannot write ledger {}", self.path.display()))
+            .with_context(|| format!("cannot write ledger {}", self.path.display()))?;
+        crate::runlog::record(&entry);
+        Ok(())
     }
 
     /// A crash mid-write can leave a last line without its newline. Terminate it so the next
