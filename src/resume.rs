@@ -565,6 +565,213 @@ mod tests {
         assert!(!proc::is_running(new_web) && !proc::is_running(new_sup));
     }
 
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn sweep(r: &Repo) -> crate::gc::ServiceSweep {
+        use crate::gc::{self, ServiceSweep};
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            match gc::collect(&r.store, &id(r), |_| panic!("teardown")).unwrap() {
+                Some(gc::Outcome::Services(Ok(ServiceSweep::Busy)))
+                    if Instant::now() < deadline =>
+                {
+                    std::thread::sleep(Duration::from_millis(25));
+                }
+                Some(gc::Outcome::Services(result)) => return result.unwrap(),
+                _ => panic!("expected a service sweep"),
+            }
+        }
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn gc_requires_supervisor_exit_and_preserves_resume() {
+        use crate::gc::ServiceSweep::{Checked, Left};
+        let r = setup();
+        let config = config(&["web"]);
+        let (first, _reaper) = up(&r, &config);
+        let meta = first.unwrap().report.pod;
+        wait_for_service(&r, "web");
+        let sup = status::supervisor_record(&resources(&r)).unwrap();
+        let web = process(&r, "web");
+        control::remove_stale(&sup.endpoint).unwrap();
+        let before = ledger(&r);
+        assert!(matches!(sweep(&r), Checked(v) if v.is_empty()));
+        assert_eq!(ledger(&r), before);
+        assert!(proc::is_running(web));
+        let sup = sup.process.unwrap();
+        proc::kill(sup).unwrap();
+        assert!(proc::wait_gone(sup, Duration::from_secs(10)));
+        meta.mark.as_ref().unwrap().remove().unwrap();
+        assert!(matches!(sweep(&r), Left(_)));
+        assert_eq!(ledger(&r), before);
+        meta.mark.as_ref().unwrap().write().unwrap();
+        fs::write(r.linked.join(".env"), "edited").unwrap();
+        assert!(
+            matches!(sweep(&r), Checked(v) if matches!(&v[..], [(name, Ok(()))] if name == "web"))
+        );
+        assert!(!proc::is_running(web));
+        let state = resources(&r);
+        let pending = state.iter().find(|r| r.kind == Kind::Service).unwrap();
+        assert_eq!(pending.status, Status::Pending);
+        for field in ["process", "boot", "receipt", "scope"] {
+            assert!(pending.data.get(field).is_none());
+        }
+        let after = ledger(&r);
+        assert!(matches!(sweep(&r), Checked(v) if v.is_empty()));
+        assert_eq!(ledger(&r), after);
+        assert_eq!(starts(&r), 0);
+        let mut log = Ledger::open(&r.store.ledger_path(&id(&r))).unwrap();
+        log.record(Kind::Service, "old", Event::Destroyed).unwrap();
+        drop(log);
+        r.store
+            .write_meta(&meta.with(Some(Unfinished::Down)))
+            .unwrap();
+        assert!(
+            crate::gc::collect(&r.store, &id(&r), |_| panic!())
+                .unwrap()
+                .is_none()
+        );
+        assert!(run(&r, &config).unwrap_err().is::<DownFirst>());
+        r.store.write_meta(&meta).unwrap();
+        let (again, _reaper) = up(&r, &config);
+        assert_eq!(again.unwrap().report.outcome, Outcome::Restarted);
+        assert_eq!(fs::read_to_string(r.linked.join(".env")).unwrap(), "edited");
+        assert!(proc::is_running(process(&r, "web")));
+        // A direct down after gc also accepts the pending service.
+        end([process(&r, "supervisor"), process(&r, "web")]);
+        assert!(matches!(sweep(&r), Checked(v) if matches!(&v[..], [(_, Ok(()))])));
+        down(&r);
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn gc_service_stays_degraded_if_resume_only_started_the_supervisor() {
+        let r = setup();
+        let config = config(&["web"]);
+        let (first, _reaper) = up(&r, &config);
+        let meta = first.unwrap().report.pod;
+        let id = id(&r);
+        wait_for_service(&r, "web");
+        let sup = status::supervisor_record(&resources(&r)).unwrap();
+        end([sup.process.unwrap(), process(&r, "web")]);
+        assert!(
+            matches!(sweep(&r), crate::gc::ServiceSweep::Checked(v) if matches!(&v[..], [(_, Ok(()))]))
+        );
+        control::remove_stale(&sup.endpoint).unwrap();
+        up::start_supervisor(
+            &r.store,
+            &id,
+            &crate::test_support::launcher(),
+            &mut Journal::open(&r.store, &id).unwrap(),
+            &mut |_| {},
+            &mut Vec::new(),
+        )
+        .unwrap();
+        let _new = reap_pod(&r.store, &id);
+        let report = status::look(
+            &r.store.pod_dir(&id),
+            || {
+                Ok(Some(status::Recorded {
+                    meta: meta.clone(),
+                    resources: resources(&r),
+                }))
+            },
+            |_| None,
+        )
+        .unwrap()
+        .unwrap();
+        let health = serde_json::to_value(report.health).unwrap();
+        assert_eq!(health["state"], "degraded");
+        assert_eq!(health["problems"][0]["name"], "web");
+        assert_eq!(health["problems"][0]["state"], "not_started");
+        down(&r);
+    }
+
+    #[test]
+    fn a_destroyed_service_requires_down_even_without_the_teardown_flag() {
+        let r = setup();
+        let config = config(&["web"]);
+        let (first, _reaper) = up(&r, &config);
+        assert_eq!(first.unwrap().report.pod.unfinished, None);
+        let sup = status::supervisor_record(&resources(&r)).unwrap();
+        supervisor::ask(
+            &id(&r),
+            &sup,
+            &supervisor::Request::Stop { name: "web".into() },
+        )
+        .unwrap();
+        Ledger::open(&r.store.ledger_path(&id(&r)))
+            .unwrap()
+            .record(Kind::Service, "web", Event::Destroyed)
+            .unwrap();
+        let before = ledger(&r);
+        assert!(run(&r, &config).unwrap_err().is::<DownFirst>());
+        assert_eq!(ledger(&r), before);
+        down(&r);
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn gc_recovers_a_lost_start_only_after_the_original_writer_exits() {
+        use crate::gc::ServiceSweep::Checked;
+        use std::os::unix::process::CommandExt;
+        let r = setup();
+        let (first, _reaper) = up(&r, &config(&[]));
+        first.unwrap();
+        let me = proc::identify(std::process::id()).unwrap();
+        let gone = ProcId {
+            start: me.start ^ 1,
+            ..me
+        };
+        let mut ledger = Ledger::open(&r.store.ledger_path(&id(&r))).unwrap();
+        let data = serde_json::json!({"endpoint":"unused", "process":gone});
+        ledger
+            .record(Kind::Supervisor, "supervisor", Event::Created { data })
+            .unwrap();
+        let mut child = std::process::Command::new("sleep")
+            .arg("30")
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        let leader = proc::identify(child.id()).unwrap();
+        let boot = proc::boot_id().unwrap();
+        let attempt = services::Attempt {
+            nonce: 1,
+            supervisor: me,
+            boot: boot.clone(),
+        };
+        let path = attempt.path(&r.store, &id(&r));
+        let mut data = serde_json::json!({"cwd":r.linked,"run":["sleep"],"receipt":attempt});
+        ledger
+            .record(Kind::Service, "web", Event::Intent { data: data.clone() })
+            .unwrap();
+        let left = || assert!(matches!(sweep(&r), Checked(v) if matches!(&v[..], [(_, Err(_))])));
+        left(); // No receipt yet; the original writer could still publish one.
+        data["receipt"]["supervisor"] = serde_json::json!(gone);
+        ledger
+            .record(Kind::Service, "web", Event::Intent { data })
+            .unwrap();
+        drop(ledger);
+        #[cfg(target_os = "linux")]
+        {
+            // An invalid invocation must never fall back to the matching group.
+            let receipt = serde_json::json!({"process":leader,"boot":boot,"scope":{
+                "token":"0000000000000001", "invocation":vec![0u8;16],
+                "group":"/test/branchpod-0000000000000001.scope"}});
+            fs::write(&path, receipt.to_string()).unwrap();
+            left();
+            assert!(child.try_wait().unwrap().is_none());
+        }
+        fs::write(
+            path,
+            serde_json::json!({"process":leader,"boot":boot}).to_string(),
+        )
+        .unwrap();
+        let reaper = std::thread::spawn(move || child.wait().unwrap());
+        assert!(matches!(sweep(&r), Checked(v) if matches!(&v[..], [(_, Ok(()))])));
+        assert!(!reaper.join().unwrap().success());
+    }
+
     #[test]
     fn a_healthy_pod_is_not_touched() {
         let r = setup();
@@ -1120,7 +1327,8 @@ exec sleep 90''', 'test', '$literal value']
         };
         let mut previous = None;
         let mut reapers = Vec::new();
-        for attempt in 1..=2 {
+        // Exercise gc, then resume without gc, then down.
+        for attempt in 1..=3 {
             let (result, mut reaper) = up(&r, &config);
             result.unwrap();
             if let Some(old) = previous {
@@ -1163,8 +1371,22 @@ exec sleep 90''', 'test', '$literal value']
             assert!(proc::wait_gone(sup, Duration::from_secs(5)));
             assert!(proc::wait_gone(web, Duration::from_secs(5)));
             assert!(proc::is_running(child));
+            if attempt == 1 {
+                let crate::gc::ServiceSweep::Checked(results) = sweep(&r) else {
+                    panic!("expected service result")
+                };
+                assert_eq!(results.len(), 1);
+                if group.is_some() {
+                    assert!(results[0].1.is_ok(), "{results:?}");
+                    assert!(!proc::is_running(child));
+                } else {
+                    // A plain group without its leader cannot be verified by gc.
+                    assert!(results[0].1.is_err());
+                    assert!(proc::is_running(child));
+                }
+            }
             previous = Some(child);
-            // Keep the escaped process alive until the next up or down.
+            // Keep the reaper until the next up or down.
             reapers.push(reaper);
         }
         down(&r);

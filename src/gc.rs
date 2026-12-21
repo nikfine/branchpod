@@ -1,4 +1,7 @@
-//! Collect pods whose worktree root has gone away, not merely ceased to be a git worktree.
+//! Collect missing worktrees, orphaned services and stale port registrations.
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod orphans;
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -112,7 +115,23 @@ pub(crate) fn read_meta(store: &Store, id: &str) -> Result<Option<PodMeta>> {
     Ok(Some(meta))
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[derive(Debug)]
+pub(crate) enum ServiceError {
+    Left(anyhow::Error),
+    Failed(anyhow::Error),
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(crate) enum ServiceSweep {
+    Busy,
+    Left(anyhow::Error),
+    Checked(Vec<(String, Result<(), ServiceError>)>),
+}
+
 pub(crate) enum Outcome {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    Services(Result<ServiceSweep>),
     Busy(Option<PodMeta>),
     Done(PodMeta, down::Report),
 }
@@ -125,7 +144,12 @@ pub(crate) fn collect(
     let meta = read_meta(store, id)?;
     if let Some(meta) = &meta {
         // Inspection errors may be transient during up/down. Only report them under lock.
-        if matches!(metadata(&meta.worktree), Ok(Some(_))) {
+        if let Ok(Some(_root)) = metadata(&meta.worktree) {
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            if _root.is_dir() && matches!(meta.unfinished, None | Some(crate::pod::Unfinished::Up))
+            {
+                return Ok(Some(Outcome::Services(orphans::collect(store, meta))));
+            }
             return Ok(None);
         }
     } else if metadata(&store.ledger_path(id))?.is_none() {
@@ -139,6 +163,18 @@ pub(crate) fn collect(
         );
     }
     collect_candidate(store, id, meta, starting)
+}
+
+fn check_ledger(store: &Store, id: &str) -> Result<()> {
+    let ledger = store.ledger_path(id);
+    if let Some(file) = metadata(&ledger)? {
+        ensure!(file.is_file(), "not a regular ledger");
+        ensure!(
+            crate::fsutil::single_link(&ledger, &file)?,
+            "ledger has multiple links"
+        );
+    }
+    Ok(())
 }
 
 fn collect_candidate(
@@ -170,14 +206,7 @@ fn collect_candidate(
         parent.display()
     );
     fs::read_dir(parent).with_context(|| format!("cannot open {}", parent.display()))?;
-    let ledger = store.ledger_path(id);
-    if let Some(file) = metadata(&ledger)? {
-        ensure!(file.is_file(), "not a regular ledger");
-        ensure!(
-            crate::fsutil::single_link(&ledger, &file)?,
-            "ledger has multiple links"
-        );
-    }
+    check_ledger(store, id)?;
     // An offline parent may have returned with the worktree during the checks above.
     if metadata(root)?.is_some() {
         return Ok(None);
