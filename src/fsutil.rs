@@ -5,6 +5,37 @@ use std::io::{self, Write};
 use std::path::Path;
 use std::time::Duration;
 
+/// A FIFO can block open itself, before the caller even gets to try_lock. Check both the
+/// name and the handle; on Unix also guard against a substitution between the two.
+pub(crate) fn open_regular(path: &Path, options: &mut fs::OpenOptions) -> io::Result<fs::File> {
+    let invalid = || {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("not a regular file: {}", path.display()),
+        )
+    };
+    match fs::symlink_metadata(path) {
+        Ok(meta) if !meta.is_file() => return Err(invalid()),
+        Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
+        _ => {}
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        options.custom_flags(windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    let file = options.open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(invalid());
+    }
+    Ok(file)
+}
+
 #[cfg(unix)]
 pub(crate) fn single_link(_: &Path, file: &fs::Metadata) -> io::Result<bool> {
     use std::os::unix::fs::MetadataExt;

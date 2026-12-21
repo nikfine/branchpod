@@ -123,6 +123,75 @@ fn a_broken_pod_does_not_hide_unrelated_orphans_or_lose_its_ports() {
     );
 }
 
+const ORPHAN: &str = r#"{"v":1,"ports":{"20000":{"pod":"a-12345678","name":"web"}}}"#;
+
+#[test]
+fn a_redirected_locks_directory_cannot_lose_a_foreign_holder() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path().join("home");
+    let other = tmp.path().join("other");
+    fs::create_dir_all(home.join("pods")).unwrap();
+    fs::create_dir(&other).unwrap();
+    let holder = other.join("a-12345678.holder");
+    fs::write(&holder, "foreign").unwrap();
+    fs::write(home.join("ports.json"), ORPHAN).unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&other, home.join("locks")).unwrap();
+    #[cfg(windows)]
+    junction::create(&other, home.join("locks")).unwrap();
+    assert_eq!(bp(&home, &["gc"], 1)["port_gc"][0]["outcome"], "failed");
+    assert_eq!(fs::read_to_string(holder).unwrap(), "foreign");
+    assert!(!other.join("a-12345678.lock").exists());
+    assert_eq!(fs::read_to_string(home.join("ports.json")).unwrap(), ORPHAN);
+}
+
+#[cfg(unix)]
+#[test]
+fn lock_fifos_and_symlinks_are_rejected_without_waiting_for_a_reader() {
+    use std::process::Stdio;
+    use std::time::{Duration, Instant};
+    for path in ["ports.lock", "locks/a-12345678.lock"] {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path();
+        fs::create_dir(home.join("pods")).unwrap();
+        fs::create_dir(home.join("locks")).unwrap();
+        let file = home.join("ports.json");
+        fs::write(&file, ORPHAN).unwrap();
+        let lock = home.join(path);
+        assert!(
+            Command::new("mkfifo")
+                .arg(&lock)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let mut child = Command::new(env!("CARGO_BIN_EXE_branchpod"))
+            .env("BRANCHPOD_HOME", home)
+            .args(["gc", "--json"])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while child.try_wait().unwrap().is_none() {
+            if Instant::now() >= deadline {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!("gc blocked opening {path}");
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let out = child.wait_with_output().unwrap();
+        assert_eq!(out.status.code(), Some(1), "{out:?}");
+        assert_eq!(fs::read_to_string(&file).unwrap(), ORPHAN);
+        fs::remove_file(&lock).unwrap();
+        fs::write(home.join("target"), "").unwrap();
+        std::os::unix::fs::symlink(home.join("target"), &lock).unwrap();
+        assert_eq!(bp(home, &["gc"], 1)["port_gc"][0]["outcome"], "failed");
+        assert_eq!(fs::read_to_string(file).unwrap(), ORPHAN);
+    }
+}
+
 #[test]
 fn sweep_never_repairs_or_replaces_an_ambiguous_registry() {
     let tmp = tempfile::tempdir().unwrap();
@@ -132,6 +201,9 @@ fn sweep_never_repairs_or_replaces_an_ambiguous_registry() {
     for data in [
         "{",
         r#"{"v":2,"ports":{}}"#,
+        r#"[1,{"20000":{"pod":"a-12345678","name":"web"}}]"#,
+        r#"{"v":1,"ports":{"20000":["a-12345678","web"]}}"#,
+        r#"{"v":1,"ports":{"20000":{"pod":"a-12345678","name":"web","name":"api"}}}"#,
         r#"{"v":1,"ports":{"20000":{"pod":"../bad-12345678","name":"web"}}}"#,
         r#"{"v":1,"ports":{"20000":{"pod":"a-12345678","name":"web","extra":1}}}"#,
         r#"{"v":1,"ports":{"20000":{"pod":"a-12345678","name":"web"},"20000":{"pod":"b-12345678","name":"web"}}}"#,

@@ -65,6 +65,31 @@ fn valid_id(id: &str) -> bool {
     })
 }
 
+// Derived struct deserializers also accept positional arrays. Require an object without
+// going through serde_json::Value, which would lose duplicate keys before validation.
+struct Object<T>(T);
+
+impl<'de, T: Deserialize<'de>> Deserialize<'de> for Object<T> {
+    fn deserialize<D: serde::Deserializer<'de>>(de: D) -> Result<Self, D::Error> {
+        struct Fields<T>(std::marker::PhantomData<T>);
+        impl<'de, T: Deserialize<'de>> serde::de::Visitor<'de> for Fields<T> {
+            type Value = Object<T>;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("a JSON object")
+            }
+
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                map: A,
+            ) -> Result<Self::Value, A::Error> {
+                T::deserialize(serde::de::value::MapAccessDeserializer::new(map)).map(Object)
+            }
+        }
+        de.deserialize_map(Fields(std::marker::PhantomData))
+    }
+}
+
 // A plain BTreeMap silently keeps the last of two registrations for the same port.
 // A sweep must not discard either entry, or fields from a different format.
 #[derive(Deserialize)]
@@ -94,7 +119,9 @@ fn sweep_ports<'de, D: serde::Deserializer<'de>>(de: D) -> Result<BTreeMap<u16, 
             }
             let mut ports = BTreeMap::new();
             let mut owners = std::collections::BTreeSet::new();
-            while let Some((port, Entry { pod, name })) = map.next_entry::<u16, Entry>()? {
+            while let Some((port, Object(Entry { pod, name }))) =
+                map.next_entry::<u16, Object<Entry>>()?
+            {
                 if port == 0
                     || !valid_id(&pod)
                     || ports.contains_key(&port)
@@ -268,7 +295,7 @@ impl Registry {
                 self.file.display()
             );
         }
-        let reg: SweepFile = serde_json::from_slice(&fs::read(&self.file)?)
+        let Object(reg): Object<SweepFile> = serde_json::from_slice(&fs::read(&self.file)?)
             .with_context(|| format!("cannot read {}", self.file.display()))?;
         if reg.v != REGISTRY_VERSION {
             bail!("unsupported port registry version {}", reg.v);
@@ -285,11 +312,7 @@ impl Registry {
         if let Some(dir) = self.lock.parent() {
             fs::create_dir_all(dir).with_context(|| format!("cannot create {}", dir.display()))?;
         }
-        let file = OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .write(true)
-            .open(&self.lock)
+        let file = fsutil::open_regular(&self.lock, OpenOptions::new().create(true).write(true))
             .with_context(|| format!("cannot open {}", self.lock.display()))?;
         let deadline = Instant::now() + self.lock_timeout;
         loop {
