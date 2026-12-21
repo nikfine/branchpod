@@ -686,6 +686,8 @@ fn start_service(
         .stdin(Stdio::null())
         .stdout(output.try_clone()?)
         .stderr(output);
+    // Keep spawning on the serving thread: Linux sends PDEATHSIG when that thread exits,
+    // even if the rest of the supervisor is still running.
     // Spawn consumes the command, dropping our pipe writers so the pump can see EOF.
     let mut tree = spawn(cmd).map_err(|e| commands::spawn_error(program, args, e))?;
     let Some(process) = proc::identify(tree.child().id()) else {

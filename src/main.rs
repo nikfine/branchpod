@@ -12,7 +12,7 @@ Exit codes, the same with and without --json:
   0  done; status: the pod is healthy, or there is none
   1  it could not be done or looked at
   2  usage error
-  3  down: something is left behind
+  3  down, gc: something is left behind
   4  status: the pod is degraded, act on the hint
   5  status: the pod is busy, wait
 
@@ -61,8 +61,8 @@ enum Cmd {
     ///
     /// Only looks. For a service that is not running it shows the end of its log, which may hold
     /// whatever the service printed, secrets included. Exits with 0 when the pod is healthy or there
-    /// is none, 4 when it is degraded (a hint says what to do), 5 when it is busy (`branchpod up` or
-    /// `branchpod down` is at work: wait), 1 when its state cannot be read.
+    /// is none, 4 when it is degraded (a hint says what to do), 5 when it is busy (`branchpod up`,
+    /// `branchpod down` or `branchpod gc` is at work: wait), 1 when its state cannot be read.
     Status {
         /// Root of the worktree; by default the one the current directory is in.
         path: Option<OsString>,
@@ -81,6 +81,15 @@ enum Cmd {
     Down {
         /// Root of the worktree; by default the one the current directory is in.
         path: Option<OsString>,
+        /// Print one JSON document at the end; the text goes to stderr.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Tear down pods whose worktree directory is gone, across all projects in this home.
+    ///
+    /// Skips busy pods. Exits with 1 if a pod could not be checked or teardown could not start,
+    /// otherwise 3 if anything is left behind, 0 on success.
+    Gc {
         /// Print one JSON document at the end; the text goes to stderr.
         #[arg(long)]
         json: bool,
@@ -139,7 +148,8 @@ fn main() -> ExitCode {
         | Cmd::Up { json, .. }
         | Cmd::Status { json, .. }
         | Cmd::Prune { json, .. }
-        | Cmd::Down { json, .. } => json,
+        | Cmd::Down { json, .. }
+        | Cmd::Gc { json } => json,
         Cmd::Logs { .. } | Cmd::Supervise { .. } => false,
     };
     run(cli).unwrap_or_else(|e| cli::fail(&e, json))
@@ -151,6 +161,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
         Cmd::Up { path, json } => cli::up(path.as_deref(), json),
         Cmd::Status { path, json } => cli::status(path.as_deref(), json),
         Cmd::Down { path, json } => cli::down(path.as_deref(), json),
+        Cmd::Gc { json } => cli::gc(json),
         Cmd::Prune {
             path,
             scan,

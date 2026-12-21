@@ -101,15 +101,31 @@ Rules:
   another file: how long each resource took and what failed is in it, and would be lost with the pod. It is
   moved right before `pod.json` goes; if that fails, the pod stays and the exit code is `3`, as for any state
   that cannot be removed. An empty one is not kept. Nothing looks for pods in the history, and nothing cleans
-  it up: that is for `gc` (#20). On Unix the file has mode 0600, in a directory with mode 0700; on Windows both
-  inherit the permissions of the `bp` home.
+  it up: a retention policy is deferred, not part of collecting missing worktrees. On Unix the file
+  has mode 0600, in a directory with mode 0700; on Windows both inherit the permissions of the `bp` home.
 - **Why not a run log for that.** A log of every invocation (#9) tells more: runs refused before the first
   resource, `start` of commands. It is also much more to build, and the ledger has the times already.
-- Known limitation until `gc` exists: a resource that cannot be undone from the ledger (a command whose
+- Known limitation of ledger-only cleanup: a resource that cannot be undone from the ledger (a command whose
   `destroy` needs output that is not known or cannot be used, see "A `create` that fails", kinds without teardown yet)
   keeps `bp down` at exit code `3`;
   there is no way to forget it. For the command `down` says so, and advises a worktree at another path instead of
   another `down`.
+
+### Collecting missing worktrees (`bp gc`)
+
+- Scan one home, not a repository. Only the recorded root being absent counts, not a missing `.git` or
+  mark. Check the directory name against the recorded id and the id computed from the absolute recorded
+  path. Reject a linked `pods` directory and report a ledger without `pod.json` under lock.
+  Recheck the metadata and absence under the nonblocking pod lock; skip busy or changed pods.
+- Only `NotFound` with an accessible immediate parent at its canonical path qualifies. A missing parent
+  might be an offline drive. This deliberately misses whole trees removed together. A volume unmounted
+  over a still accessible parent, or a worktree moved away, cannot be told from deletion.
+- Use the same teardown as `down`, including the supervisor access check, ledger outcomes and history.
+  The lock excludes other `bp` writers, not external recreation of the path. So no file, link, trash or
+  mark inside the missing root is touched, even if it comes back. Always run recorded `destroy` in the
+  `bp` home; what those commands do with their recorded arguments is up to the configuration.
+- Skip busy pods successfully. Collect independent failures: `1` if any check or start failed, otherwise
+  `3` for leftovers, `0` otherwise. No search outside the ledger for processes, ports or labelled resources yet.
 
 ### Files that are in use
 
@@ -224,14 +240,22 @@ One supervisor process per worktree, no global daemon; control over a local sock
   id, as a creation time is not repeated. Records without it (older versions) are treated as of this boot.
   For a service that never reported its pid, `down` uses the macOS receipt below if requested; without
   one it has only the supervisor to ask and considers the service gone with it.
+  On Linux this can leave surviving descendants that `down` cannot find.
 - **Access denied.** A sandbox, or being another user, can keep a client from connecting. That says nothing about the
   supervisor, and its process may be out of sight as well, so it is never taken for gone, whatever its process looks
   like. `bp down` asks for the status first and stops there, with nothing destroyed or recorded: before, it left the
   services and went on to the containers and files they use. `bp up` refuses, `bp status` says `unresponsive`, and
   all three say to run the command elsewhere. No advice to take the pod down comes from it.
 - Windows: Job Objects, see "Services on Windows".
-- Linux: own process group + `PR_SET_PDEATHSIG` (#15); cgroups via `systemd-run --user --scope` when
-  available.
+- Linux: each service starts a session and process group of its own (`setsid`). Before `exec` it asks for
+  `SIGKILL` on the death of its parent **thread** (`PR_SET_PDEATHSIG`). The supervisor therefore spawns it
+  on the thread that serves requests, never on a short-lived worker. After setting the signal the child
+  checks its parent against the supervisor pid from before `fork`: if the supervisor died before the signal
+  was set, no signal would come. Failure of any of these steps fails the start.
+  - Only the direct child gets the signal. `fork` clears the setting; a privileged `exec` or a change of
+    credentials can clear it too. The service itself can change it. `down` and a subsequent `up` still stop
+    the recorded group, even after its leader dies. Descendants that left the group are not covered yet:
+    cgroups via `systemd-run --user --scope` when available remain planned (#15).
 - **macOS (#16).** Each service leads its own process group. A queue observes exits, but cannot stop
   a group when the supervisor itself is killed. Even before `up` receives the answer, a start must be
   recoverable. The intent names a fresh receipt in the pod directory. Protocol v1 adds `start_gated`
@@ -246,7 +270,8 @@ One supervisor process per worktree, no global daemon; control over a local sock
     each signal, including escalation. These checks and `killpg` are not atomic. If the group exists but
     ownership cannot be proved (including a missing leader), leave it and the receipt for a retry rather
     than signal by number alone. This narrower rule does not change stops by committed identity above.
-    Finding orphaned groups for `gc` and invoking cleanup under the pod lock is separate (#21).
+    `gc` for a missing worktree uses the same teardown. Finding orphaned groups independently of
+    a missing worktree is separate (#21).
 - Known limitation: while a supervisor runs, Windows keeps the `bp` executable in use, so replacing it
   in place (an upgrade) may fail until the pods with services are down.
 
@@ -268,9 +293,8 @@ One supervisor process per worktree, no global daemon; control over a local sock
   more than the oldest. Output that cannot be written (a full disk) is dropped. Such problems are reported
   in `supervisor.log`, at most once a minute per service; how much was dropped is added once writing works
   again, as `supervisor.log` is usually on the same full disk. The log itself does not show the gap.
-- **The price.** A service whose supervisor is gone fails at its next write (`SIGPIPE` / `EPIPE`), and
-  lives on while it writes nothing. On Windows it dies with the supervisor anyway; on Unix this is worse
-  than before until #15 and #16 tie services to the supervisor's life. Known limitation: a supervisor that
+- **The price.** On Unix a process that outlives the supervisor fails at its next write (`SIGPIPE` / `EPIPE`),
+  and can live on while it writes nothing. Known limitation: a supervisor that
   is stopped (not killed) blocks a service once the pipe is full. A program that writes to pipes
   asynchronously can lose its last output when it exits abruptly, which it would not with a file
   ([Node.js on POSIX](https://nodejs.org/api/process.html#a-note-on-process-io)).
@@ -283,7 +307,7 @@ One supervisor process per worktree, no global daemon; control over a local sock
   200 ms.
 - **Waiting for a start.** While `bp up` runs, `bp logs -f` waits for a service that is not recorded yet or
   not started yet, and says so; a misspelled name is noticed only when `up` ends. Whether `up` runs is told
-  by the pod lock (and its holder not being `down`), and only for such a service: a busy lock is not
+  by the pod lock (and its holder being neither `down` nor `gc`), and only for such a service: a busy lock is not
   touched, a free one is held for a moment (shared), in which a starting `up` / `down` reports that it
   waits, and goes on.
 - **Without a name** `bp logs` means the only service; several are an error that lists them. One record proves
@@ -632,7 +656,7 @@ The ledger says what was created; `bp status` adds what has become of it. It onl
   `status` stays the status in the ledger.
 - **`health`** of the pod: `healthy`; `degraded` when a process is not `running`, whatever its exit code (there
   are no one-shot services), a resource is pending or failed in the ledger, or the pod is `unfinished`; `busy`
-  while `bp up` or `bp down` holds the pod lock, whatever the rest looks like. `problems` lists what is wrong
+  while `bp up`, `bp down` or `bp gc` holds the pod lock, whatever the rest looks like. `problems` lists what is wrong
   (with `state` for a process, `status` for the rest), `hint` is the next step. Before a pod counts as degraded
   what is recorded is read again: the `bp down` that took it apart may just have ended.
 - **`unfinished`** (`up` or `down`) in `pod.json` is set by `bp up` before the first resource and by `bp down`
@@ -710,9 +734,9 @@ Docker Desktop's built-in synchronized file shares require a paid subscription; 
   | `0` | done; `status`: healthy, or no pod | all |
   | `1` | it could not be done or looked at | all |
   | `2` | usage error | all |
-  | `3` | resources are left behind | `down` |
+  | `3` | resources are left behind | `down`, `gc` |
   | `4` | the pod is degraded: act on the hint | `status` |
-  | `5` | the pod is busy: `up` or `down` is at work, wait | `status` |
+  | `5` | the pod is busy: `up`, `down` or `gc` is at work, wait | `status` |
 
   `4` and `5` differ because whoever sees `4` acts on the pod, possibly taking it down, which would be wrong in the
   middle of somebody else's `up`.

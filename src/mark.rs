@@ -53,6 +53,14 @@ impl Mark {
         wt.is_there() && self.is_on(&wt).is_ok_and(|on| !on)
     }
 
+    /// A mark inside a missing worktree went with it. Never follow its path back into a new one.
+    pub(crate) fn inside(&self, root: &Path) -> bool {
+        // The mark can cross the Windows length threshold even when the root does not.
+        self.path
+            .ancestors()
+            .any(|p| dunce::simplified(p) == dunce::simplified(root))
+    }
+
     /// Removes the mark; nothing to do if it is gone, or another one is in its place.
     pub(crate) fn remove(&self) -> Result<()> {
         // Of a write that was interrupted, maybe halfway.

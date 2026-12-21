@@ -202,8 +202,7 @@ impl Ledger {
     }
 }
 
-/// Reads all entries. A malformed last line is a torn write and is skipped; a malformed line in
-/// the middle means the file was damaged and is reported.
+/// Skip incomplete JSON from a torn write, never a complete but incompatible record.
 pub(crate) fn read(path: &Path) -> Result<Vec<Entry>> {
     let file = match File::open(path) {
         Ok(f) => f,
@@ -211,7 +210,6 @@ pub(crate) fn read(path: &Path) -> Result<Vec<Entry>> {
         Err(e) => return Err(e).with_context(|| format!("cannot open ledger {}", path.display())),
     };
     let lines: Vec<String> = BufReader::new(file).lines().collect::<Result<_, _>>()?;
-    let last_content = lines.iter().rposition(|l| !l.trim().is_empty());
 
     let mut entries = Vec::new();
     for (i, line) in lines.iter().enumerate() {
@@ -226,8 +224,9 @@ pub(crate) fn read(path: &Path) -> Result<Vec<Entry>> {
                 entry.v
             ),
             Ok(entry) => entries.push(entry),
-            // Torn: either the final line, or a fragment that the next `open` terminated.
-            Err(_) if Some(i) == last_content || !line.trim_end().ends_with('}') => continue,
+            // An earlier `open` may have terminated a fragment. Check the JSON itself:
+            // Entry can fail on a field before reaching the end of the line.
+            Err(_) if serde_json::from_str::<Value>(line).is_err_and(|e| e.is_eof()) => continue,
             Err(e) => bail!("{}:{}: corrupt ledger entry: {e}", path.display(), i + 1),
         }
     }

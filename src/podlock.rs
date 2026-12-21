@@ -202,7 +202,11 @@ impl Store {
         // fail the command that now holds the lock.
         let written = serde_json::to_vec(&holder)
             .map_err(std::io::Error::from)
-            .and_then(|bytes| fs::write(&lock.holder, bytes));
+            .and_then(|bytes| {
+                // A stale name can be a link. Never truncate whatever it points at.
+                crate::fsutil::remove_file_if_exists(&lock.holder)?;
+                File::create_new(&lock.holder)?.write_all(&bytes)
+            });
         if let Err(e) = written {
             // Not `eprintln!`, which panics if stderr cannot be written to.
             let _ = writeln!(
@@ -310,6 +314,22 @@ mod tests {
         assert_eq!(store.holder(POD).unwrap().command, "up");
         drop(lock);
         let _lock = wait_free(&store, POD);
+    }
+
+    #[test]
+    fn a_stale_holder_link_is_replaced_without_writing_through_it() {
+        let (_tmp, store) = store();
+        let target = store.home().join("unrelated");
+        fs::write(&target, "keep").unwrap();
+        let path = store.holder_path(POD);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&target, &path).unwrap();
+        #[cfg(windows)]
+        fs::hard_link(&target, &path).unwrap();
+        let _lock = store.try_lock_pod(POD, "gc").unwrap().unwrap();
+        assert_eq!(store.holder(POD).unwrap().command, "gc");
+        assert_eq!(fs::read_to_string(target).unwrap(), "keep");
     }
 
     #[test]

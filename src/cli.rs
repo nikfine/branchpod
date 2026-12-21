@@ -13,7 +13,7 @@ use crate::ledger::{self, Kind, ResourceState, Status};
 use crate::logs::read;
 use crate::proc::{self, ProcId};
 use crate::report::{Failure, Pod, Resource, SCHEMA, Undone};
-use crate::{config, console, down, fsutil, pod, services, status, supervisor, up, worktree};
+use crate::{config, console, down, fsutil, gc, pod, services, status, supervisor, up, worktree};
 
 /// Exit code of `bp down` when resources are left behind. 1 means teardown could not run at all;
 /// 2 is taken by usage errors.
@@ -299,6 +299,69 @@ pub fn down(path: Option<&OsStr>, json: bool) -> Result<ExitCode> {
     let worktree = meta.worktree.display();
     say(json, format_args!("pod {} ({worktree})", meta.id));
     let report = down::teardown(&store, &meta)?;
+    let mut out = teardown_result(&meta, &report, json, false);
+    if json {
+        out["schema"] = json!(SCHEMA);
+        out["path"] = json!(target.to_string_lossy());
+        document(&out);
+    }
+    Ok(if report.is_clean() {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::from(EXIT_LEFTOVERS)
+    })
+}
+
+/// `bp gc`.
+pub fn gc(json: bool) -> Result<ExitCode> {
+    let store = pod::Store::open()?;
+    let mut pods = Vec::new();
+    let mut failed = false;
+    let mut left = false;
+    for id in gc::ids(&store)? {
+        let result = match gc::collect(&store, &id, |meta| {
+            say(json, format_args!("pod {id} ({})", meta.worktree.display()));
+        }) {
+            Ok(None) => continue,
+            Ok(Some(gc::Outcome::Busy(meta))) => {
+                say(json, format_args!("pod {id}: busy, skipped"));
+                match meta {
+                    Some(meta) => json!({"pod": Pod::new(&meta), "outcome": "busy"}),
+                    None => json!({"id": id, "outcome": "busy"}),
+                }
+            }
+            Ok(Some(gc::Outcome::Done(meta, report))) => {
+                left |= !report.is_clean();
+                teardown_result(&meta, &report, json, true)
+            }
+            Err(e) => {
+                failed = true;
+                notice(format_args!("pod {id}: {e:#}"));
+                json!({"id": id, "outcome": "failed", "error": Failure::new(&e)})
+            }
+        };
+        pods.push(result);
+    }
+    if json {
+        document(&json!({"schema": SCHEMA, "pods": pods}));
+    } else if pods.is_empty() {
+        say(false, format_args!("nothing to collect"));
+    }
+    Ok(if failed {
+        ExitCode::FAILURE
+    } else if left {
+        ExitCode::from(EXIT_LEFTOVERS)
+    } else {
+        ExitCode::SUCCESS
+    })
+}
+
+fn teardown_result(
+    meta: &pod::PodMeta,
+    report: &down::Report,
+    json: bool,
+    collecting: bool,
+) -> Value {
     for s in &report.steps {
         let outcome = s.outcome().replace('_', " ");
         say(
@@ -319,24 +382,23 @@ pub fn down(path: Option<&OsStr>, json: bool) -> Result<ExitCode> {
         notice(format_args!("{e}"));
     }
     let mut out = json!({
-        "schema": SCHEMA,
-        "path": target.to_string_lossy(),
-        "pod": Pod::new(&meta),
+        "pod": Pod::new(meta),
         "resources": report.steps.iter().map(Undone::new).collect::<Vec<_>>(),
     });
-    let code = if report.is_clean() {
+    if report.is_clean() {
         say(json, format_args!("clean"));
         out["outcome"] = json!("clean");
-        ExitCode::SUCCESS
     } else {
         let left = report.leftovers().count();
         if left > 0 {
             notice(format_args!("{left} resource(s) left behind"));
         }
-        let path = up::quote(&meta.worktree);
         let hint = if left > 0 && report.leftovers().all(|s| s.stuck) {
             "remove by hand what still exists, and use a worktree at another path".to_owned()
+        } else if collecting {
+            "fix the cause and run branchpod gc again".to_owned()
         } else {
+            let path = up::quote(&meta.worktree);
             format!("fix the cause and run it again: branchpod down {path}")
         };
         notice(format_args!("{hint}"));
@@ -345,12 +407,8 @@ pub fn down(path: Option<&OsStr>, json: bool) -> Result<ExitCode> {
         if let Some(e) = &report.state_error {
             out["state_error"] = json!(e);
         }
-        ExitCode::from(EXIT_LEFTOVERS)
-    };
-    if json {
-        document(&out);
     }
-    Ok(code)
+    out
 }
 
 fn no_pod_to_tear_down(target: &Path, json: bool) -> ExitCode {
@@ -552,7 +610,10 @@ fn read_resources(store: &pod::Store, meta: &pod::PodMeta) -> Result<Vec<Resourc
 /// Whether a `bp up` of the pod is running: it holds the pod lock until its last record is written.
 /// Ask only when it matters, a free lock is taken for a moment.
 fn up_runs(store: &pod::Store, id: &str) -> bool {
-    store.is_pod_locked(id) && store.holder(id).is_none_or(|h| h.command != "down")
+    store.is_pod_locked(id)
+        && store
+            .holder(id)
+            .is_none_or(|h| !matches!(h.command.as_str(), "down" | "gc"))
 }
 
 /// The ledger, and whether a running `bp up` may still change what is `open` in it.
