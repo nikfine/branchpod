@@ -33,6 +33,7 @@ mod control;
 mod down;
 mod files;
 mod fsutil;
+mod gc;
 mod inuse;
 mod ledger;
 mod logs;

@@ -12,7 +12,7 @@ Exit codes, the same with and without --json:
   0  done; status: the pod is healthy, or there is none
   1  it could not be done or looked at
   2  usage error
-  3  down: something is left behind
+  3  down, gc: something is left behind
   4  status: the pod is degraded, act on the hint
   5  status: the pod is busy, wait
 
@@ -85,6 +85,15 @@ enum Cmd {
         #[arg(long)]
         json: bool,
     },
+    /// Tear down pods whose worktree directory is gone, across all projects in this home.
+    ///
+    /// Skips busy pods. Exits with 1 if a pod could not be checked or teardown could not start,
+    /// otherwise 3 if anything is left behind, 0 on success.
+    Gc {
+        /// Print one JSON document at the end; the text goes to stderr.
+        #[arg(long)]
+        json: bool,
+    },
     /// Print the output of a service.
     ///
     /// The bytes are printed as the service wrote them, stdout and stderr together. Reading never
@@ -120,7 +129,8 @@ fn main() -> ExitCode {
         Cmd::Config { json, .. }
         | Cmd::Up { json, .. }
         | Cmd::Status { json, .. }
-        | Cmd::Down { json, .. } => json,
+        | Cmd::Down { json, .. }
+        | Cmd::Gc { json } => json,
         Cmd::Logs { .. } | Cmd::Supervise { .. } => false,
     };
     run(cli).unwrap_or_else(|e| cli::fail(&e, json))
@@ -132,6 +142,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
         Cmd::Up { path, json } => cli::up(path.as_deref(), json),
         Cmd::Status { path, json } => cli::status(path.as_deref(), json),
         Cmd::Down { path, json } => cli::down(path.as_deref(), json),
+        Cmd::Gc { json } => cli::gc(json),
         Cmd::Logs {
             service,
             path,

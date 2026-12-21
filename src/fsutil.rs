@@ -1,6 +1,6 @@
 //! Small file-system helpers shared by the state files and teardown.
 
-use std::fs::{self, File};
+use std::fs;
 use std::io::{self, Write};
 use std::path::Path;
 use std::time::Duration;
@@ -14,33 +14,31 @@ use std::time::Duration;
 ///
 /// After a failure the temporary file is removed as far as possible.
 pub(crate) fn write_atomic(dst: &Path, bytes: &[u8]) -> io::Result<()> {
-    write_through(dst, bytes, |tmp| File::create(tmp))
+    write_through(dst, bytes, |_| {})
 }
 
 /// Like [`write_atomic`], for contents only the user may read: on Unix the temporary file, and so
 /// `dst`, has mode 0600 from the moment it is created. On Windows both inherit the permissions of
 /// their directory.
 pub(crate) fn write_atomic_private(dst: &Path, bytes: &[u8]) -> io::Result<()> {
-    write_through(dst, bytes, |tmp| {
-        // Created anew: a mode has no effect on a file left behind by an interrupted write.
-        remove_file_if_exists(tmp)?;
-        let mut options = fs::OpenOptions::new();
-        options.write(true).create_new(true);
-        owner_only(&mut options);
-        options.open(tmp)
-    })
+    write_through(dst, bytes, owner_only)
 }
 
 fn write_through(
     dst: &Path,
     bytes: &[u8],
-    create: impl FnOnce(&Path) -> io::Result<File>,
+    configure: impl FnOnce(&mut fs::OpenOptions),
 ) -> io::Result<()> {
     let mut tmp = dst.as_os_str().to_owned();
     tmp.push(".tmp");
     let tmp = Path::new(&tmp);
 
-    let mut file = create(tmp)?;
+    // Never truncate through a link left at the temporary name, or inherit old permissions.
+    remove_file_if_exists(tmp)?;
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    configure(&mut options);
+    let mut file = options.open(tmp)?;
     let written = file.write_all(bytes).and_then(|()| file.sync_all());
     drop(file);
     if let Err(e) = written.and_then(|()| retry(|| fs::rename(tmp, dst))) {
@@ -56,7 +54,7 @@ fn write_through(
 pub(crate) fn sync_parent(path: &Path) -> io::Result<()> {
     #[cfg(unix)]
     if let Some(dir) = path.parent() {
-        File::open(dir)?.sync_all()?;
+        fs::File::open(dir)?.sync_all()?;
     }
     #[cfg(not(unix))]
     let _ = path;

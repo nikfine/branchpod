@@ -1,13 +1,14 @@
 # Commands
 
-The path is the root of a worktree. Without one, the worktree around the current directory is meant. `status`, `down`
-and `logs` refuse a directory inside a worktree that has a pod, with code `1`.
+For commands that take a path, it is the root of a worktree. Without one, the worktree around the current
+directory is meant. `status`, `down` and `logs` refuse a directory inside a worktree that has a pod, with code `1`.
 
 | Command | What it does | Exit codes |
 |---|---|---|
 | `branchpod up [PATH] [--json]` | Creates what the config describes. A pod that is there already is brought up again, see [Up again](#up-again). | `0` the pod is up, `1` failed or refused |
 | `branchpod status [PATH] [--json]` | Shows what is recorded for the pod and whether it still runs, see [Status](#status). Only looks. | `0` healthy, or there is no pod; `4` degraded; `5` busy; `1` failed, for example without a path outside a git worktree |
 | `branchpod down [PATH] [--json]` | Tears down everything recorded, in reverse order. | `0` nothing is left, or there is no pod (see below); `3` something is left: fix the cause and run it again; `1` could not run |
+| `branchpod gc [--json]` | Tears down pods whose worktree directory is gone, across all projects. See [Garbage collection](#garbage-collection). | `0` done, including busy skips; `3` leftovers; `1` could not check or start teardown (takes precedence) |
 | `branchpod logs [SERVICE [PATH]] [-f] [-n N]` | Prints the output of a service: the last 200 lines, `-n N` or `-n all`. `-f` follows it until the service is gone. The name may be left out, see [Logs without a name](#logs-without-a-name). | `0`; `1` no such pod, service or log, several services and no name, or failed |
 | `branchpod config [PATH] [--json]` | Prints the effective configuration. Does not render or check variables. Creates nothing. | `0`; `1` no configuration, or it is invalid |
 
@@ -35,6 +36,19 @@ fixed, or `down` and then `up` if something was left.
 
 One `up` or `down` runs at a time for a pod. A second one says whom it waits for, and waits without a limit. So do both
 when the supervisor of the pod has not answered for 10 seconds, which it may need to stop a service.
+
+## Garbage collection
+
+`branchpod gc` scans **all projects in this branchpod home**, not just the current repository. It runs the
+recorded teardown, including `destroy` commands, which may delete data. It skips busy pods without waiting;
+run it again later for those. An error on one pod does not prevent work on the rest.
+
+Only a missing root counts. A directory without `.git`, a file, even a dangling link at the path: all are
+left alone. A missing, inaccessible or redirected parent is an error. Check that your volumes are mounted
+first: a mount replaced by an accessible directory at the same path cannot be distinguished from deletion.
+A moved worktree also looks gone. `gc` runs commands in the branchpod home, never in a recreated root. File
+resources count as gone. Recorded command arguments are unchanged: make sure your `destroy` is safe even
+if the old path is reused.
 
 ## Logs without a name
 
@@ -86,7 +100,7 @@ or the config has changed (`down_first`). A pod without services has no supervis
 |---|---|---|
 | `healthy` | `0` | Everything is as `up` left it. Not that a service is ready: that is not checked. |
 | `degraded` | `4` | A process does not run as it should, something failed, or `up` or `down` did not finish. The hint says what to do: `up`, or `down` and then `up`; before that, the process to end if the supervisor hangs. Or to run `status` elsewhere, see [Access denied](#access-denied). |
-| `busy` | `5` | `up` or `down` is at work. Wait: do not take the pod down. |
+| `busy` | `5` | `up`, `down` or `gc` is at work. Wait: do not take the pod down. |
 
 For a service that does not run, the last 10 lines of its log are shown (at most 4 KB), whatever they are: a service
 may have printed secrets, and nothing is masked. The supervisor gets 3 seconds to answer.
@@ -115,8 +129,8 @@ may have printed secrets, and nothing is masked. The supervisor gets 3 seconds t
 
 ## JSON
 
-With `--json`, `up`, `down`, `status` and `config` print one document on stdout, at the end. Everything else is on
-stderr: errors and notices as without `--json`, and for `up` and `down` also the text that is on stdout otherwise.
+With `--json`, `up`, `down`, `gc`, `status` and `config` print one document on stdout, at the end. Everything else is on
+stderr: errors and notices as without `--json`, and for `up`, `down` and `gc` also the text that is on stdout otherwise.
 `logs` has no `--json`: its stdout is what the service wrote. Nor is there a document for a usage error (exit code
 `2`), or if `branchpod` is killed: then ask `status`.
 
@@ -174,9 +188,18 @@ A command whose [`destroy`](config.md#command) needs the output of `create` stay
 that output is not known or cannot be used: `up` was killed while `create` ran, or it printed several lines, say. `up`
 stays refused, too. The `error` of the resource says so: remove by hand what exists, and use a worktree at another path.
 
+`gc` returns `{"schema":1,"pods":[]}` when there is nothing to collect. Otherwise `pods` lists results by
+pod id, omitting occupied paths and candidates that disappeared or changed before locking:
+
+- `clean` or `left`: `outcome`, `pod`, `resources` and any `hint` and `state_error` as for `down`.
+- `busy`: `outcome` and `pod` (or just `id` without metadata). Nothing was done.
+- `failed`: `outcome`, `id` (directory name) and `error` as below. The pod could not be checked or teardown
+  could not start. Even with exit code `1`, read the whole list. Only a failure of the scan itself gives a
+  top-level `error` instead.
+
 ### Errors
 
-A command that could not do its work (exit code `1`) has an `error`, and no `outcome`:
+Except for per-pod failures of `gc`, a command that could not do its work (exit code `1`) has an `error`, and no `outcome`:
 
 ```json
 {

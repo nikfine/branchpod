@@ -53,6 +53,11 @@ impl Mark {
         wt.is_there() && self.is_on(&wt).is_ok_and(|on| !on)
     }
 
+    /// A mark inside a missing worktree went with it. Never follow its path back into a new one.
+    pub(crate) fn inside(&self, root: &Path) -> bool {
+        self.path.starts_with(root)
+    }
+
     /// Removes the mark; nothing to do if it is gone, or another one is in its place.
     pub(crate) fn remove(&self) -> Result<()> {
         // Of a write that was interrupted, maybe halfway.

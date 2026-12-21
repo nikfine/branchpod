@@ -37,6 +37,8 @@ service = [{ name = "web", run = ["your-dev-server", "--port", "{{port.web}}"] }
 - `branchpod status ../feature` shows what is there, whether it still runs, and what to do if not.
 - `branchpod logs web ../feature` prints the output of a service.
 - `branchpod down ../feature` removes everything that was created.
+- [`branchpod gc`](docs/commands.md#garbage-collection) tears down pods whose worktree directory is gone,
+  across all projects in the same branchpod home.
 
 ## Coding agents
 

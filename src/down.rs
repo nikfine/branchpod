@@ -69,11 +69,26 @@ impl Report {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Mode {
+    Down,
+    /// `gc` saw the root missing under lock. Even if it reappears it is not ours.
+    Missing,
+}
+
 /// Tears down pod `meta`. The caller holds the pod lock.
 ///
 /// Fails only when teardown cannot start (the ledger cannot be read or opened, or access to the
 /// supervisor is denied); everything after that is collected in the report.
 pub(crate) fn teardown(store: &Store, meta: &PodMeta) -> Result<Report> {
+    run(store, meta, Mode::Down)
+}
+
+pub(crate) fn teardown_missing(store: &Store, meta: &PodMeta) -> Result<Report> {
+    run(store, meta, Mode::Missing)
+}
+
+fn run(store: &Store, meta: &PodMeta, mode: Mode) -> Result<Report> {
     let resources = store.resources(&meta.id)?;
     let todo = order(&resources);
     // Services are stopped through the supervisor that runs them.
@@ -96,15 +111,16 @@ pub(crate) fn teardown(store: &Store, meta: &PodMeta) -> Result<Report> {
         // For `bp status` only: failing to say so is no reason not to tear down.
         let _ = store.write_meta(&meta.with(Some(Unfinished::Down)));
         // The mark is removed last, so a `bp down` that is repeated finds the same.
-        let replaced = meta
-            .mark
-            .as_ref()
-            .is_some_and(|mark| mark.is_replaced_at(&meta.worktree));
+        let replaced = mode == Mode::Down
+            && meta
+                .mark
+                .as_ref()
+                .is_some_and(|mark| mark.is_replaced_at(&meta.worktree));
         for i in todo {
             let r = &resources[i];
             let supervisor = supervisor.as_ref();
             let (undone, mut error, stuck) =
-                match destroy(store, meta, r, supervisor, replaced, &mut ledger) {
+                match destroy(store, meta, r, supervisor, replaced, mode, &mut ledger) {
                     Ok(undone) => (undone, None, false),
                     Err(e) => (
                         true,
@@ -149,7 +165,11 @@ pub(crate) fn teardown(store: &Store, meta: &PodMeta) -> Result<Report> {
     };
     if report.is_clean() {
         // The mark first: later it would not be known any more.
-        let mark = meta.mark.as_ref().map_or(Ok(()), Mark::remove);
+        let mark = meta
+            .mark
+            .as_ref()
+            .filter(|m| mode == Mode::Down || !m.inside(&meta.worktree))
+            .map_or(Ok(()), Mark::remove);
         let removed = mark.and_then(|()| store.remove_pod(&meta.id));
         report.state_error = removed.err().map(|e| format!("{e:#}"));
     }
@@ -186,6 +206,7 @@ fn destroy(
     r: &ResourceState,
     supervisor: Option<&supervisor::Record>,
     replaced: bool,
+    mode: Mode,
     ledger: &mut Ledger,
 ) -> Result<bool> {
     match r.kind {
@@ -197,6 +218,9 @@ fn destroy(
         Kind::Supervisor => stop_supervisor(&meta.id, &data(r)?)?,
         Kind::File => {
             let record: files::Record = data(r)?;
+            if mode == Mode::Missing {
+                return Ok(false);
+            }
             if replaced {
                 return files::remove_from_another(&record);
             }
@@ -210,7 +234,7 @@ fn destroy(
         }
         Kind::Command => {
             let record: commands::Record = data(r)?;
-            return commands::destroy(&record, &command_cwd(store, meta)?)
+            return commands::destroy(&record, &command_cwd(store, meta, mode)?)
                 .with_context(|| format!("command {:?}", r.name));
         }
         Kind::Git => {
@@ -292,8 +316,8 @@ pub(crate) fn data<T: DeserializeOwned>(r: &ResourceState) -> Result<T> {
 /// Commands are undone in the worktree root while it exists, otherwise in the `bp` home. Not the
 /// pod's state directory: a daemon started by `destroy` (a sync agent, say) would keep it as its
 /// working directory, and on Windows the directory could then never be removed.
-fn command_cwd(store: &Store, meta: &PodMeta) -> Result<PathBuf> {
-    if meta.worktree.is_absolute() && meta.worktree.is_dir() {
+fn command_cwd(store: &Store, meta: &PodMeta, mode: Mode) -> Result<PathBuf> {
+    if mode == Mode::Down && meta.worktree.is_absolute() && meta.worktree.is_dir() {
         return Ok(meta.worktree.clone());
     }
     Ok(std::path::absolute(store.home())?)
@@ -373,6 +397,29 @@ mod tests {
         } else {
             vec!["rm".into(), file]
         }
+    }
+
+    #[test]
+    fn a_root_recreated_during_gc_is_neither_a_target_nor_the_command_cwd() {
+        let s = setup(false);
+        let wt = &s.meta.worktree;
+        s.live(Kind::File, "copy", file_record(wt, "copy", "file"));
+        s.live(
+            Kind::Command,
+            "app",
+            json!({"create": ["x"], "destroy": delete(Path::new("marker"))}),
+        );
+        fs::write(s.store.home().join("marker"), "ours").unwrap();
+        fs::create_dir(wt).unwrap();
+        fs::write(wt.join("marker"), "new").unwrap();
+        fs::write(wt.join("copy"), "new").unwrap();
+
+        let report = teardown_missing(&s.store, &s.meta).unwrap();
+        assert!(report.is_clean(), "{report:?}");
+        assert!(report.steps[1].nothing_to_undo);
+        assert!(!s.store.home().join("marker").exists());
+        assert!(wt.join("marker").exists());
+        assert!(wt.join("copy").exists());
     }
 
     #[test]
