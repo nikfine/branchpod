@@ -27,6 +27,10 @@ pub(crate) struct Worktree {
 impl Worktree {
     /// Resolves `path` (or the current directory) to the enclosing worktree.
     pub(crate) fn resolve(path: Option<&OsStr>) -> Result<Worktree> {
+        Self::resolve_with_git(path, Command::new("git"))
+    }
+
+    pub(crate) fn resolve_with_git(path: Option<&OsStr>, command: Command) -> Result<Worktree> {
         let start = match path {
             Some(p) => {
                 reject_placeholder(p)?;
@@ -39,7 +43,8 @@ impl Worktree {
             return Err(NotAWorktree(format!("{start} is not a directory")).into());
         }
 
-        let out = git(
+        let out = run_git(
+            command,
             &start,
             &[
                 "rev-parse",
@@ -219,11 +224,16 @@ pub(crate) fn normalize(path: &Path) -> Result<PathBuf> {
 
 /// Runs git without a shell and returns stdout. Git prints paths as UTF-8 on every platform, so
 /// the output is never decoded with the console code page.
-pub(crate) fn git(cwd: &Path, args: &[&str]) -> Result<String> {
-    run_git(Command::new("git"), cwd, args)
+pub(crate) fn run_git(command: Command, cwd: &Path, args: &[&str]) -> Result<String> {
+    let output = git_output(command, cwd, args)?;
+    String::from_utf8(output.stdout).context("git printed non-UTF-8 output")
 }
 
-pub(crate) fn run_git(mut command: Command, cwd: &Path, args: &[&str]) -> Result<String> {
+pub(crate) fn git_output(
+    mut command: Command,
+    cwd: &Path,
+    args: &[&str],
+) -> Result<std::process::Output> {
     let output = command
         .arg("-C")
         .arg(cwd)
@@ -235,7 +245,7 @@ pub(crate) fn run_git(mut command: Command, cwd: &Path, args: &[&str]) -> Result
         let text = format!("git {} failed: {}", args.join(" "), stderr.trim());
         return Err(GitFailed(text).into());
     }
-    String::from_utf8(output.stdout).context("git printed non-UTF-8 output")
+    Ok(output)
 }
 
 #[cfg(test)]

@@ -473,7 +473,7 @@ fn check_relative(path: &str) -> Result<()> {
     Ok(())
 }
 
-fn normalize(path: &str) -> String {
+pub(crate) fn normalize(path: &str) -> String {
     path.split(['/', '\\'])
         .filter(|s| !s.is_empty() && *s != ".")
         .collect::<Vec<_>>()

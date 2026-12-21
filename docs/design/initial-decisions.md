@@ -401,6 +401,13 @@ Explicit rules `copy | reflink | link | template | ignore` plus `bp doctor`, whi
 covered by any rule. Copying everything by default is rejected (vendor dirs, caches, large build output).
 Templates substitute per-worktree values (ports, URLs) into copied files.
 
+`bp doctor` compares the effective rules of the selected worktree with the main checkout, without a pod.
+Coverage is by source, not destination: a renamed copy accounts for its input. `ignore` accounts for its
+`path` without creating anything. Findings are information, not a failed check (exit `0`). Use Git's
+`status --ignored=matching` so an ignored directory can stand for its whole tree, but an ordinary untracked
+parent does not hide ignored files. Expand only ignored directories with rules below them, one level at a
+time, without following links. This keeps large caches out of the report without hiding uncovered siblings.
+
 Rules for file resources:
 
 - A missing source is an error; `optional = true` skips the rule instead.

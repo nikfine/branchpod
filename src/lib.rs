@@ -30,6 +30,7 @@ mod commands;
 mod config;
 mod console;
 mod control;
+mod doctor;
 mod down;
 mod files;
 mod fsutil;

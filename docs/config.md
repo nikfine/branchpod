@@ -34,7 +34,7 @@ The local file is layered on top of the project file:
 A key of a table cannot be removed, so a port of the project file can be changed but not dropped.
 
 Either file alone is a valid configuration. The local file must then set `version` itself; layered on a project
-file, it need not. With neither file, `up` and `config` fail and name both places. `status`, `down` and `logs` do
+file, it need not. With neither file, `up`, `doctor` and `config` fail and name both places. `status`, `down` and `logs` do
 not read the configuration: `down` undoes what was recorded at `up`, whatever the files say by then.
 
 Both files are UTF-8 (a byte order mark is accepted) and valid TOML.
@@ -139,7 +139,7 @@ A file or directory carried over from the main checkout into the worktree.
 | `reflink` | file or directory | A copy-on-write clone where the file system supports it, otherwise a copy. |
 | `link` | file or directory | A link into the main checkout: a symlink, or a junction for a directory on Windows. A link to a file on Windows needs Developer Mode or administrator rights; without them it is an error. |
 | `template` | file, UTF-8 | The text with variables substituted and `replace` applied. |
-| `ignore` | none | Nothing. Meant for a future check of git-ignored files. `source` is not allowed. |
+| `ignore` | none | Nothing. Tells [doctor](commands.md#doctor) that `path` is deliberately left out, including everything below it. `source` is not allowed. |
 
 **Paths** are relative and stay inside: no absolute path, `..` or `:`. `/` and `\` both separate. They are not
 templates: variables are not substituted. A destination may be listed once, and case does not make it another one.
