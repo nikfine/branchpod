@@ -1,5 +1,6 @@
 //! Collect pods whose worktree root has gone away, not merely ceased to be a git worktree.
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::io::ErrorKind;
 use std::path::Path;
@@ -7,7 +8,42 @@ use std::path::Path;
 use anyhow::{Context, Result, ensure};
 
 use crate::pod::{META_VERSION, PodMeta, Store, pod_id};
+use crate::ports::{Owner, Registry};
 use crate::{down, worktree};
+
+pub(crate) enum PortOutcome {
+    Busy,
+    Released(Vec<u16>),
+}
+
+pub(crate) fn port_snapshot(store: &Store) -> Result<BTreeMap<u16, Owner>> {
+    if metadata(&store.home().join("ports.json"))?.is_none() {
+        return Ok(BTreeMap::new());
+    }
+    Registry::new(store.home()).list()
+}
+
+fn absent(store: &Store, id: &str) -> Result<bool> {
+    let parent = store.home().join("pods");
+    check_pods(store)?;
+    fs::read_dir(&parent).with_context(|| format!("cannot open {}", parent.display()))?;
+    Ok(metadata(&store.pod_dir(id))?.is_none())
+}
+
+pub(crate) fn collect_ports(
+    store: &Store,
+    id: &str,
+    snapshot: &BTreeMap<u16, Owner>,
+) -> Result<Option<PortOutcome>> {
+    if !absent(store, id)? {
+        return Ok(None);
+    }
+    let Some(_lock) = store.try_lock_pod(id, "gc")? else {
+        return Ok(Some(PortOutcome::Busy));
+    };
+    let ports = Registry::new(store.home()).release_pod(id, snapshot, || absent(store, id))?;
+    Ok((!ports.is_empty()).then_some(PortOutcome::Released(ports)))
+}
 
 /// Snapshot names only. A bad pod must not hide the rest, nor supply the name of the lock to take.
 pub(crate) fn ids(store: &Store) -> Result<Vec<String>> {
@@ -137,7 +173,10 @@ fn collect_candidate(
     let ledger = store.ledger_path(id);
     if let Some(file) = metadata(&ledger)? {
         ensure!(file.is_file(), "not a regular ledger");
-        ensure!(single_link(&ledger, &file)?, "ledger has multiple links");
+        ensure!(
+            crate::fsutil::single_link(&ledger, &file)?,
+            "ledger has multiple links"
+        );
     }
     // An offline parent may have returned with the worktree during the checks above.
     if metadata(root)?.is_some() {
@@ -146,29 +185,6 @@ fn collect_candidate(
     starting(&meta);
     let report = down::teardown_missing(store, &meta)?;
     Ok(Some(Outcome::Done(meta, report)))
-}
-
-// A hard link could make us execute and update another pod's ledger under the wrong lock.
-#[cfg(unix)]
-fn single_link(_: &Path, file: &fs::Metadata) -> Result<bool> {
-    use std::os::unix::fs::MetadataExt;
-    Ok(file.nlink() == 1)
-}
-
-#[cfg(windows)]
-fn single_link(path: &Path, _: &fs::Metadata) -> Result<bool> {
-    use std::os::windows::io::AsRawHandle;
-    use windows_sys::Win32::Storage::FileSystem::{
-        BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle,
-    };
-
-    let file = fs::File::open(path)?;
-    let mut info = BY_HANDLE_FILE_INFORMATION::default();
-    // SAFETY: the open file owns the handle and info is writable for the call.
-    if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0 {
-        return Err(std::io::Error::last_os_error().into());
-    }
-    Ok(info.nNumberOfLinks == 1)
 }
 
 #[cfg(test)]

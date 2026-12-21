@@ -9,7 +9,7 @@ directory is meant. `status`, `down` and `logs` refuse a directory inside a work
 | `branchpod up [PATH] [--json]` | Creates what the config describes. A pod that is there already is brought up again, see [Up again](#up-again). | `0` the pod is up, `1` failed or refused |
 | `branchpod status [PATH] [--json]` | Shows what is recorded for the pod and whether it still runs, see [Status](#status). Only looks. | `0` healthy, or there is no pod; `4` degraded; `5` busy; `1` failed, for example without a path outside a git worktree |
 | `branchpod down [PATH] [--json]` | Tears down everything recorded, in reverse order. | `0` nothing is left, or there is no pod (see below); `3` something is left: fix the cause and run it again; `1` could not run |
-| `branchpod gc [--json]` | Tears down pods whose worktree directory is gone, across all projects. See [Garbage collection](#garbage-collection). | `0` done, including busy skips; `3` leftovers; `1` could not check or start teardown (takes precedence) |
+| `branchpod gc [--json]` | Tears down pods whose worktree directory is gone and releases orphaned port registrations across all projects. See [Garbage collection](#garbage-collection). | `0` done, including busy skips; `3` leftovers; `1` check, teardown start or registry sweep failed (takes precedence) |
 | `branchpod logs [SERVICE [PATH]] [-f] [-n N]` | Prints the output of a service: the last 200 lines, `-n N` or `-n all`. `-f` follows it until the service is gone. The name may be left out, see [Logs without a name](#logs-without-a-name). | `0`; `1` no such pod, service or log, several services and no name, or failed |
 | `branchpod prune PATH [--force] [--yes] [--json]` | Inspects one leftover directory. Only `--yes` removes it. | `0` inspected or removed; `1` refused or failed |
 | `branchpod prune --scan DIR [--json]` | Lists candidates directly under DIR. Never removes anything. | `0` scanned; `1` failed |
@@ -52,6 +52,11 @@ first: a mount replaced by an accessible directory at the same path cannot be di
 A moved worktree also looks gone. `gc` runs commands in the branchpod home, never in a recreated root. File
 resources count as gone. Recorded command arguments are unchanged: make sure your `destroy` is safe even
 if the old path is reused.
+
+After teardown, `gc` also releases port registrations whose entire pod directory is gone from the
+branchpod home. Even an empty directory keeps its registrations. If registrations exist but the parent
+`pods` directory is missing, `gc` leaves them alone and reports an error. This sweep does not stop
+listeners or decide ownership by testing whether a port is in use.
 
 ## Prune
 
@@ -227,9 +232,17 @@ pod id, omitting occupied paths and candidates that disappeared or changed befor
   could not start. Even with exit code `1`, read the whole list. Only a failure of the scan itself gives a
   top-level `error` instead.
 
+The separate registry sweep adds `port_gc` only when it has results. Each item has `id` (pod id) and
+`outcome`: `released` with `ports` (an array of port numbers), `busy` (skipped), or `failed` with
+`error` (exit code `1`). A registry-wide failure has no `id`. For example:
+
+```json
+{"schema":1,"pods":[],"port_gc":[{"id":"demo-1234abcd","outcome":"released","ports":[8001,8002]}]}
+```
+
 ### Errors
 
-Except for per-pod failures of `gc`, a command that could not do its work (exit code `1`) has an `error`, and no `outcome`:
+Except for failures listed in `pods` or `port_gc` by `gc`, a command that could not do its work (exit code `1`) has an `error`, and no `outcome`:
 
 ```json
 {

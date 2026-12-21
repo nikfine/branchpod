@@ -124,8 +124,15 @@ Rules:
   The lock excludes other `bp` writers, not external recreation of the path. So no file, link, trash or
   mark inside the missing root is touched, even if it comes back. Always run recorded `destroy` in the
   `bp` home; what those commands do with their recorded arguments is up to the configuration.
-- Skip busy pods successfully. Collect independent failures: `1` if any check or start failed, otherwise
-  `3` for leftovers, `0` otherwise. No search outside the ledger for processes, ports or labelled resources yet.
+- After recorded teardown, sweep the port registry. A registration is orphaned only when the entire
+  `pods/<id>` entry is missing under an accessible, unlinked `pods` directory. Even an empty pod
+  directory counts as present. Neither a missing ledger entry nor an idle socket proves absence.
+- Snapshot registrations under the registry lock and drop it before trying each absent owner's pod
+  lock. With the pod lock held, lock the registry again, recheck absence and release only unchanged
+  `(port, pod, name)` triples. The sweep never repairs a damaged registry or rewrites a linked or
+  incompatible one. This does not change teardown of recorded port resources.
+- Skip busy pods successfully. Collect independent failures: `1` if any check, start or registry sweep failed,
+  otherwise `3` for leftovers, `0` otherwise. No search outside the ledger for processes or labelled resources yet.
 
 ### Files that are in use
 

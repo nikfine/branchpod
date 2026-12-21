@@ -342,9 +342,43 @@ pub fn gc(json: bool) -> Result<ExitCode> {
         };
         pods.push(result);
     }
+    let mut port_gc = Vec::new();
+    match gc::port_snapshot(&store) {
+        Err(e) => {
+            failed = true;
+            notice(format_args!("port registry: {e:#}"));
+            port_gc.push(json!({"outcome":"failed", "error":Failure::new(&e)}));
+        }
+        Ok(snapshot) => {
+            let ids: std::collections::BTreeSet<_> =
+                snapshot.values().map(|owner| &owner.pod).collect();
+            for id in ids {
+                port_gc.push(match gc::collect_ports(&store, id, &snapshot) {
+                    Ok(None) => continue,
+                    Ok(Some(gc::PortOutcome::Busy)) => {
+                        say(json, format_args!("ports of {id}: busy, skipped"));
+                        json!({"id":id, "outcome":"busy"})
+                    }
+                    Ok(Some(gc::PortOutcome::Released(ports))) => {
+                        say(json, format_args!("ports of {id}: released {ports:?}"));
+                        json!({"id":id, "outcome":"released", "ports":ports})
+                    }
+                    Err(e) => {
+                        failed = true;
+                        notice(format_args!("ports of {id}: {e:#}"));
+                        json!({"id":id, "outcome":"failed", "error":Failure::new(&e)})
+                    }
+                });
+            }
+        }
+    }
     if json {
-        document(&json!({"schema": SCHEMA, "pods": pods}));
-    } else if pods.is_empty() {
+        let mut doc = json!({"schema": SCHEMA, "pods": pods});
+        if !port_gc.is_empty() {
+            doc["port_gc"] = Value::Array(port_gc);
+        }
+        document(&doc);
+    } else if pods.is_empty() && port_gc.is_empty() {
         say(false, format_args!("nothing to collect"));
     }
     Ok(if failed {

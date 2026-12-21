@@ -5,6 +5,28 @@ use std::io::{self, Write};
 use std::path::Path;
 use std::time::Duration;
 
+#[cfg(unix)]
+pub(crate) fn single_link(_: &Path, file: &fs::Metadata) -> io::Result<bool> {
+    use std::os::unix::fs::MetadataExt;
+    Ok(file.nlink() == 1)
+}
+
+#[cfg(windows)]
+pub(crate) fn single_link(path: &Path, _: &fs::Metadata) -> io::Result<bool> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle,
+    };
+
+    let file = fs::File::open(path)?;
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    // SAFETY: the open file owns the handle and info is writable for the call.
+    if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(info.nNumberOfLinks == 1)
+}
+
 /// Writes `bytes` to `dst` atomically and durably: a temporary file next to it, flushed to disk,
 /// then renamed over it; on Unix the directory is flushed as well, so the rename survives a crash.
 ///

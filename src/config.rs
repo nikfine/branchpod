@@ -412,7 +412,7 @@ fn merge(base: &mut toml::Table, overlay: toml::Table) {
 }
 
 /// Names become variable segments (`port.web`) and labels, so keep them boring.
-fn check_name(kind: &str, name: &str) -> Result<()> {
+pub(crate) fn check_name(kind: &str, name: &str) -> Result<()> {
     let ok = !name.is_empty()
         && name.len() <= 64
         && name.starts_with(|c: char| c.is_ascii_lowercase())
