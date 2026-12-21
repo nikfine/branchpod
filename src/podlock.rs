@@ -85,7 +85,14 @@ fn marker(id: &str) -> String {
 
 impl PodLock {
     pub(crate) fn mark_child(&self, id: &str, cmd: &mut std::process::Command) {
-        cmd.env(marker(id), format!("{}:{}", std::process::id(), self.since));
+        // The same worktree may be targeted through several BRANCHPOD_HOME directories.
+        let key = marker(id);
+        let mut chain = std::env::var(&key).unwrap_or_default();
+        if !chain.is_empty() {
+            chain.push(',');
+        }
+        chain.push_str(&format!("{}:{}", std::process::id(), self.since));
+        cmd.env(key, chain);
     }
 }
 
@@ -155,7 +162,8 @@ impl Store {
                     // A descendant can outlive exec. Wait normally for a different holder;
                     // without a readable record we cannot rule out waiting for our parent.
                     if holder.as_ref().is_none_or(|h| {
-                        h.command == "exec" && value == format!("{}:{}", h.pid, h.since)
+                        let owner = format!("{}:{}", h.pid, h.since);
+                        h.command == "exec" && value.split(',').any(|entry| entry == owner)
                     }) {
                         bail!("cannot wait for pod {id} from inside its own `branchpod exec`");
                     }

@@ -698,17 +698,25 @@ So `up` writes a file with a random id, `.branchpod`, into the git directory of 
   supervisor, service health check or ledger writes. Share the resume checks for a finished pod, mark,
   config hash and recorded resources. Restore variables without rendering `start` or service plans:
   their inputs may be unavailable and they will not run.
-- Render each word separately as for readiness, then run that hook once if configured, including on
+- An explicit path must resolve to the exact root. From the current directory, do not cross a recorded
+  worktree to reach an enclosing pod if Git no longer recognizes the nested worktree. As in `doctor`,
+  clear `GIT_DIR`, `GIT_WORK_TREE`, `GIT_COMMON_DIR` and `GIT_INDEX_FILE` for discovery, branch lookup,
+  the hook and program: a caller in a Git hook may be operating on another repository.
+- Render each UTF-8 word separately as for readiness, then run that hook once if configured, including on
   pods with no services. Use the same program lookup and worktree root as commands, inherit the caller's
   environment and all three streams. No service is selected, so no service `env`. Do not export template
   values: command output may be secret.
 - Keep the pod lock through the direct child's exit so `down` cannot remove its files or containers.
   A descendant asking for the same lock would wait for itself. Pass a private environment variable per
-  pod to the hook and child, preserving outer markers across nested pods. Only on contention, refuse to
-  wait if the exec holder's PID and acquisition time match, or the marker is present but the holder
-  cannot be read. A different holder can be waited for; a free lock always wins over a stale marker.
+  pod to the hook and child. Append to a chain: another home can have a pod of the same id. Only on
+  contention, refuse to wait if any entry matches the exec holder's PID and acquisition time, or the marker
+  is present but the holder cannot be read. A different holder can be waited for; a free lock always
+  wins over a stale marker.
   Require `exec` to write its holder before spawn. This is a deadlock check, not authorization: it never
   bypasses a lock and cannot help if the environment is cleared or independent callers form a cycle.
+- Catch Ctrl+C in `bp` before spawn without changing the child's handling (a caught signal resets on
+  Unix exec; Windows console handlers are process-local). A child may ignore it or need time to stop.
+  `logs -f` must not wait for `exec` to add services: only `up` can do that.
 - Return the child's status unchanged (Unix signal: 128 plus its number). Release the lock and remove
   the holder before exiting with the full Windows status. No JSON: stdout belongs to the child.
 

@@ -50,12 +50,18 @@ branchpod exec -- curl 'http://localhost:{{port.web}}/health'
 branchpod exec ../feature -- git status --short
 ```
 
-The `--` is required. Everything after it belongs to the program, including `--help` and `--json`.
+An explicit `PATH` must point to the worktree root. Without it you can run `exec` from a subdirectory.
+If a nested worktree lost its `.git` but still has a pod, `exec` refuses to use the enclosing pod instead.
+
+The `--` is required. The program name and arguments must be UTF-8. Everything after `--` belongs to
+the program, including `--help` and `--json`.
 Quote arguments for your shell. `branchpod` substitutes variables in the program name and each argument
 separately, without splitting the result or adding a shell. The variables are the same as for services:
 `{{pod.id}}`, `{{worktree}}`, `{{main}}`, the current `{{branch}}`, recorded ports and command outputs.
-The program runs at the worktree root with the caller's environment, not a service's `env`. Variables
-are not exported. Avoid secrets in arguments: other processes may see them.
+The program runs at the worktree root with the caller's environment, not a service's `env`. The program
+and readiness hook get a private lock marker but not `GIT_DIR`, `GIT_WORK_TREE`, `GIT_COMMON_DIR` or
+`GIT_INDEX_FILE`: a Git hook may have set them for a different checkout. Template variables are not exported.
+Avoid secrets in arguments: other processes may see them.
 
 Run `up` first. `exec` never starts or repairs the pod. It refuses an unfinished pod, a different worktree
 at the same path or a changed configuration. It runs the optional [readiness hook](config.md#readiness)
@@ -65,7 +71,8 @@ services are running or ready.
 The program inherits stdin, stdout and stderr. `branchpod` writes only to stderr, has no `--json` here and
 returns the program's exit code (`128` plus the signal number on Unix if signalled). Codes `1` and `2` can
 also come from the program itself. The pod stays locked until the program exits, not until all its descendants
-exit. Do not call `up`, `down` or `exec` on the same pod from inside it: `branchpod` refuses the nested wait.
+exit. On Ctrl+C, `branchpod` keeps waiting if the foreground program continues to run.
+Do not call `up`, `down` or `exec` on the same pod from inside it: `branchpod` refuses the nested wait.
 Clearing the environment can defeat this check and leave both processes waiting.
 
 ## Doctor

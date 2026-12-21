@@ -1,9 +1,38 @@
-//! Writing bytes of unknown encoding to stdout.
+//! Foreground interrupts and writing bytes of unknown encoding to stdout.
 //!
 //! Into a file or a pipe they go unchanged. A terminal gets text: the Windows console accepts only
 //! UTF-8 from std, so anything else is shown as replacement characters.
 
 use std::io::{self, IsTerminal, Write};
+
+/// Install just before spawning the foreground program. This CLI process exits after
+/// waiting for it. Ctrl+C goes to both processes; only the child decides when to exit.
+#[cfg(unix)]
+pub(crate) fn keep_waiting_on_interrupt() -> io::Result<()> {
+    // A caught signal (unlike SIG_IGN) reverts to its default disposition on exec.
+    extern "C" fn caught(_: libc::c_int) {}
+    // SAFETY: the handler has the required ABI, touches no state and calls no functions.
+    let previous = unsafe { libc::signal(libc::SIGINT, caught as *const () as libc::sighandler_t) };
+    if previous == libc::SIG_ERR {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+pub(crate) fn keep_waiting_on_interrupt() -> io::Result<()> {
+    use windows_sys::Win32::System::Console::{CTRL_C_EVENT, SetConsoleCtrlHandler};
+
+    // A real handler is local to this process. The NULL handler's ignore flag is inherited.
+    unsafe extern "system" fn caught(event: u32) -> i32 {
+        i32::from(event == CTRL_C_EVENT)
+    }
+    // SAFETY: the callback lives for the rest of the process and uses no shared state.
+    if unsafe { SetConsoleCtrlHandler(Some(caught), 1) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
 
 pub(crate) struct Output {
     out: Box<dyn Write>,

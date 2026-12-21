@@ -67,8 +67,9 @@ enum Cmd {
     },
     /// Run a program in an existing pod after its readiness hook, without starting services.
     ///
-    /// Arguments after -- are rendered individually. The program inherits the terminal and runs
-    /// at the worktree root. Returns its exit code, or 1 if branchpod could not run it.
+    /// PATH must be a worktree root. Without it, use the worktree around the current directory.
+    /// PROGRAM and its arguments must be UTF-8. Each is rendered separately. The program inherits
+    /// the terminal and runs at the worktree root. Returns its exit code, or 1 if branchpod could not run it.
     Exec {
         /// Worktree path; defaults to the current directory.
         path: Option<OsString>,
