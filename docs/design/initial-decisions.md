@@ -32,7 +32,7 @@ Lessons from running it on Windows, which the new tool must handle by design:
 - Cross-platform: Windows, macOS, Linux.
 - Anything is a configurable command: dev server (vite, bun, ...), container runtime (Docker, Podman, none),
   file sync (Mutagen), database.
-- Clean only what `bp` created ("what we created is what we wipe").
+- Clean only what `bp` created ("what we created is what we wipe"). The one explicit exception is `bp prune`, below.
 - Background services under a `bp` supervisor; logs to files, `bp logs -f`.
 - Config: a project file committed to git plus a user file layered on top (ports, paths).
 - Open source from day one: MIT OR Apache-2.0.
@@ -128,6 +128,34 @@ directory there; teardown must never stop halfway through such a directory.
   Restart Manager (`RmGetList`) over the files of the path. It does not report a process whose only tie
   is its working directory (checked by hand); the report then still says that the path is in use. On
   Unix open files do not block removal and nothing is reported.
+
+## Dead worktree directories (`bp prune`)
+
+- An IDE or Git can leave a directory behind, for example when all that remains is a junction into
+  the main checkout. There is no ledger to tear down. Only `prune` may remove such a directory, only
+  one named by the caller, only with `--yes`. No call from `up`, `down` or `gc`, no containers or
+  caches, no batch delete. `--scan` looks one level down and only reports candidates.
+- Evidence is either an ordinary `.git` file pointing to a missing `.git/worktrees/<name>` in a
+  verified, accessible repository, or at least one symlink or junction at any depth and otherwise
+  only directories. The latter is not proof of Git ownership: an unrelated collection of links looks
+  the same. This is why the caller must select the directory. An empty tree alone is not evidence.
+- `--force` waives missing evidence only. It never authorizes an ambiguous `.git`, a live gitdir,
+  a main checkout, a registered worktree, nested repositories, Git administrative directories or
+  paths within them, a pod, a link as the root, a filesystem root, the current or home directory
+  or an ancestor of either, or the branchpod state directory. A stale pod needs `down` first.
+- Git has no global registry. Check `git worktree list` in the repositories around the working
+  directory and the candidate's parent, and in the repository identified by the gitfile. Without
+  a gitfile a registration in another repository is invisible. Run from the owning repository.
+  Do not run `git worktree prune`: it would act on unrelated registrations, while the entry that
+  supplied evidence is already absent.
+- For removal take the pod lock for the canonical path, check again, rename into a fresh sibling
+  trash directory, verify directory identity and recheck the original location and evidence. Do
+  not resume automatically or overwrite a reused path; report the trash on failure. As in teardown,
+  retry sharing errors and report holders. A dead gitfile or a forced ordinary tree permits deleting
+  all contents. For links alone, even with `--force`, move each link aside, check it again, unlink
+  it and remove directories only while empty. An unexpected file stops removal and survives.
+  This is not a transaction: some links may already be gone. The lock coordinates `bp` at that
+  path, not Git or other writers; the caller must control the parent and not race other changes.
 
 ## Process supervision
 
