@@ -40,6 +40,17 @@ jobs:
       - run: cargo fmt --check
       - run: cargo clippy --all-targets -- -D warnings
       - run: cargo test
+      - name: Linux user scopes
+        if: runner.os == 'Linux'
+        timeout-minutes: 3
+        run: |
+          sudo systemctl start "user@$(id -u).service"
+          export XDG_RUNTIME_DIR="/run/user/$(id -u)"
+          systemctl --user show --property=Version
+          set -o pipefail
+          cargo test --lib linux_scope_ -- --ignored --color never | tee "$RUNNER_TEMP/scopes.log"
+          grep -Fx 'test proc::scope::tests::linux_scope_invocation_is_not_reused ... ok' "$RUNNER_TEMP/scopes.log"
+          grep -Fx 'test resume::tests::linux_scope_survives_the_leader_until_resume_or_down ... ok' "$RUNNER_TEMP/scopes.log"
 
   # The job name is a required status check: keep it free of the version number.
   msrv:

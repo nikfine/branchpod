@@ -245,7 +245,7 @@ fn destroy(
 }
 
 /// Asks the supervisor to stop the service. When it is gone, the service's process tree is
-/// stopped by its recorded leader or, for an unconfirmed macOS start, its launch receipt.
+/// stopped by its recorded leader or, for an unconfirmed start, its launch receipt.
 pub(crate) fn stop_service(
     _store: &Store,
     pod: &str,
@@ -267,7 +267,7 @@ pub(crate) fn stop_service(
     };
     // A lost Start reply or a failed ledger append leaves only the intent. Resume
     // uses this same stop before it can replace that intent with another attempt.
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     if record.process.is_none()
         && let Some(attempt) = &record.receipt
     {
@@ -282,6 +282,20 @@ pub(crate) fn stop_service(
     if let Some(process) = record.process
         && !record.is_of_another_boot()
     {
+        #[cfg(target_os = "linux")]
+        if let Some(scope) = &record.scope {
+            let boot = proc::boot_id().context("cannot identify the current boot")?;
+            anyhow::ensure!(
+                record.boot.as_ref() == Some(&boot),
+                "missing service scope boot identity"
+            );
+            scope.stop()?;
+            anyhow::ensure!(
+                proc::wait_gone(process, Duration::from_secs(2)),
+                "service leader survived scope stop"
+            );
+            return Ok(());
+        }
         proc::stop_recorded_tree(process, supervisor::GRACE)?;
     }
     Ok(())
@@ -726,8 +740,10 @@ mod tests {
             log: None,
             process: Some(serde_json::from_value(data).unwrap()),
             boot: proc::boot_id(),
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
             receipt: None,
+            #[cfg(target_os = "linux")]
+            scope: None,
         };
         reaper.0.extend(web.process);
         wait_for_log(&start.log, "web");

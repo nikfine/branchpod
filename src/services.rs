@@ -31,14 +31,17 @@ pub(crate) struct Record {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) boot: Option<String>,
     /// A single start attempt, only while the process identity is not yet committed.
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) receipt: Option<Attempt>,
+    #[cfg(target_os = "linux")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) scope: Option<proc::scope::Scope>,
 }
 
 /// A socket may disappear during StartGated. Keep the identity of the only
 /// process that can still grant permission, even if its own record is replaced.
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Attempt {
     pub(crate) nonce: u64,
@@ -46,7 +49,7 @@ pub(crate) struct Attempt {
     pub(crate) boot: String,
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 impl Attempt {
     // Never replay an absolute path from another invocation: even an absolute
     // home can contain a worktree/.. component that no longer resolves.
@@ -77,8 +80,10 @@ impl Record {
         Record {
             process: Some(process),
             boot: proc::boot_id(),
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
             receipt: None,
+            #[cfg(target_os = "linux")]
+            scope: None,
             ..self.clone()
         }
     }
@@ -144,8 +149,10 @@ fn plan_inner(spec: &ServiceSpec, root: &Path, vars: &Vars, pod_dir: &Path) -> R
             log: Some(log),
             process: None,
             boot: None,
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
             receipt: None,
+            #[cfg(target_os = "linux")]
+            scope: None,
         },
     })
 }
@@ -186,7 +193,7 @@ mod tests {
         assert!(!json.contains("s-8003"), "{json}");
     }
 
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     #[test]
     fn a_matching_writer_only_blocks_the_same_boot() {
         let mut attempt = Attempt {

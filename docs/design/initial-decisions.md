@@ -245,9 +245,9 @@ One supervisor process per worktree, no global daemon; control over a local sock
   so a service also records the id of the boot (Linux `boot_id`, macOS `kern.bootsessionuuid`), and after a
   reboot none of its processes are looked for: the group with its id may be anybody's. Windows needs no such
   id, as a creation time is not repeated. Records without it (older versions) are treated as of this boot.
-  For a service that never reported its pid, `down` uses the macOS receipt below if requested; without
+  For a service that never reported its pid, `down` uses the Linux or macOS receipt below if requested; without
   one it has only the supervisor to ask and considers the service gone with it.
-  On Linux this can leave surviving descendants that `down` cannot find.
+  A legacy start without a receipt can leave surviving descendants that `down` cannot find.
 - **Access denied.** A sandbox, or being another user, can keep a client from connecting. That says nothing about the
   supervisor, and its process may be out of sight as well, so it is never taken for gone, whatever its process looks
   like. `bp down` asks for the status first and stops there, with nothing destroyed or recorded: before, it left the
@@ -260,11 +260,34 @@ One supervisor process per worktree, no global daemon; control over a local sock
   checks its parent against the supervisor pid from before `fork`: if the supervisor died before the signal
   was set, no signal would come. Failure of any of these steps fails the start.
   - Only the direct child gets the signal. `fork` clears the setting; a privileged `exec` or a change of
-    credentials can clear it too. The service itself can change it. `down` and a subsequent `up` still stop
-    the recorded group, even after its leader dies. Descendants that left the group are not covered yet:
-    cgroups via `systemd-run --user --scope` when available remain planned (#15).
+    credentials can clear it too. The service itself can change it. Even in a scope, descendants may
+    survive until `down`, `gc` of a missing worktree or a restart by `up`.
+  - **One optional user scope per start.** On cgroup v2 use the local systemd user manager directly
+    (`StartTransientUnit`, `PIDFDs`), through dynamically loaded `libsystemd.so.0`. No systemd build or
+    runtime requirement. This replaces the planned `systemd-run --user --scope` wrapper: it would make
+    the program that `spawn` successfully executed the wrapper, not the configured command. Its own
+    environment handling and a second program lookup would also be observable.
+  - The supervisor still forks once on its serving thread. After `setsid` and `prctl`, the child waits
+    at the same gate as on macOS. A helper opens a pidfd, not a bare PID that a delayed request could
+    resolve to another process. Wait for actual membership in the named scope in `/proc` before allowing
+    exec: the job reply is not confirmation. The original command keeps its PID, arguments, environment,
+    working directory, output pipes and synchronous exec errors.
+  - Missing prerequisites (including the library, user manager or pidfd support) or explicit rejection
+    of the unsupported property leave that same child in its own process group without a scope. Never
+    retry a start. An ambiguous request, missing confirmation or receipt failure denies exec. Calls have
+    a two-second method timeout; allow two seconds for the move. An empty transient scope is collected,
+    including on failure.
+  - The attempt nonce names the scope. Save its name token, cgroup path and `InvocationID` in the receipt
+    before releasing the child and in the committed service record afterwards. Stop a scope explicitly:
+    there is no main PID whose death ends it. Check the unit name and address `Stop` by invocation ID
+    itself so a reused name cannot redirect it. Allow systemd ten seconds before it escalates, wait up to
+    twelve seconds for the invocation to disappear and check that its cgroup is empty or gone. A lost
+    manager, ambiguous identity or populated group is not a clean stop. Descendants that start another
+    session stay covered; processes moved out of the cgroup are not. Without scopes the process group
+    rules above still apply, including for old records.
 - **macOS (#16).** Each service leads its own process group. A queue observes exits, but cannot stop
-  a group when the supervisor itself is killed. Even before `up` receives the answer, a start must be
+  a group when the supervisor itself is killed.
+- **Linux and macOS: interrupted starts.** Even before `up` receives the answer a start must be
   recoverable. The intent records a numeric nonce and the supervisor's pid, start token and boot id.
   Resolve the receipt name from that nonce in the current pod directory: a former path to the same
   home may no longer work after the worktree is removed. Protocol v1 adds `start_gated`
@@ -278,7 +301,8 @@ One supervisor process per worktree, no global daemon; control over a local sock
     supervisor answers `stop` (serialized after the start) or is known to have exited. A missing socket,
     an unreadable process or a replacement supervisor is not proof: leave the service for a retry.
     Only then does a missing receipt mean no permission.
-    A different boot rules out survivors. Otherwise check the leader's pid, start token and group before
+    A different boot rules out survivors. A recorded scope uses the invocation check above, with or
+    without its leader. Otherwise check the leader's pid, start token and group before
     each signal, including escalation. These checks and `killpg` are not atomic. If the group exists but
     ownership cannot be proved (including a missing leader), leave it and the receipt for a retry rather
     than signal by number alone. This narrower rule does not change stops by committed identity above.

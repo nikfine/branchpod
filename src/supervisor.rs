@@ -73,7 +73,7 @@ pub(crate) struct Record {
 pub(crate) enum Request {
     Start(Start),
     // A separate operation: old supervisors ignore unknown fields on Start.
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     #[serde(rename = "start_gated")]
     StartGated {
         start: Start,
@@ -323,11 +323,11 @@ pub(crate) fn request(endpoint: &str, request: &Request) -> Result<Value> {
     }
     match reply.body {
         Reply::Ok { data } => Ok(data),
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
         Reply::Error { message } if matches!(request, Request::StartGated { .. })
             && message.starts_with("malformed request:") => {
             Err(anyhow!(Refused(message)).context(
-                "the supervisor may be too old for a safe macOS start; review the pod before running `branchpod down` and `branchpod up` again: down removes all pod resources",
+                "the supervisor may be too old for a safe gated start; review the pod before running `branchpod down` and `branchpod up` again: down removes all pod resources",
             ))
         }
         Reply::Error { message } => Err(Refused(message).into()),
@@ -608,7 +608,7 @@ fn handle(conn: &Conn, services: &mut BTreeMap<String, Service>) -> Result<(Valu
             let process = start_service(&start, services, Tree::spawn)?;
             Ok((serde_json::to_value(process)?, false))
         }
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
         Request::StartGated { start, receipt } => {
             let process =
                 start_service(&start, services, |cmd| proc::receipt::spawn(cmd, &receipt))?;
@@ -871,7 +871,7 @@ mod tests {
         assert_eq!(ended(&r, "short").exit, Exit::Code(3));
     }
 
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     #[test]
     fn gated_start_cannot_be_mistaken_for_a_legacy_start() {
         #[derive(Deserialize)]

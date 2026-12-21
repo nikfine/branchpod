@@ -1155,8 +1155,10 @@ mod tests {
             log: Some(start.log),
             process: Some(web),
             boot: proc::boot_id(),
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
             receipt: None,
+            #[cfg(target_os = "linux")]
+            scope: None,
         };
         let live = |kind, name, data| resource(kind, name, Status::Live, data);
         let resources = vec![
