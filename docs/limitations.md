@@ -48,12 +48,13 @@
   start a second one, `down` may leave services running and remove what they use, and `logs -f` may end early. Run
   `branchpod` outside of such a sandbox.
 - **Linux: a user scope covers processes that leave the group** (`setsid`, double fork). It does not
-  stop when the supervisor dies. `down`, a restart by `up` and `gc` of a missing worktree stop it by
+  stop when the supervisor dies. `down`, a restart by `up` and `gc` stop it by
   its recorded systemd invocation. Run them with access to the same user manager. A process moved out
   of the cgroup is not covered. Without cgroup v2, libsystemd, a user manager or `PIDFDs` support,
   Linux uses process groups. An uncertain scope start fails rather than running the command twice.
 - **macOS and Linux without a scope: `down` stops the recorded process group**, even after the supervisor
-  and service leader have died. A process that left the group survives.
+  and service leader have died. With the worktree still present, `gc` leaves a leaderless group alone.
+  A process that left the group survives.
 - **Windows: `up` refuses to start services** when the program that called it would take them down with itself
   (a Job Object that kills its processes on close). `cargo run` is such a caller.
 - **Windows: a daemon that a command leaves running keeps whoever waits for the end of the output of `up` or
