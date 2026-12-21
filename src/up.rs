@@ -251,6 +251,9 @@ fn check(
         let plan = commands::plan(spec, &wt.root, &probe, pod_dir)?;
         commands::export_planned(&plan, &mut probe);
     }
+    if let Some(spec) = &config.readiness {
+        crate::readiness::plan(spec, &probe)?;
+    }
     for spec in &config.service {
         services::plan(spec, &wt.root, &probe, pod_dir)?;
     }
@@ -350,6 +353,9 @@ fn provision(
 
     if config.service.is_empty() {
         return Ok(());
+    }
+    if let Some(spec) = &config.readiness {
+        crate::readiness::plan(spec, vars)?.run(&wt.root)?;
     }
     let supervisor = start_supervisor(store, id, launcher, journal, on_item, warnings)?;
     for spec in &config.service {

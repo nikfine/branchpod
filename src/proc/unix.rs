@@ -67,6 +67,36 @@ impl Tree {
         &mut self.child
     }
 
+    pub(crate) fn exited(&mut self) -> io::Result<bool> {
+        // SAFETY: as in LeaderExit::wait, but leave si_signo zero if still running.
+        unsafe {
+            let mut info: libc::siginfo_t = std::mem::zeroed();
+            if libc::waitid(
+                libc::P_PID,
+                self.child.id() as libc::id_t,
+                &mut info,
+                libc::WEXITED | libc::WNOWAIT | libc::WNOHANG,
+            ) == -1
+            {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(info.si_signo != 0)
+        }
+    }
+
+    pub(crate) fn terminate(&mut self) -> io::Result<()> {
+        let group = self.child().id() as libc::pid_t;
+        match signal_group(group, libc::SIGKILL) {
+            Ok(_) => Ok(()),
+            // XNU's killpg1 skips zombies: a group containing only the unreaped
+            // leader exists, but has no eligible target, so killpg returns EPERM.
+            Err(e) if e.raw_os_error() == Some(libc::EPERM) && reaped_and_gone(self.child())? => {
+                Ok(())
+            }
+            Err(e) => Err(e),
+        }
+    }
+
     pub(crate) fn leader_exit(&self) -> io::Result<LeaderExit> {
         let pid = self.child.id();
         Ok(LeaderExit {
@@ -97,6 +127,13 @@ impl Tree {
             stop_tree(&mut self.child, grace)
         }
     }
+}
+
+fn reaped_and_gone(child: &mut Child) -> io::Result<bool> {
+    // try_wait caches the exit status for the caller. After reaping the id may
+    // be reused: only probe with signal 0, never retry SIGKILL. EPERM on the
+    // probe counts as present, not proof that the group is gone.
+    Ok(child.try_wait()?.is_some() && !signal_group(child.id() as libc::pid_t, 0)?)
 }
 
 /// A pid of a child of ours.
@@ -421,6 +458,38 @@ mod tests {
     use std::io::BufRead;
     use std::net::{SocketAddr, TcpListener};
     use std::os::unix::net::{UnixListener, UnixStream};
+
+    #[test]
+    fn an_exited_hook_with_no_children_keeps_its_status() {
+        let mut tree = Tree::spawn(Command::new("sh").args(["-c", "exit 7"])).unwrap();
+        tree.leader_exit().unwrap().wait().unwrap();
+        tree.terminate().unwrap();
+        assert!(reaped_and_gone(tree.child()).unwrap());
+        assert_eq!(tree.child().try_wait().unwrap().unwrap().code(), Some(7));
+    }
+
+    #[test]
+    fn reaping_the_leader_is_not_proof_that_the_group_is_gone() {
+        // Both children are ours, so we can end the member via its handle, not a
+        // process group id that may have been reused after the leader was reaped.
+        let mut leader = Command::new("cat")
+            .stdin(Stdio::piped())
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        let mut member = Command::new("cat")
+            .stdin(Stdio::piped())
+            .process_group(leader.id() as libc::pid_t)
+            .spawn()
+            .unwrap();
+        assert!(!reaped_and_gone(&mut leader).unwrap());
+        drop(leader.stdin.take());
+        leader.wait().unwrap();
+        assert!(!reaped_and_gone(&mut leader).unwrap());
+        drop(member.stdin.take());
+        member.wait().unwrap();
+        assert!(reaped_and_gone(&mut leader).unwrap());
+    }
 
     #[test]
     #[ignore = "the listening service of other tests"]

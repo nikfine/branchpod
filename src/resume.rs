@@ -15,7 +15,7 @@ use std::time::Instant;
 
 use anyhow::{Context, Result, anyhow, bail};
 
-use crate::config::Config;
+use crate::config::{Config, ReadinessSpec};
 use crate::ledger::{Kind, ResourceState, Status};
 use crate::pod::{PodMeta, Store, Unfinished};
 use crate::supervisor::{self, Launcher};
@@ -82,9 +82,10 @@ enum Start {
 }
 
 #[derive(Debug)]
-struct Plan {
+struct Plan<'a> {
     ports: Vec<(String, u16)>,
     commands: Vec<(String, Start)>,
+    readiness: Option<(&'a ReadinessSpec, Vars)>,
     services: Vec<Service>,
 }
 
@@ -165,14 +166,14 @@ pub(crate) fn resume(
 
 /// Renders what is to be started from the config and what is recorded. Fails with [`DownFirst`] if
 /// the pod is not of this config or not of this worktree, or is not complete. Nothing is changed.
-fn plan(
-    config: &Config,
+fn plan<'a>(
+    config: &'a Config,
     wt: &Worktree,
     mut vars: Vars,
     pod_dir: &Path,
     meta: &PodMeta,
     resources: &[ResourceState],
-) -> Result<Plan> {
+) -> Result<Plan<'a>> {
     match meta.unfinished {
         None => {}
         Some(Unfinished::Up) => return Err(down_first("`branchpod up` did not finish")),
@@ -238,6 +239,7 @@ fn plan(
     Ok(Plan {
         ports,
         commands,
+        readiness: config.readiness.as_ref().map(|spec| (spec, vars)),
         services,
     })
 }
@@ -310,7 +312,7 @@ fn start(
     store: &Store,
     wt: &Worktree,
     launcher: &Launcher,
-    plan: Plan,
+    plan: Plan<'_>,
     resources: &[ResourceState],
     report: &mut Report,
     on_item: &mut dyn FnMut(&Item),
@@ -354,9 +356,22 @@ fn start(
         return Ok(());
     }
     // Commands take their time, and services may have ended meanwhile.
-    let supervision = Supervision::find(&report.pod, resources)?;
-    let (running, stopped): (Vec<_>, Vec<_>) =
-        plan.services.iter().partition(|s| supervision.runs(s));
+    let inspect = || -> Result<_> {
+        let supervision = Supervision::find(&report.pod, resources)?;
+        let (running, stopped): (Vec<_>, Vec<_>) =
+            plan.services.iter().partition(|s| supervision.runs(s));
+        Ok((supervision, running, stopped))
+    };
+    let (mut supervision, mut running, mut stopped) = inspect()?;
+    if !stopped.is_empty()
+        && let Some((spec, vars)) = plan.readiness
+    {
+        // Missing command output matters only when the hook actually has to run.
+        crate::readiness::plan(spec, &vars)?.run(&wt.root)?;
+        // A service or the supervisor may have exited during the hook. Report only the
+        // fresh observation, and do not run the hook again for newly stopped services.
+        (supervision, running, stopped) = inspect()?;
+    }
     for service in running {
         item(
             Kind::Service,
@@ -365,7 +380,7 @@ fn start(
             None,
         );
     }
-    if supervision.alive && stopped.is_empty() {
+    if stopped.is_empty() {
         return Ok(());
     }
 
@@ -568,10 +583,111 @@ mod tests {
         down(&r);
     }
 
+    fn wait_for_exit(r: &Repo, name: &str) {
+        let endpoint = status::supervisor_record(&resources(r)).unwrap().endpoint;
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !supervisor::services_within(&endpoint, Duration::from_secs(5))
+            .unwrap()
+            .iter()
+            .any(|s| s.name == name && s.ended.is_some())
+        {
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(25));
+        }
+    }
+
+    #[test]
+    fn unused_readiness_does_not_require_command_output_on_resume() {
+        let r = setup();
+        let silent = if cfg!(windows) {
+            "['cmd', '/d', '/c', 'exit 0']"
+        } else {
+            "['true']"
+        };
+        let config = format!(
+            "version = 1\n[[command]]\nname = 'app'\ncreate = {silent}\nstart = {}\n\
+            [readiness]\nrun = ['missing-hook', '{{{{command.app.stdout}}}}']\ntimeout_seconds = 5",
+            toml(&note())
+        );
+        run(&r, &config).unwrap();
+        assert_eq!(run(&r, &config).unwrap().report.outcome, Outcome::AlreadyUp);
+        assert_eq!(starts(&r), 1);
+        down(&r);
+    }
+
+    #[test]
+    fn a_second_service_that_exits_during_readiness_is_also_restarted() {
+        let r = setup();
+        // `started` is written by command.start only on resume.
+        let (run_hook, script) = if cfg!(windows) {
+            (
+                "['cmd', '/d', '/c', 'check.cmd']",
+                "@if not exist started exit 0\r\n@echo x>>waiting\r\n:wait\r\n@if not exist release goto wait\r\n",
+            )
+        } else {
+            (
+                "['sh', 'check.cmd']",
+                "test -e started || exit 0\necho x >>waiting\nwhile test ! -e release; do sleep 0.05; done\n",
+            )
+        };
+        fs::write(r.linked.join("check.cmd"), script).unwrap();
+        let config = format!(
+            "{}[readiness]\nrun = {run_hook}\ntimeout_seconds = 30\n",
+            config(&["one", "two"])
+        );
+        let (first, _reaper) = up(&r, &config);
+        first.unwrap();
+        wait_for_service(&r, "one");
+        wait_for_service(&r, "two");
+        let (one, two) = (process(&r, "one"), process(&r, "two"));
+        proc::kill(one).unwrap();
+        wait_for_exit(&r, "one");
+        let waiting = r.linked.join("waiting");
+        let (again, _reaper) = std::thread::scope(|scope| {
+            scope.spawn(|| {
+                let deadline = Instant::now() + Duration::from_secs(15);
+                while !waiting.exists() {
+                    assert!(Instant::now() < deadline);
+                    std::thread::sleep(Duration::from_millis(25));
+                }
+                proc::kill(two).unwrap();
+                wait_for_exit(&r, "two");
+                fs::write(r.linked.join("release"), "").unwrap();
+            });
+            up(&r, &config)
+        });
+        let again = again.unwrap();
+        assert_eq!(fs::read_to_string(waiting).unwrap().lines().count(), 1);
+        for (name, old) in [("one", one), ("two", two)] {
+            assert_ne!(process(&r, name), old);
+            let mut items = again
+                .items
+                .iter()
+                .filter(|i| i.kind == Kind::Service && i.name == name);
+            assert_ne!(items.next().unwrap().detail, "already running");
+            assert!(items.next().is_none());
+        }
+        down(&r);
+    }
+
     #[test]
     fn only_the_service_that_does_not_run_is_started() {
         let r = setup();
-        let config = config(&["one", "two"]);
+        let hook = if cfg!(windows) {
+            "['cmd', '/d', '/c', 'if exist blocked (exit 3) else (echo x>>checked)']"
+        } else {
+            "['sh', '-c', 'test ! -e blocked || exit 3; echo x>>checked']"
+        };
+        let config = format!(
+            "{}[readiness]\nrun = {hook}\ntimeout_seconds = 10\n",
+            config(&["one", "two"])
+        );
+        let checks = || {
+            fs::read_to_string(r.linked.join("checked"))
+                .unwrap()
+                .lines()
+                .count()
+        };
         let (first, _reaper) = up(&r, &config);
         first.unwrap();
         wait_for_service(&r, "one");
@@ -581,24 +697,24 @@ mod tests {
             process(&r, "one"),
             process(&r, "two"),
         );
+        assert_eq!(checks(), 1);
+        assert_eq!(run(&r, &config).unwrap().report.outcome, Outcome::AlreadyUp);
+        assert_eq!(checks(), 1);
         proc::kill(one).unwrap();
-        // Until the supervisor has noticed.
-        let endpoint = status::supervisor_record(&resources(&r)).unwrap().endpoint;
-        let deadline = Instant::now() + Duration::from_secs(10);
-        while supervisor::services_within(&endpoint, Duration::from_secs(5))
-            .unwrap()
-            .iter()
-            .all(|s| s.ended.is_none())
-        {
-            assert!(Instant::now() < deadline);
-            std::thread::sleep(Duration::from_millis(25));
-        }
+        wait_for_exit(&r, "one");
 
+        let failure = r.linked.join("blocked");
+        fs::write(&failure, "").unwrap();
+        let err = run(&r, &config).err().unwrap();
+        assert!(format!("{err:#}").contains("readiness"));
+        assert_eq!(process(&r, "one"), one);
+        fs::remove_file(failure).unwrap();
         let (again, _reaper) = up(&r, &config);
         assert_eq!(again.unwrap().report.outcome, Outcome::Restarted);
         assert_eq!((process(&r, "supervisor"), process(&r, "two")), (sup, two));
         assert!(proc::is_running(two));
         assert!(process(&r, "one") != one && proc::is_running(process(&r, "one")));
+        assert_eq!(checks(), 2);
         down(&r);
     }
 
