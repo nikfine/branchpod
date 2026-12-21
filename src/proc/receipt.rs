@@ -176,16 +176,31 @@ pub(crate) fn recover(path: &Path, grace: Duration) -> io::Result<()> {
         return Ok(());
     };
 
-    let leader = receipt.process;
+    stop_verified(
+        receipt.process,
+        &receipt.boot,
+        #[cfg(target_os = "linux")]
+        receipt.scope.as_ref(),
+        grace,
+    )
+}
+
+/// The same ownership checks apply before and after the start reply is journaled.
+pub(crate) fn stop_verified(
+    leader: ProcId,
+    recorded_boot: &str,
+    #[cfg(target_os = "linux")] scope: Option<&super::scope::Scope>,
+    grace: Duration,
+) -> io::Result<()> {
     let group = leader.pid as libc::pid_t;
     if group <= 1 {
         return Err(io::Error::other("invalid service process group"));
     }
-    if receipt.boot != boot()? {
+    if recorded_boot != boot()? {
         return Ok(());
     }
     #[cfg(target_os = "linux")]
-    if let Some(scope) = receipt.scope {
+    if let Some(scope) = scope {
         return scope.stop_recorded(leader);
     }
     for (signal, wait) in [
@@ -194,8 +209,9 @@ pub(crate) fn recover(path: &Path, grace: Duration) -> io::Result<()> {
     ] {
         // SAFETY: only queries the process group. Check again on escalation;
         // the identity check and killpg are not atomic.
-        if identify(leader.pid) != Some(leader) || unsafe { libc::getpgid(group) } != group {
-            if !signal_group(group, 0)? {
+        let same = super::checked_start_token(leader.pid)? == Some(leader.start);
+        if !same || unsafe { libc::getpgid(group) } != group {
+            if !same && !signal_group(group, 0)? {
                 return Ok(());
             }
             return Err(io::Error::other(format!(

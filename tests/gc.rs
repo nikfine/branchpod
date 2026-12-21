@@ -45,6 +45,70 @@ destroy = ["git", "--version"]
     home.join("pods").join(doc["pod"]["id"].as_str().unwrap())
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn service_gc_reports_separately_and_never_kills_a_reused_group() {
+    use std::os::unix::process::CommandExt;
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("occupied");
+    let home = tmp.path().join("home");
+    let pod = gone(&home, &root);
+    fs::rename(root.with_extension("old"), &root).unwrap();
+    let id = pod.file_name().unwrap().to_str().unwrap();
+    let path = pod.join("ledger.jsonl");
+    let mut text = fs::read_to_string(&path).unwrap();
+    // The test process has reused the supervisor pid. A prior boot is
+    // sufficient to retire a service, but a missing boot is not.
+    let sup = json!({"endpoint":"unused", "process":{"pid":std::process::id(), "start":u64::MAX}});
+    let mut child = Command::new("sleep")
+        .arg("30")
+        .process_group(0)
+        .spawn()
+        .unwrap();
+    let mut data =
+        json!({"run":["sleep"], "cwd":root, "process":{"pid":child.id(), "start":u64::MAX}});
+    let mut add = |kind, name, data: Value| {
+        let entry = json!({"v":1,"ts_ms":0,"op":"created","kind":kind,"name":name,"data":data});
+        text.push_str(&format!("{entry}\n"));
+    };
+    add("supervisor", "supervisor", sup);
+    add("service", "unknown", data.clone());
+    data["boot"] = json!("previous-boot");
+    add("service", "old", data.clone());
+    #[cfg(target_os = "linux")]
+    {
+        data["boot"] = json!(
+            fs::read_to_string("/proc/sys/kernel/random/boot_id")
+                .unwrap()
+                .trim()
+        );
+        add("service", "foreign", data);
+    }
+    fs::write(&path, text).unwrap();
+    let lock = lock_pod(&home, &pod);
+    assert_eq!(
+        bp(&home, &["gc"], 0)["service_gc"],
+        json!([{"id":id,"outcome":"busy"}])
+    );
+    drop(lock);
+    let doc = bp(&home, &["gc"], 3);
+    assert_eq!(doc["pods"], json!([]));
+    let results = &doc["service_gc"];
+    assert_eq!(results[0]["outcome"], "left");
+    assert_eq!(
+        results[1],
+        json!({"id":id,"name":"old","outcome":"destroyed"})
+    );
+    #[cfg(target_os = "linux")]
+    assert_eq!(results[2]["outcome"], "left");
+    let after = fs::read(&path).unwrap();
+    bp(&home, &["gc"], 3);
+    assert_eq!(fs::read(&path).unwrap(), after);
+    assert!(child.try_wait().unwrap().is_none());
+    child.kill().unwrap();
+    child.wait().unwrap();
+}
+
 #[test]
 fn sweeps_only_missing_pod_directories_and_retries_busy_owners() {
     let tmp = tempfile::tempdir().unwrap();

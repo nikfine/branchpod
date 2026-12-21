@@ -111,7 +111,7 @@ Rules:
   there is no way to forget it. For the command `down` says so, and advises a worktree at another path instead of
   another `down`.
 
-### Collecting missing worktrees (`bp gc`)
+### Garbage collection (`bp gc`)
 
 - Scan one home, not a repository. Only the recorded root being absent counts, not a missing `.git` or
   mark. Check the directory name against the recorded id and the id computed from the absolute recorded
@@ -124,6 +124,13 @@ Rules:
   The lock excludes other `bp` writers, not external recreation of the path. So no file, link, trash or
   mark inside the missing root is touched, even if it comes back. Always run recorded `destroy` in the
   `bp` home; what those commands do with their recorded arguments is up to the configuration.
+- Linux and macOS also check services of existing pods under the pod lock. Recheck metadata and the
+  original worktree mark; skip unfinished teardown. Require proof the recorded supervisor exited
+  (pid and start token), never just a failed connection. Apply the strict receipt checks below even
+  to committed identities. A leaderless process group without a verified scope is not a target.
+  Record `Destroyed` only for services known gone, leaving the rest of the pod intact. With a recorded,
+  non-destroyed supervisor, `up` can resume those services without reusing their old identities.
+  Windows Job Objects already cover supervisor exit. Report the separate pass in `service_gc`.
 - After recorded teardown, sweep the port registry. A registration is orphaned only when the entire
   `pods/<id>` entry is missing under an accessible, unlinked `pods` directory. Even an empty pod
   directory counts as present. Neither a missing ledger entry nor an idle socket proves absence.
@@ -261,7 +268,7 @@ One supervisor process per worktree, no global daemon; control over a local sock
   was set, no signal would come. Failure of any of these steps fails the start.
   - Only the direct child gets the signal. `fork` clears the setting; a privileged `exec` or a change of
     credentials can clear it too. The service itself can change it. Even in a scope, descendants may
-    survive until `down`, `gc` of a missing worktree or a restart by `up`.
+    survive until `down`, `gc` or a restart by `up`.
   - **One optional user scope per start.** On cgroup v2 use the local systemd user manager directly
     (`StartTransientUnit`, `PIDFDs`), through dynamically loaded `libsystemd.so.0`. No systemd build or
     runtime requirement. This replaces the planned `systemd-run --user --scope` wrapper: it would make
@@ -306,8 +313,8 @@ One supervisor process per worktree, no global daemon; control over a local sock
     each signal, including escalation. These checks and `killpg` are not atomic. If the group exists but
     ownership cannot be proved (including a missing leader), leave it and the receipt for a retry rather
     than signal by number alone. This narrower rule does not change stops by committed identity above.
-    `gc` for a missing worktree uses the same teardown. Finding orphaned groups independently of
-    a missing worktree is separate (#21).
+    `gc` for a missing worktree uses the same teardown. For an existing worktree it always uses the
+    narrower rule, including for services with a committed identity.
 - Known limitation: while a supervisor runs, Windows keeps the `bp` executable in use, so replacing it
   in place (an upgrade) may fail until the pods with services are down.
 

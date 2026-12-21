@@ -318,11 +318,48 @@ pub fn gc(json: bool) -> Result<ExitCode> {
     let mut pods = Vec::new();
     let mut failed = false;
     let mut left = false;
+    let service_gc: Vec<Value> = Vec::new();
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    let mut service_gc = service_gc;
     for id in gc::ids(&store)? {
         let result = match gc::collect(&store, &id, |meta| {
             say(json, format_args!("pod {id} ({})", meta.worktree.display()));
         }) {
             Ok(None) => continue,
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            Ok(Some(gc::Outcome::Services(sweep))) => {
+                match sweep {
+                    Ok(gc::ServiceSweep::Busy) => {
+                        say(json, format_args!("services of {id}: busy, skipped"));
+                        service_gc.push(json!({"id":id,"outcome":"busy"}));
+                    }
+                    Ok(gc::ServiceSweep::Left(e)) => {
+                        left = true;
+                        notice(format_args!("services of {id}: {e:#}"));
+                        service_gc.push(json!({"id":id,"outcome":"left","error":Failure::new(&e)}));
+                    }
+                    Err(e) => {
+                        failed = true;
+                        notice(format_args!("services of {id}: {e:#}"));
+                        service_gc
+                            .push(json!({"id":id,"outcome":"failed","error":Failure::new(&e)}));
+                    }
+                    Ok(gc::ServiceSweep::Checked(results)) => {
+                        for (name, result) in results {
+                            let item = if let Err(e) = result {
+                                left = true;
+                                notice(format_args!("service {name} of {id}: {e:#}"));
+                                json!({"id":id,"name":name,"outcome":"left","error":Failure::new(&e)})
+                            } else {
+                                say(json, format_args!("service {name} of {id}: destroyed"));
+                                json!({"id":id,"name":name,"outcome":"destroyed"})
+                            };
+                            service_gc.push(item);
+                        }
+                    }
+                }
+                continue;
+            }
             Ok(Some(gc::Outcome::Busy(meta))) => {
                 say(json, format_args!("pod {id}: busy, skipped"));
                 match meta {
@@ -374,11 +411,14 @@ pub fn gc(json: bool) -> Result<ExitCode> {
     }
     if json {
         let mut doc = json!({"schema": SCHEMA, "pods": pods});
+        if !service_gc.is_empty() {
+            doc["service_gc"] = Value::Array(service_gc);
+        }
         if !port_gc.is_empty() {
             doc["port_gc"] = Value::Array(port_gc);
         }
         document(&doc);
-    } else if pods.is_empty() && port_gc.is_empty() {
+    } else if pods.is_empty() && port_gc.is_empty() && service_gc.is_empty() {
         say(false, format_args!("nothing to collect"));
     }
     Ok(if failed {
