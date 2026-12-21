@@ -391,7 +391,7 @@ fn start(
         supervision.record.clone()
     } else {
         // Do not replace a supervisor that could still release a gated start.
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
         for service in &stopped {
             if let Some(attempt) = &service.record.receipt {
                 attempt.require_gone()?;
@@ -1082,6 +1082,93 @@ mod tests {
             assert!(r.linked.join(".env").exists());
             drop(server);
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "requires a systemd user manager with PIDFDs and cgroup v2"]
+    fn linux_scope_survives_the_leader_until_resume_or_down() {
+        orphaned_descendant(true);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn gated_linux_start_preserves_the_service_and_recovers_its_group() {
+        orphaned_descendant(false);
+    }
+
+    #[cfg(target_os = "linux")]
+    fn orphaned_descendant(escape: bool) {
+        let r = setup();
+        let dir = r.linked.join("frontend");
+        fs::create_dir(&dir).unwrap();
+        // The orphan makes no pipe writes. With setsid neither the service
+        // group nor PDEATHSIG can reach it.
+        let config = r#"version = 1
+[[service]]
+name = 'web'
+cwd = 'frontend'
+env.CHECK = 'from config'
+run = ['sh', '-c', '''echo "$$:$1:$CHECK" >> starts
+(setsid sh -c 'echo $$ > child; exec sleep 90' &)
+exec sleep 90''', 'test', '$literal value']
+"#;
+        let config = if escape {
+            config.to_owned()
+        } else {
+            config.replace("setsid ", "")
+        };
+        let mut previous = None;
+        let mut reapers = Vec::new();
+        for attempt in 1..=2 {
+            let (result, mut reaper) = up(&r, &config);
+            result.unwrap();
+            if let Some(old) = previous {
+                assert!(!proc::is_running(old));
+            }
+            let web = process(&r, "web");
+            let sup = process(&r, "supervisor");
+            let state = resources(&r);
+            let data = &state.iter().find(|s| s.name == "web").unwrap().data;
+            let group = data["scope"]["group"].as_str();
+            assert!(!escape || group.is_some(), "scope not recorded");
+            let deadline = Instant::now() + Duration::from_secs(10);
+            let pid = loop {
+                if let Ok(text) = fs::read_to_string(dir.join("child"))
+                    && let Ok(pid) = text.trim().parse::<u32>()
+                {
+                    break pid;
+                }
+                assert!(Instant::now() < deadline, "no detached descendant");
+                std::thread::sleep(Duration::from_millis(25));
+            };
+            let child = proc::identify(pid).unwrap();
+            reaper.0.push(child);
+            // SAFETY: getsid queries only this synthetic child.
+            assert_eq!(
+                unsafe { libc::getsid(pid as _) },
+                if escape { pid } else { web.pid } as i32
+            );
+            if let Some(group) = group {
+                for id in [web, child] {
+                    let cgroup = fs::read_to_string(format!("/proc/{}/cgroup", id.pid)).unwrap();
+                    assert!(cgroup.lines().any(|line| line == format!("0::{group}")));
+                }
+            }
+            let starts = fs::read_to_string(dir.join("starts")).unwrap();
+            assert_eq!(starts.lines().count(), attempt);
+            assert!(starts.ends_with(&format!("{}:$literal value:from config\n", web.pid)));
+            fs::remove_file(dir.join("child")).unwrap();
+            proc::kill(sup).unwrap();
+            assert!(proc::wait_gone(sup, Duration::from_secs(5)));
+            assert!(proc::wait_gone(web, Duration::from_secs(5)));
+            assert!(proc::is_running(child));
+            previous = Some(child);
+            // Keep the escaped process alive until the next up or down.
+            reapers.push(reaper);
+        }
+        down(&r);
+        assert!(!proc::is_running(previous.unwrap()));
     }
 
     /// A real one, stopped by a signal. What it ran goes on, or has ended like it.

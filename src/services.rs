@@ -31,14 +31,17 @@ pub(crate) struct Record {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) boot: Option<String>,
     /// A single start attempt, only while the process identity is not yet committed.
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) receipt: Option<Attempt>,
+    #[cfg(target_os = "linux")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) scope: Option<proc::scope::Scope>,
 }
 
 /// A socket may disappear during StartGated. Keep the identity of the only
 /// process that can still grant permission, even if its own record is replaced.
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Attempt {
     pub(crate) nonce: u64,
@@ -46,7 +49,7 @@ pub(crate) struct Attempt {
     pub(crate) boot: String,
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 impl Attempt {
     // Never replay an absolute path from another invocation: even an absolute
     // home can contain a worktree/.. component that no longer resolves.
@@ -73,12 +76,25 @@ impl Attempt {
 
 impl Record {
     /// The record of a planned service that was started as `process`.
-    pub(crate) fn started(&self, process: ProcId) -> Record {
+    pub(crate) fn started(
+        &self,
+        process: ProcId,
+        #[cfg(target_os = "linux")] confirmed: (String, Option<proc::scope::Scope>),
+    ) -> Record {
+        // Never probe the boot again: a transient failure would leave the
+        // confirmed scope without the identity required for teardown.
+        #[cfg(target_os = "linux")]
+        let (boot, scope) = confirmed;
         Record {
             process: Some(process),
+            #[cfg(target_os = "linux")]
+            boot: Some(boot),
+            #[cfg(not(target_os = "linux"))]
             boot: proc::boot_id(),
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
             receipt: None,
+            #[cfg(target_os = "linux")]
+            scope,
             ..self.clone()
         }
     }
@@ -144,8 +160,10 @@ fn plan_inner(spec: &ServiceSpec, root: &Path, vars: &Vars, pod_dir: &Path) -> R
             log: Some(log),
             process: None,
             boot: None,
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
             receipt: None,
+            #[cfg(target_os = "linux")]
+            scope: None,
         },
     })
 }
@@ -186,7 +204,7 @@ mod tests {
         assert!(!json.contains("s-8003"), "{json}");
     }
 
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     #[test]
     fn a_matching_writer_only_blocks_the_same_boot() {
         let mut attempt = Attempt {
@@ -197,6 +215,30 @@ mod tests {
         assert!(attempt.require_gone().is_err());
         attempt.boot.push_str("-other");
         attempt.require_gone().unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_confirmed_scope_keeps_the_receipt_boot_without_another_probe() {
+        let planned: Record = serde_json::from_str(r#"{"run":["test"],"cwd":"/wt"}"#).unwrap();
+        let process = ProcId {
+            pid: 123,
+            start: 456,
+        };
+        // Deliberately unlike the host boot: an independent probe would
+        // overwrite the verified value even when that probe succeeds.
+        let boot = "verified-receipt-boot";
+        let scope = serde_json::json!({
+            "token": "0123456789abcdef", "invocation": vec![1u8; 16],
+            "group": "/app.slice/branchpod-0123456789abcdef.scope"
+        });
+        let confirmed = (
+            boot.to_owned(),
+            Some(serde_json::from_value(scope.clone()).unwrap()),
+        );
+        let created = serde_json::to_value(planned.started(process, confirmed)).unwrap();
+        assert_eq!(created["boot"], boot);
+        assert_eq!(created["scope"], scope);
     }
 
     #[test]

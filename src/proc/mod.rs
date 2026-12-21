@@ -22,13 +22,15 @@ use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
-#[cfg(any(target_os = "macos", all(test, target_os = "linux")))]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 pub(crate) mod receipt;
+#[cfg(target_os = "linux")]
+pub(crate) mod scope;
 #[cfg(unix)]
 mod unix;
 #[cfg(unix)]
 use unix as sys;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 pub(crate) use unix::checked_start_token;
 #[cfg(windows)]
 mod windows;
