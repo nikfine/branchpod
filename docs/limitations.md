@@ -37,6 +37,10 @@
   [#16](https://github.com/nikfine/branchpod/issues/16)); `down` stops them. A killed process may also still hold
   its files and sockets, such as a port, for a moment when it already counts as `gone`
   ([#84](https://github.com/nikfine/branchpod/issues/84)).
+- **macOS: an interrupted start can need manual cleanup.** If the supervisor dies before the service
+  is recorded, `down` and a restart by `up` use a launch receipt. If the group still exists but its
+  leader is gone or cannot be verified, they leave it alone. Check what still runs before retrying.
+  An older supervisor cannot perform a protected start; `up` will not fall back to an unprotected one.
 - **A sandbox that hides the supervisor instead of denying access to it makes it look gone**, and `branchpod` cannot
   tell. So does one that hides its process, or denies a look at it, if the supervisor does not answer. `up` may then
   start a second one, `down` may leave services running and remove what they use, and `logs -f` may end early. Run

@@ -72,7 +72,16 @@ pub(crate) struct Record {
 #[serde(tag = "op", rename_all = "lowercase")]
 pub(crate) enum Request {
     Start(Start),
-    Stop { name: String },
+    // A separate operation: old supervisors ignore unknown fields on Start.
+    #[cfg(target_os = "macos")]
+    #[serde(rename = "start_gated")]
+    StartGated {
+        start: Start,
+        receipt: PathBuf,
+    },
+    Stop {
+        name: String,
+    },
     Status,
     Shutdown,
 }
@@ -314,6 +323,13 @@ pub(crate) fn request(endpoint: &str, request: &Request) -> Result<Value> {
     }
     match reply.body {
         Reply::Ok { data } => Ok(data),
+        #[cfg(target_os = "macos")]
+        Reply::Error { message } if matches!(request, Request::StartGated { .. })
+            && message.starts_with("malformed request:") => {
+            Err(anyhow!(Refused(message)).context(
+                "the supervisor may be too old for a safe macOS start; review the pod before running `branchpod down` and `branchpod up` again: down removes all pod resources",
+            ))
+        }
         Reply::Error { message } => Err(Refused(message).into()),
     }
 }
@@ -589,7 +605,13 @@ fn handle(conn: &Conn, services: &mut BTreeMap<String, Service>) -> Result<(Valu
     let request: Request = serde_json::from_value(message.body).context("malformed request")?;
     match request {
         Request::Start(start) => {
-            let process = start_service(&start, services)?;
+            let process = start_service(&start, services, Tree::spawn)?;
+            Ok((serde_json::to_value(process)?, false))
+        }
+        #[cfg(target_os = "macos")]
+        Request::StartGated { start, receipt } => {
+            let process =
+                start_service(&start, services, |cmd| proc::receipt::spawn(cmd, &receipt))?;
             Ok((serde_json::to_value(process)?, false))
         }
         Request::Stop { name } => {
@@ -638,7 +660,11 @@ fn handle(conn: &Conn, services: &mut BTreeMap<String, Service>) -> Result<(Valu
     }
 }
 
-fn start_service(start: &Start, services: &mut BTreeMap<String, Service>) -> Result<ProcId> {
+fn start_service(
+    start: &Start,
+    services: &mut BTreeMap<String, Service>,
+    spawn: impl FnOnce(Command) -> io::Result<Tree>,
+) -> Result<ProcId> {
     if let Some(service) = services.get_mut(&start.name)
         && service.ended().is_none()
     {
@@ -660,9 +686,8 @@ fn start_service(start: &Start, services: &mut BTreeMap<String, Service>) -> Res
         .stdin(Stdio::null())
         .stdout(output.try_clone()?)
         .stderr(output);
-    let mut tree = Tree::spawn(&mut cmd).map_err(|e| commands::spawn_error(program, args, e))?;
-    // It holds our copies of the pipe's writing end: the pump must see the service close the last.
-    drop(cmd);
+    // Spawn consumes the command, dropping our pipe writers so the pump can see EOF.
+    let mut tree = spawn(cmd).map_err(|e| commands::spawn_error(program, args, e))?;
     let Some(process) = proc::identify(tree.child().id()) else {
         // Exited at once (a zombie has no identity): a start that failed.
         let status = tree.child().wait()?;
@@ -842,6 +867,49 @@ mod tests {
         };
         start(&r, "short", short_running(3)).unwrap();
         assert_eq!(ended(&r, "short").exit, Exit::Code(3));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn gated_start_cannot_be_mistaken_for_a_legacy_start() {
+        #[derive(Deserialize)]
+        #[serde(tag = "op", rename_all = "lowercase")]
+        enum OldRequest {
+            Start,
+            Stop,
+            Status,
+            Shutdown,
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let old = serde_json::json!({"op":"start", "name":"web", "run":["true"],
+            "cwd":dir.path(), "log":dir.path().join("web.log")});
+        let Request::Start(start) = serde_json::from_value(old.clone()).unwrap() else {
+            panic!("a new supervisor must accept the old start");
+        };
+        assert!(serde_json::from_value::<OldRequest>(old).is_ok());
+        let gated = Request::StartGated {
+            start,
+            receipt: dir.path().join("receipt"),
+        };
+        let mut missing = serde_json::to_value(&gated).unwrap();
+        missing.as_object_mut().unwrap().remove("receipt");
+        assert!(serde_json::from_value::<Request>(missing).is_err());
+
+        // The old supervisor rejects the operation before dispatching a spawn.
+        let endpoint = control::new_endpoint("test").unwrap();
+        let mut server = Server::bind(&endpoint).unwrap();
+        let old = thread::spawn(move || {
+            let conn = server.accept().unwrap();
+            let line = conn.read_line_within(REQUEST_WAIT).unwrap();
+            assert!(serde_json::from_str::<Message<OldRequest>>(&line).is_err());
+            conn.write_line(r#"{"v":1,"result":"error","message":"malformed request: unknown variant `start_gated`"}"#).unwrap();
+        });
+        let err = request(&endpoint, &gated).unwrap_err();
+        old.join().unwrap();
+        assert!(is_answer(&err));
+        assert!(format!("{err:#}").contains("unknown variant"));
+        assert!(err.to_string().contains("down removes"));
     }
 
     #[test]
@@ -1086,7 +1154,7 @@ mod tests {
                 env: BTreeMap::new(),
                 log: dir.path().join(format!("{name}.log")),
             };
-            start_service(&start, &mut services).unwrap();
+            start_service(&start, &mut services, Tree::spawn).unwrap();
         }
         for name in ["one", "two"] {
             let service = services.get_mut(name).unwrap();

@@ -239,6 +239,14 @@ pub(crate) fn stop_service(
             Err(e) => return Err(e),
         }
     }
+    // A lost Start reply or a failed ledger append leaves only the intent. Resume
+    // uses this same stop before it can replace that intent with another attempt.
+    #[cfg(target_os = "macos")]
+    if record.process.is_none()
+        && let Some(path) = &record.receipt
+    {
+        proc::receipt::recover(path, supervisor::GRACE)?;
+    }
     // Also after the supervisor answered: it may not know a process recorded for this pod.
     if let Some(process) = record.process
         && !record.is_of_another_boot()
@@ -641,13 +649,22 @@ mod tests {
             env: Default::default(),
             log: s.tmp.join("web.log"),
         };
-        let data = supervisor::request(&sup.endpoint, &Request::Start(start.clone())).unwrap();
+        #[cfg(target_os = "macos")]
+        let request = Request::StartGated {
+            start: start.clone(),
+            receipt: s.tmp.join("start.json"),
+        };
+        #[cfg(not(target_os = "macos"))]
+        let request = Request::Start(start.clone());
+        let data = supervisor::request(&sup.endpoint, &request).unwrap();
         let web = services::Record {
             run: start.run,
             cwd: start.cwd,
             log: None,
             process: Some(serde_json::from_value(data).unwrap()),
             boot: proc::boot_id(),
+            #[cfg(target_os = "macos")]
+            receipt: None,
         };
         reaper.0.extend(web.process);
         // From then on it writes nothing, so on Unix it outlives a killed supervisor.
@@ -690,6 +707,36 @@ mod tests {
         let report = s.teardown().unwrap();
         assert!(report.is_clean(), "{report:?}");
         assert!(proc::wait_gone(web_process, Duration::from_secs(5)));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn lost_start_reply_survives_a_failed_down() {
+        let s = setup(true);
+        let (sup, mut web, _reaper) = supervised(&s);
+        let pid = web.process.take().unwrap();
+        let path = s.tmp.join("start.json");
+        let receipt = fs::read(&path).unwrap();
+        // Recreate what up knows if the supervisor died before answering.
+        web.receipt = Some(path.clone());
+        web.boot = None;
+        let data = serde_json::to_value(web).unwrap();
+        s.record(Kind::Service, "web", vec![Event::Intent { data }]);
+        let supervisor = sup.process.unwrap();
+        proc::kill(supervisor).unwrap();
+        assert!(proc::wait_gone(supervisor, supervisor::EXIT_WAIT));
+
+        let mut wrong: Value = serde_json::from_slice(&receipt).unwrap();
+        wrong["process"]["start"] = json!(pid.start ^ 1);
+        fs::write(&path, wrong.to_string()).unwrap();
+        let report = s.teardown().unwrap();
+        assert!(!report.is_clean(), "{report:?}");
+        assert!(path.exists() && proc::is_running(pid));
+
+        fs::write(path, receipt).unwrap();
+        let report = s.teardown().unwrap();
+        assert!(report.is_clean(), "{report:?}");
+        assert!(!proc::is_running(pid));
     }
 
     /// After a reboot the process group with the recorded id may be anybody's. Within one boot a

@@ -30,6 +30,10 @@ pub(crate) struct Record {
     /// versions.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) boot: Option<String>,
+    /// A single start attempt, only while the process identity is not yet committed.
+    #[cfg(target_os = "macos")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) receipt: Option<PathBuf>,
 }
 
 impl Record {
@@ -38,6 +42,8 @@ impl Record {
         Record {
             process: Some(process),
             boot: proc::boot_id(),
+            #[cfg(target_os = "macos")]
+            receipt: None,
             ..self.clone()
         }
     }
@@ -89,6 +95,8 @@ fn plan_inner(spec: &ServiceSpec, root: &Path, vars: &Vars, pod_dir: &Path) -> R
         None => root.to_path_buf(),
     };
     let log = log_path(pod_dir, &spec.name);
+    #[cfg(target_os = "macos")]
+    let receipt = pod_dir.join(format!("start-{}.json", crate::control::nonce(&spec.name)));
     Ok(Plan {
         start: Start {
             name: spec.name.clone(),
@@ -103,6 +111,8 @@ fn plan_inner(spec: &ServiceSpec, root: &Path, vars: &Vars, pod_dir: &Path) -> R
             log: Some(log),
             process: None,
             boot: None,
+            #[cfg(target_os = "macos")]
+            receipt: Some(receipt),
         },
     })
 }

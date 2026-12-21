@@ -412,10 +412,27 @@ pub(crate) fn start_service(
     let name = &plan.start.name;
     let intent = serde_json::to_value(&plan.record)?;
     let record = step(journal, Kind::Service, name, intent, || {
-        let data = supervisor::ask(pod, supervisor, &Request::Start(plan.start.clone()))?;
+        #[cfg(target_os = "macos")]
+        let request = Request::StartGated {
+            start: plan.start.clone(),
+            receipt: plan
+                .record
+                .receipt
+                .clone()
+                .context("missing service receipt path")?,
+        };
+        #[cfg(not(target_os = "macos"))]
+        let request = Request::Start(plan.start.clone());
+        let data = supervisor::ask(pod, supervisor, &request)?;
         Ok(plan.record.started(serde_json::from_value(data)?))
     })
     .with_context(|| format!("service {name:?}"))?;
+    // Only after Created has been synced. A leftover receipt is ignored and goes
+    // away with the pod directory; the next attempt has a different name.
+    #[cfg(target_os = "macos")]
+    if let Some(path) = &plan.record.receipt {
+        let _ = crate::fsutil::remove_file_if_exists(path);
+    }
     on_item(&Item {
         kind: Kind::Service,
         name: name.clone(),

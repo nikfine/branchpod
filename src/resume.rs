@@ -595,6 +595,37 @@ mod tests {
         down(&r);
     }
 
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn resume_recovers_an_unconfirmed_start_before_replacing_its_intent() {
+        let r = setup();
+        let config = config(&["web"]);
+        let (first, _reaper) = up(&r, &config);
+        first.unwrap();
+        wait_for_service(&r, "web");
+        let (sup, web) = (process(&r, "supervisor"), process(&r, "web"));
+        proc::kill(sup).unwrap();
+        assert!(proc::wait_gone(sup, Duration::from_secs(10)));
+        assert!(proc::is_running(web));
+
+        // Roll the test pod back to the durable receipt and the intent, before Created.
+        let text = ledger(&r);
+        let mut lines: Vec<_> = text.lines().collect();
+        lines.pop();
+        let intent: serde_json::Value = serde_json::from_str(lines.last().unwrap()).unwrap();
+        let path = Path::new(intent["data"]["receipt"].as_str().unwrap());
+        assert!(!path.exists());
+        let receipt = serde_json::json!({"process":web, "boot":proc::boot_id()});
+        fs::write(path, receipt.to_string()).unwrap();
+        fs::write(r.store.ledger_path(&id(&r)), lines.join("\n") + "\n").unwrap();
+
+        let (again, _reaper) = up(&r, &config);
+        assert_eq!(again.unwrap().report.outcome, Outcome::Restarted);
+        assert!(!proc::is_running(web));
+        assert!(proc::is_running(process(&r, "web")));
+        down(&r);
+    }
+
     /// At each record of a restart: what was started by then, or after it, is there.
     #[test]
     fn an_interrupted_restart_is_resumed_or_torn_down() {

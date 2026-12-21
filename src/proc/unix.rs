@@ -23,7 +23,12 @@ impl Tree {
     }
 
     pub(crate) fn leader_exit(&self) -> io::Result<LeaderExit> {
-        Ok(LeaderExit(self.0.id()))
+        let pid = self.0.id();
+        Ok(LeaderExit {
+            pid,
+            #[cfg(target_os = "macos")]
+            queue: kqueue::register(pid).ok(),
+        })
     }
 
     /// Once the leader is reaped its pid may be reused, so what is left of its tree is then
@@ -38,20 +43,35 @@ impl Tree {
 }
 
 /// A pid of a child of ours.
-pub(crate) struct LeaderExit(u32);
+pub(crate) struct LeaderExit {
+    pid: u32,
+    #[cfg(target_os = "macos")]
+    queue: Option<std::os::fd::OwnedFd>,
+}
+
+#[cfg(target_os = "macos")]
+mod kqueue;
 
 impl LeaderExit {
     /// Leaves the child a zombie (`WNOWAIT`), so this does not race with who reaps it: that one
     /// gets the status, and if it came first there is no such child any more. Should the pid be
     /// reused for another child just then, this waits for that one, which harms nobody.
     pub(crate) fn wait(self) -> io::Result<()> {
+        // Registration can lose to an immediate exit (ESRCH). As on other Unix
+        // platforms, waitid also works if no queue could be allocated.
+        #[cfg(target_os = "macos")]
+        if let Some(queue) = self.queue
+            && kqueue::wait(queue).is_ok()
+        {
+            return Ok(());
+        }
         loop {
             // SAFETY: plain data for which zeroes are valid, filled in by the call.
             let done = unsafe {
                 let mut info: libc::siginfo_t = std::mem::zeroed();
                 libc::waitid(
                     libc::P_PID,
-                    self.0 as libc::id_t,
+                    self.pid as libc::id_t,
                     &mut info,
                     libc::WEXITED | libc::WNOWAIT,
                 )
@@ -79,7 +99,7 @@ pub(crate) fn collect_exits() -> io::Result<()> {
     Ok(())
 }
 
-/// Not yet: #15 (Linux), #16 (macOS).
+/// No supervisor-wide containment on Unix.
 pub(crate) fn contain() -> io::Result<()> {
     Ok(())
 }
@@ -145,7 +165,7 @@ fn stop_group(group: libc::pid_t, grace: Duration, mut reap: impl FnMut()) -> io
 }
 
 /// Sends `signal` (0: only checks) to process group `group`; whether the group exists.
-fn signal_group(group: libc::pid_t, signal: libc::c_int) -> io::Result<bool> {
+pub(super) fn signal_group(group: libc::pid_t, signal: libc::c_int) -> io::Result<bool> {
     // SAFETY: plain system call; `group` > 0, so this never signals our own group or all
     // processes.
     if group <= 0 {

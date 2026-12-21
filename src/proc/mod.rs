@@ -22,6 +22,8 @@ use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
+#[cfg(any(target_os = "macos", all(test, target_os = "linux")))]
+pub(crate) mod receipt;
 #[cfg(unix)]
 mod unix;
 #[cfg(unix)]
@@ -68,8 +70,8 @@ pub(crate) struct Tree(sys::Tree);
 
 impl Tree {
     /// Starts `cmd` as the leader of a new tree.
-    pub(crate) fn spawn(cmd: &mut Command) -> io::Result<Tree> {
-        sys::Tree::spawn(cmd).map(Tree)
+    pub(crate) fn spawn(mut cmd: Command) -> io::Result<Tree> {
+        sys::Tree::spawn(&mut cmd).map(Tree)
     }
 
     /// The leader.
