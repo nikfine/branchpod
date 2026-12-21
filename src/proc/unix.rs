@@ -52,7 +52,12 @@ impl Tree {
     }
 
     pub(crate) fn leader_exit(&self) -> io::Result<LeaderExit> {
-        Ok(LeaderExit(self.0.id()))
+        let pid = self.0.id();
+        Ok(LeaderExit {
+            pid,
+            #[cfg(target_os = "macos")]
+            queue: kqueue::register(pid).ok(),
+        })
     }
 
     /// Once the leader is reaped its pid may be reused, so what is left of its tree is then
@@ -67,20 +72,35 @@ impl Tree {
 }
 
 /// A pid of a child of ours.
-pub(crate) struct LeaderExit(u32);
+pub(crate) struct LeaderExit {
+    pid: u32,
+    #[cfg(target_os = "macos")]
+    queue: Option<std::os::fd::OwnedFd>,
+}
+
+#[cfg(target_os = "macos")]
+mod kqueue;
 
 impl LeaderExit {
     /// Leaves the child a zombie (`WNOWAIT`), so this does not race with who reaps it: that one
     /// gets the status, and if it came first there is no such child any more. Should the pid be
     /// reused for another child just then, this waits for that one, which harms nobody.
     pub(crate) fn wait(self) -> io::Result<()> {
+        // Registration can lose to an immediate exit (ESRCH). As on other Unix
+        // platforms, waitid also works if no queue could be allocated.
+        #[cfg(target_os = "macos")]
+        if let Some(queue) = self.queue
+            && kqueue::wait(queue).is_ok()
+        {
+            return Ok(());
+        }
         loop {
             // SAFETY: plain data for which zeroes are valid, filled in by the call.
             let done = unsafe {
                 let mut info: libc::siginfo_t = std::mem::zeroed();
                 libc::waitid(
                     libc::P_PID,
-                    self.0 as libc::id_t,
+                    self.pid as libc::id_t,
                     &mut info,
                     libc::WEXITED | libc::WNOWAIT,
                 )
@@ -174,7 +194,7 @@ fn stop_group(group: libc::pid_t, grace: Duration, mut reap: impl FnMut()) -> io
 }
 
 /// Sends `signal` (0: only checks) to process group `group`; whether the group exists.
-fn signal_group(group: libc::pid_t, signal: libc::c_int) -> io::Result<bool> {
+pub(super) fn signal_group(group: libc::pid_t, signal: libc::c_int) -> io::Result<bool> {
     // SAFETY: plain system call; `group` > 0, so this never signals our own group or all
     // processes.
     if group <= 0 {
@@ -298,6 +318,13 @@ pub(crate) fn start_token(pid: u32) -> Option<u64> {
 /// Start time in microseconds, from `proc_pidinfo`.
 #[cfg(target_os = "macos")]
 pub(crate) fn start_token(pid: u32) -> Option<u64> {
+    checked_start_token(pid).ok().flatten()
+}
+
+/// Unlike a status probe, an interrupted start needs evidence of death, not
+/// just the absence of a readable identity.
+#[cfg(target_os = "macos")]
+pub(crate) fn checked_start_token(pid: u32) -> io::Result<Option<u64>> {
     let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
     let size = std::mem::size_of::<libc::proc_bsdinfo>() as libc::c_int;
     // XNU bsd/kern/proc_info.c: arg 1 also looks up an exiting process, which disappears
@@ -314,10 +341,15 @@ pub(crate) fn start_token(pid: u32) -> Option<u64> {
             size,
         )
     };
-    if n != size || info.pbi_status == libc::SZOMB {
-        return None;
+    if n != size {
+        let error = io::Error::last_os_error();
+        if n <= 0 && error.raw_os_error() == Some(libc::ESRCH) {
+            return Ok(None);
+        }
+        return Err(error);
     }
-    Some(info.pbi_start_tvsec * 1_000_000 + info.pbi_start_tvusec)
+    Ok((info.pbi_status != libc::SZOMB)
+        .then_some(info.pbi_start_tvsec * 1_000_000 + info.pbi_start_tvusec))
 }
 
 /// Elsewhere: existence only, no protection against pid reuse.

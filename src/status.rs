@@ -1155,6 +1155,8 @@ mod tests {
             log: Some(start.log),
             process: Some(web),
             boot: proc::boot_id(),
+            #[cfg(target_os = "macos")]
+            receipt: None,
         };
         let live = |kind, name, data| resource(kind, name, Status::Live, data);
         let resources = vec![

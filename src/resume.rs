@@ -375,6 +375,13 @@ fn start(
     let in_charge = if supervision.alive {
         supervision.record.clone()
     } else {
+        // Do not replace a supervisor that could still release a gated start.
+        #[cfg(target_os = "macos")]
+        for service in &stopped {
+            if let Some(attempt) = &service.record.receipt {
+                attempt.require_gone()?;
+            }
+        }
         control::remove_stale(&supervision.record.endpoint)?;
         up::start_supervisor(
             store,
@@ -389,9 +396,9 @@ fn start(
     for service in stopped {
         // What is left of it: children, or all of it if it outlived its supervisor (Unix).
         let name = &service.resource.name;
-        down::stop_service(id, supervisor, name, &service.record)
+        down::stop_service(store, id, supervisor, name, &service.record)
             .with_context(|| format!("service {name:?}"))?;
-        up::start_service(id, &in_charge, &service.plan, &mut journal, on_item)?;
+        up::start_service(store, id, &in_charge, &service.plan, &mut journal, on_item)?;
     }
     Ok(())
 }
@@ -592,6 +599,58 @@ mod tests {
         assert_eq!((process(&r, "supervisor"), process(&r, "two")), (sup, two));
         assert!(proc::is_running(two));
         assert!(process(&r, "one") != one && proc::is_running(process(&r, "one")));
+        down(&r);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn resume_recovers_an_unconfirmed_start_before_replacing_its_intent() {
+        let r = setup();
+        let config = config(&["web"]);
+        let (first, _reaper) = up(&r, &config);
+        first.unwrap();
+        wait_for_service(&r, "web");
+        let (sup, web) = (process(&r, "supervisor"), process(&r, "web"));
+        let endpoint = status::supervisor_record(&resources(&r)).unwrap().endpoint;
+        control::remove_stale(&endpoint).unwrap();
+
+        // Roll the test pod back to the intent, before publication of the receipt.
+        let text = ledger(&r);
+        let mut lines: Vec<_> = text.lines().collect();
+        lines.pop();
+        let intent: serde_json::Value = serde_json::from_str(lines.last().unwrap()).unwrap();
+        let attempt: services::Attempt =
+            serde_json::from_value(intent["data"]["receipt"].clone()).unwrap();
+        assert_eq!(attempt.supervisor, sup);
+        let path = attempt.path(&r.store, &id(&r));
+        assert!(!path.exists());
+        let ledger_path = r.store.ledger_path(&id(&r));
+        fs::write(&ledger_path, lines.join("\n") + "\n").unwrap();
+        // Even if an interrupted restart already replaced the supervisor record,
+        // the original writer can still release the child.
+        let data = serde_json::json!({"endpoint":control::new_endpoint(&id(&r)).unwrap()});
+        Ledger::open(&ledger_path)
+            .unwrap()
+            .record(Kind::Supervisor, "supervisor", Event::Intent { data })
+            .unwrap();
+        let before = ledger(&r);
+        let error = run(&r, &config).unwrap_err();
+        assert!(
+            format!("{error:#}").contains("can still authorize"),
+            "{error:#}"
+        );
+        assert_eq!(ledger(&r), before);
+        assert!(proc::is_running(web));
+
+        let receipt = serde_json::json!({"process":web, "boot":proc::boot_id()});
+        fs::write(path, receipt.to_string()).unwrap();
+        proc::kill(sup).unwrap();
+        assert!(proc::wait_gone(sup, Duration::from_secs(10)));
+
+        let (again, _reaper) = up(&r, &config);
+        assert_eq!(again.unwrap().report.outcome, Outcome::Restarted);
+        assert!(!proc::is_running(web));
+        assert!(proc::is_running(process(&r, "web")));
         down(&r);
     }
 

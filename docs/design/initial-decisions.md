@@ -218,7 +218,8 @@ One supervisor process per worktree, no global daemon; control over a local sock
   time is the OS's own token (Linux `/proc/<pid>/stat` field 22, macOS `proc_pidinfo`, Windows
   `GetProcessTimes`), not wall-clock time; a pid with another start time is another process.
 - **Exits** are noted when they happen, by a thread per service that waits without collecting the status
-  (Unix: `waitid` with `WNOWAIT`; Windows: a handle of its own). The thread that serves requests collects it
+  (macOS: `kqueue` with `EVFILT_PROC` / `NOTE_EXIT`; other Unix and the fallback if registration loses
+  to exit or the queue fails: `waitid` with `WNOWAIT`; Windows: a handle of its own). The serving thread collects it
   when asked, as it also does when stopping, so the two do not race, and on Unix the pid stays taken until
   then. Rejected: waiting and collecting in that thread, which races with `killpg`; polling. The status is
   data (`{"code": 1}`, `{"signal": 9}`), not the platform's text. The supervisor resets an ignored `SIGCHLD`,
@@ -237,8 +238,9 @@ One supervisor process per worktree, no global daemon; control over a local sock
   so a service also records the id of the boot (Linux `boot_id`, macOS `kern.bootsessionuuid`), and after a
   reboot none of its processes are looked for: the group with its id may be anybody's. Windows needs no such
   id, as a creation time is not repeated. Records without it (older versions) are treated as of this boot.
-  A service that never reported its pid was known only to that supervisor and is considered gone with it.
-  On Unix, if both are lost before the pid is recorded, surviving descendants can no longer be found by `down`.
+  For a service that never reported its pid, `down` uses the macOS receipt below if requested; without
+  one it has only the supervisor to ask and considers the service gone with it.
+  On Linux this can leave surviving descendants that `down` cannot find.
 - **Access denied.** A sandbox, or being another user, can keep a client from connecting. That says nothing about the
   supervisor, and its process may be out of sight as well, so it is never taken for gone, whatever its process looks
   like. `bp down` asks for the status first and stops there, with nothing destroyed or recorded: before, it left the
@@ -254,7 +256,27 @@ One supervisor process per worktree, no global daemon; control over a local sock
     credentials can clear it too. The service itself can change it. `down` and a subsequent `up` still stop
     the recorded group, even after its leader dies. Descendants that left the group are not covered yet:
     cgroups via `systemd-run --user --scope` when available remain planned (#15).
-- macOS: process group + kqueue (#16); if the supervisor is SIGKILLed, `gc` finishes the group.
+- **macOS (#16).** Each service leads its own process group. A queue observes exits, but cannot stop
+  a group when the supervisor itself is killed. Even before `up` receives the answer, a start must be
+  recoverable. The intent records a numeric nonce and the supervisor's pid, start token and boot id.
+  Resolve the receipt name from that nonce in the current pod directory: a former path to the same
+  home may no longer work after the worktree is removed. Protocol v1 adds `start_gated`
+  with the required receipt path: an old supervisor must reject it before spawning, not ignore an extra field
+  on `start`. No retry with `start`; new supervisors still accept it from old clients without this guarantee.
+  - After fork and before exec the child sends its pid over a private socket pair. A supervisor thread
+    writes pid, start token and boot id atomically and durably to the receipt before permitting exec.
+    No permission (including EOF) means no service. The supervisor still never writes the ledger.
+    `up` may discard the receipt only after syncing the service identity to the ledger.
+  - With only the intent, `down` and a restart by `up` consult the receipt only after the original
+    supervisor answers `stop` (serialized after the start) or is known to have exited. A missing socket,
+    an unreadable process or a replacement supervisor is not proof: leave the service for a retry.
+    Only then does a missing receipt mean no permission.
+    A different boot rules out survivors. Otherwise check the leader's pid, start token and group before
+    each signal, including escalation. These checks and `killpg` are not atomic. If the group exists but
+    ownership cannot be proved (including a missing leader), leave it and the receipt for a retry rather
+    than signal by number alone. This narrower rule does not change stops by committed identity above.
+    `gc` for a missing worktree uses the same teardown. Finding orphaned groups independently of
+    a missing worktree is separate (#21).
 - Known limitation: while a supervisor runs, Windows keeps the `bp` executable in use, so replacing it
   in place (an upgrade) may fail until the pods with services are down.
 
