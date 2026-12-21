@@ -41,6 +41,14 @@ enum Cmd {
         #[arg(long)]
         json: bool,
     },
+    /// List ignored paths in the main checkout not covered by file rules. Findings exit with 0.
+    Doctor {
+        /// Worktree whose configuration to use; defaults to the current directory.
+        path: Option<OsString>,
+        /// Print JSON instead of text.
+        #[arg(long)]
+        json: bool,
+    },
     /// Provision a worktree: ports, files, commands and services from its configuration.
     ///
     /// A pod that is there already is brought up again, after a reboot for example: services that do
@@ -145,6 +153,7 @@ fn main() -> ExitCode {
     let cli = Cli::parse();
     let json = match cli.command {
         Cmd::Config { json, .. }
+        | Cmd::Doctor { json, .. }
         | Cmd::Up { json, .. }
         | Cmd::Status { json, .. }
         | Cmd::Prune { json, .. }
@@ -157,6 +166,7 @@ fn main() -> ExitCode {
 
 fn run(cli: Cli) -> Result<ExitCode> {
     match cli.command {
+        Cmd::Doctor { path, json } => cli::doctor(path.as_deref(), json),
         Cmd::Config { path, json } => cli::config(path.as_deref(), json),
         Cmd::Up { path, json } => cli::up(path.as_deref(), json),
         Cmd::Status { path, json } => cli::status(path.as_deref(), json),

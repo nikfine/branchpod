@@ -525,6 +525,124 @@ fn a_document_that_cannot_be_written_is_an_error_for_commands_that_only_look() {
 }
 
 #[test]
+fn doctor_checks_main_sources_with_the_linked_worktrees_rules() {
+    let s = Setup::new(None);
+    let git = |args: &[&str]| {
+        assert!(
+            Command::new("git")
+                .current_dir(&s.worktree)
+                .args(args)
+                .status()
+                .unwrap()
+                .success()
+        );
+    };
+    git(&[
+        "-c",
+        "user.name=Test",
+        "-c",
+        "user.email=test@example.invalid",
+        "commit",
+        "-q",
+        "--allow-empty",
+        "-m",
+        "initial",
+    ]);
+    git(&["worktree", "add", "-q", "--detach", "../linked"]);
+    let linked = s.base.join("linked");
+    fs::write(
+        linked.join("branchpod.toml"),
+        r#"version = 1
+[[file]]
+path = "dest"
+source = 'cache\.\kept'
+mode = "copy"
+optional = true
+[[file]]
+path = "cache/skip"
+mode = "ignore"
+[[file]]
+path = "mixed/skip"
+mode = "ignore"
+"#,
+    )
+    .unwrap();
+    fs::write(
+        s.worktree.join(".gitignore"),
+        "cache/\nmixed/\n*.log\ndest\n",
+    )
+    .unwrap();
+    for dir in ["normal", "cache/skip", "cache/big/deep", "mixed"] {
+        fs::create_dir_all(s.worktree.join(dir)).unwrap();
+    }
+    for file in [
+        "normal/plain",
+        "normal/a b.log",
+        "cache/kept",
+        "cache/skip/a",
+        "cache/skipper",
+        "cache/big/deep/a",
+        "dest",
+        "mixed/tracked",
+        "mixed/skip",
+        "mixed/other",
+    ] {
+        fs::write(s.worktree.join(file), "").unwrap();
+    }
+    git(&["add", "-f", "mixed/tracked"]);
+    let (code, doc, stderr) = s.json_of("doctor", &linked);
+    assert_eq!(code, 0, "{stderr}");
+    assert_eq!(
+        doc["uncovered"],
+        json!([
+            "cache/big/",
+            "cache/skipper",
+            "dest",
+            "mixed/other",
+            "normal/a b.log"
+        ])
+    );
+    assert!(!s.home().exists());
+}
+
+#[test]
+fn doctor_does_not_expand_a_link_inside_an_ignored_directory() {
+    let s = Setup::new(Some("[[file]]\npath = 'cache/link/skip'\nmode = 'ignore'"));
+    fs::write(s.worktree.join(".gitignore"), "cache/\n").unwrap();
+    fs::create_dir(s.worktree.join("cache")).unwrap();
+    let outside = s.base.join("outside");
+    fs::create_dir(&outside).unwrap();
+    fs::write(outside.join("secret"), "").unwrap();
+    let link = s.worktree.join("cache/link");
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(outside, link).unwrap();
+    #[cfg(windows)]
+    junction::create(&outside, &link).unwrap();
+    let (code, doc, stderr) = s.json("doctor");
+    assert_eq!(code, 0, "{stderr}");
+    assert_eq!(doc["uncovered"], json!(["cache/link"]));
+}
+
+#[cfg(unix)]
+#[test]
+fn doctor_preserves_newlines_and_refuses_lossy_names() {
+    use std::os::unix::ffi::OsStrExt;
+    let s = Setup::new(Some(""));
+    fs::write(s.worktree.join(".gitignore"), "*.log\n").unwrap();
+    assert_eq!(s.json("doctor").1["uncovered"], json!([]));
+    fs::write(s.worktree.join("a\nb.log"), "").unwrap();
+    assert_eq!(s.json("doctor").1["uncovered"], json!(["a\nb.log"]));
+    let (code, text, _) = s.run(&["doctor".as_ref(), s.worktree.as_os_str()]);
+    assert_eq!(code, 0);
+    assert_eq!(text.trim_end(), r#""a\nb.log""#);
+    fs::write(s.worktree.join(OsStr::from_bytes(b"bad\xff.log")), "").unwrap();
+    let (code, doc, stderr) = s.json("doctor");
+    assert_eq!(code, 1);
+    assert!(stderr.contains("non-UTF-8"), "{stderr}");
+    assert!(doc.get("uncovered").is_none());
+}
+
+#[test]
 fn a_missing_configuration_is_told_from_an_invalid_one() {
     let s = Setup::new(None);
     assert_error(s.json("config"), "no_config", "config");

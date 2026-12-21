@@ -1,6 +1,6 @@
 # Commands
 
-`up`, `down`, `status`, `logs` and `config` take a worktree path. Without one, the worktree around the current
+`up`, `down`, `status`, `logs`, `doctor` and `config` take a worktree path. Without one, the worktree around the current
 directory is meant. `status`, `down` and `logs` refuse a directory inside a worktree that has a pod, with code `1`.
 `gc` takes no path. `prune` requires an explicit directory or `--scan DIR`.
 
@@ -13,6 +13,7 @@ directory is meant. `status`, `down` and `logs` refuse a directory inside a work
 | `branchpod logs [SERVICE [PATH]] [-f] [-n N]` | Prints the output of a service: the last 200 lines, `-n N` or `-n all`. `-f` follows it until the service is gone. The name may be left out, see [Logs without a name](#logs-without-a-name). | `0`; `1` no such pod, service or log, several services and no name, or failed |
 | `branchpod prune PATH [--force] [--yes] [--json]` | Inspects one leftover directory. Only `--yes` removes it. | `0` inspected or removed; `1` refused or failed |
 | `branchpod prune --scan DIR [--json]` | Lists candidates directly under DIR. Never removes anything. | `0` scanned; `1` failed |
+| `branchpod doctor [PATH] [--json]` | Lists ignored paths in the main checkout not covered by file rules. See [Doctor](#doctor). | `0` checked, even with findings; `1` failed |
 | `branchpod config [PATH] [--json]` | Prints the effective configuration. Does not render or check variables. Creates nothing. | `0`; `1` no configuration, or it is invalid |
 
 A usage error exits with `2`. Exit codes are the same with and without `--json`, see [JSON](#json). No command asks for
@@ -39,6 +40,29 @@ fixed, or `down` and then `up` if something was left.
 
 One `up` or `down` runs at a time for a pod. A second one says whom it waits for, and waits without a limit. So do both
 when the supervisor of the pod has not answered for 10 seconds, which it may need to stop a service.
+
+## Doctor
+
+`doctor` uses the same configuration as `config` for PATH but always asks Git about the **main checkout**.
+It needs a main checkout and a configuration, not a pod. It creates nothing. It checks which paths the rules
+mention, not whether `up` would succeed.
+
+Each [`[[file]]`](config.md#file) covers its `source` (by default `path`) and everything under it, even with
+`optional = true`. A renamed copy does not cover its destination in the main checkout. To leave something
+out deliberately, use `mode = "ignore"` with its `path`. There are no implicit exceptions, even for
+`branchpod.local.toml`.
+
+Paths are sorted, relative to the main checkout, with `/` between components. A trailing `/` stands for an
+ignored directory. If `cache/` is ignored but a rule covers `cache/a`, the report lists uncovered siblings
+such as `cache/b/` instead of `cache/`. Directory links are not expanded. Text shows one path per line,
+escaping control characters. Use `--json` for the exact names:
+
+```json
+{"schema":1,"uncovered":["cache/b/","local.env"]}
+```
+
+An empty array means nothing is uncovered. Names that cannot be decoded as UTF-8 cause an error rather
+than being replaced with an approximation.
 
 ## Garbage collection
 
@@ -164,7 +188,7 @@ may have printed secrets, and nothing is masked. The supervisor gets 3 seconds t
 
 ## JSON
 
-With `--json`, `up`, `down`, `gc`, `status`, `prune` and `config` print one document on stdout, at the end. Everything else is on
+With `--json`, `up`, `down`, `gc`, `status`, `prune`, `doctor` and `config` print one document on stdout, at the end. Everything else is on
 stderr: errors and notices as without `--json`, and for `up`, `down` and `gc` also the text that is on stdout otherwise.
 `logs` has no `--json`: its stdout is what the service wrote. Nor is there a document for a usage error (exit code
 `2`), or if `branchpod` is killed: then ask `status`.

@@ -45,6 +45,30 @@ pub fn config(path: Option<&OsStr>, json: bool) -> Result<ExitCode> {
     Ok(ExitCode::SUCCESS)
 }
 
+/// `bp doctor`.
+pub fn doctor(path: Option<&OsStr>, json: bool) -> Result<ExitCode> {
+    let wt = worktree::Worktree::resolve(path)?;
+    let config = config::Config::load(&wt.root, wt.main_checkout.as_deref())?;
+    let Some(main) = wt.main_checkout.as_deref() else {
+        bail!("doctor needs a main checkout with a .git directory");
+    };
+    let uncovered = crate::doctor::uncovered(main, &config.file)?;
+    if json {
+        print_document(&json!({ "schema": SCHEMA, "uncovered": uncovered }))?;
+    } else if uncovered.is_empty() {
+        print_out("No uncovered ignored paths.")?;
+    } else {
+        for path in uncovered {
+            if path.contains(char::is_control) || path.starts_with('"') || path.trim() != path {
+                print_out(&format!("{path:?}"))?;
+            } else {
+                print_out(&path)?;
+            }
+        }
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
 /// `bp up`. Prints each resource as soon as it is done. Nothing here may panic because nobody reads the
 /// output any more: that would end `up` halfway.
 pub fn up(path: Option<&OsStr>, json: bool) -> Result<ExitCode> {
