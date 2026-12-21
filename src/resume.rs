@@ -110,22 +110,13 @@ pub(crate) fn resume(
     let Some(meta) = store.meta(id)? else {
         bail!("pod {id} has resources recorded, but its pod.json is missing");
     };
-    let vars = up::builtin_vars(&meta.id, wt);
-    let plan = match plan(config, wt, vars, &store.pod_dir(&meta.id), &meta, resources) {
+    let plan = match plan(config, wt, &store.pod_dir(&meta.id), &meta, resources) {
         Ok(plan) => plan,
         Err(e) => {
             let refusal: DownFirst = e.downcast()?;
             if refusal.config_changed {
                 // The cause alone: what the pod has is no part of it.
-                return Err(DownFirst {
-                    reason: format!(
-                        "the config has changed since pod {} was created; the new one takes effect \
-                         after `down` and `up`",
-                        meta.id
-                    ),
-                    ..refusal
-                }
-                .into());
+                return Err(refusal.into());
             }
             return Err(DownFirst {
                 reason: format!(
@@ -164,16 +155,15 @@ pub(crate) fn resume(
     Ok(report)
 }
 
-/// Renders what is to be started from the config and what is recorded. Fails with [`DownFirst`] if
-/// the pod is not of this config or not of this worktree, or is not complete. Nothing is changed.
-fn plan<'a>(
-    config: &'a Config,
+/// Reconstruct the context for `exec` and `up` without starting anything. Only `up` needs
+/// `start` rendered, at the point where later commands' outputs are not yet visible.
+pub(crate) fn preflight<'a>(
+    config: &Config,
     wt: &Worktree,
-    mut vars: Vars,
-    pod_dir: &Path,
     meta: &PodMeta,
-    resources: &[ResourceState],
-) -> Result<Plan<'a>> {
+    resources: &'a [ResourceState],
+    mut on_command: impl FnMut(&crate::config::CommandSpec, &commands::Record, &Vars) -> Result<()>,
+) -> Result<Restored<'a>> {
     match meta.unfinished {
         None => {}
         Some(Unfinished::Up) => return Err(down_first("`branchpod up` did not finish")),
@@ -185,6 +175,11 @@ fn plan<'a>(
     same_worktree(meta, wt)?;
     if meta.config_hash.as_ref() != Some(&config.hash) {
         return Err(DownFirst {
+            reason: format!(
+                "the config has changed since pod {} was created; the new one takes effect \
+                 after `down` and `up`",
+                meta.id
+            ),
             config_changed: true,
             ..DownFirst::default()
         }
@@ -205,6 +200,7 @@ fn plan<'a>(
         let found = resources.iter().find(|r| r.kind == kind && r.name == name);
         found.ok_or_else(|| down_first(format!("{kind} {name:?} is not recorded")))
     };
+    let mut vars = up::builtin_vars(&meta.id, wt);
     let mut ports = Vec::new();
     for name in config.port.keys() {
         let ports::Record { port } = down::data(find(Kind::Port, name)?)?;
@@ -212,28 +208,61 @@ fn plan<'a>(
         ports.push((name.clone(), port));
     }
 
-    let mut commands = Vec::new();
     for spec in &config.command {
         let record: commands::Record = down::data(find(Kind::Command, &spec.name)?)?;
         commands::export(&spec.name, &record, &mut vars);
+        on_command(spec, &record, &vars)?;
+    }
+    let mut services = Vec::new();
+    for spec in &config.service {
+        services.push(find(Kind::Service, &spec.name)?);
+    }
+    Ok(Restored {
+        vars,
+        ports,
+        services,
+    })
+}
+
+pub(crate) struct Restored<'a> {
+    pub(crate) vars: Vars,
+    ports: Vec<(String, u16)>,
+    services: Vec<&'a ResourceState>,
+}
+
+/// Renders what is to be started from the config and what is recorded. Fails with [`DownFirst`] if
+/// the pod is not of this config or not of this worktree, or is not complete. Nothing is changed.
+fn plan<'a>(
+    config: &'a Config,
+    wt: &Worktree,
+    pod_dir: &Path,
+    meta: &PodMeta,
+    resources: &[ResourceState],
+) -> Result<Plan<'a>> {
+    let mut commands = Vec::new();
+    let restored = preflight(config, wt, meta, resources, |spec, record, vars| {
         let start = match (&spec.start, &record.destroy) {
             (Some(_), _) => Start::Run(
-                commands::render_start(spec, &vars)
+                commands::render_start(spec, vars)
                     .with_context(|| format!("command {:?}", spec.name))?,
             ),
             (None, Some(_)) => Start::Unknown,
             (None, None) => Start::Nothing,
         };
         commands.push((spec.name.clone(), start));
-    }
-
+        Ok(())
+    })?;
+    let Restored {
+        vars,
+        ports,
+        services: records,
+    } = restored;
     let mut services = Vec::new();
-    for spec in &config.service {
-        let resource = find(Kind::Service, &spec.name)?.clone();
+    for (spec, resource) in config.service.iter().zip(records) {
         services.push(Service {
             plan: services::plan(spec, &wt.root, &vars, pod_dir)?,
-            record: down::data(&resource)?,
-            resource,
+            record: down::data(resource)?,
+            resource: resource.clone(),
         });
     }
     Ok(Plan {

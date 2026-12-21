@@ -40,10 +40,14 @@ const CLEANUP: Duration = Duration::from_secs(2);
 
 impl Plan {
     pub(crate) fn run(&self, cwd: &Path) -> Result<()> {
-        self.execute(cwd).context("readiness")
+        self.run_with(cwd, |_| {})
     }
 
-    fn execute(&self, cwd: &Path) -> Result<()> {
+    pub(crate) fn run_with(&self, cwd: &Path, prepare: impl FnOnce(&mut Command)) -> Result<()> {
+        self.execute(cwd, prepare).context("readiness")
+    }
+
+    fn execute(&self, cwd: &Path, prepare: impl FnOnce(&mut Command)) -> Result<()> {
         // Keep the leader's pid reserved until the group has been signalled, even if the
         // caller ignored SIGCHLD. Start draining before spawn so thread failure is harmless.
         proc::collect_exits()?;
@@ -59,6 +63,7 @@ impl Plan {
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(writer);
+        prepare(&mut cmd);
         let deadline = Instant::now()
             .checked_add(self.timeout)
             .context("timeout_seconds too large")?;

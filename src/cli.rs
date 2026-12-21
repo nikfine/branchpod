@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::str::FromStr;
 
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
 
 use crate::ledger::{self, Kind, ResourceState, Status};
@@ -307,6 +307,62 @@ fn read_pod(store: &pod::Store, id: &str) -> Result<Option<status::Recorded>> {
 /// Whether the pod still exists.
 fn is_there(store: &pod::Store, meta: &pod::PodMeta) -> bool {
     store.pod_dir(&meta.id).join("pod.json").exists()
+}
+
+/// `bp exec`. Return a full process status only after the pod lock has been dropped.
+pub fn exec(path: Option<&OsStr>, argv: &[String]) -> Result<i32> {
+    let store = pod::Store::open()?;
+    let wt = worktree::Worktree::resolve(path)?;
+    let id = pod::pod_id(&wt.root);
+    let lock = store.lock_pod(&id, "exec", |holder| match holder {
+        Some(h) => notice(format_args!("pod {id} is busy: waiting for {h}")),
+        None => notice(format_args!("pod {id} is busy: waiting")),
+    })?;
+    let Some(meta) = store.meta(&id)? else {
+        bail!("no pod for {}; run `branchpod up` first", wt.root.display());
+    };
+    let config = config::Config::load(&wt.root, wt.main_checkout.as_deref())?;
+    let resources = up::live(store.resources(&id)?);
+    let restored = crate::resume::preflight(&config, &wt, &meta, &resources, |_, _, _| Ok(()))
+        .map_err(|error| {
+            if error.is::<crate::resume::DownFirst>() {
+                let hint = Failure::of_up(&error, &wt.root).hint.unwrap_or_default();
+                anyhow::anyhow!("{error:#}\n{hint}")
+            } else {
+                error
+            }
+        })?;
+    let args = argv
+        .iter()
+        .enumerate()
+        .map(|(i, arg)| {
+            restored
+                .vars
+                .render_text(arg)
+                .with_context(|| format!("exec argument {i}"))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let (program, args) = args.split_first().context("missing program")?;
+    if program.is_empty() {
+        bail!("empty exec program");
+    }
+    if let Some(spec) = &config.readiness {
+        crate::readiness::plan(spec, &restored.vars)?
+            .run_with(&wt.root, |cmd| lock.mark_child(&id, cmd))?;
+    }
+    let program = crate::commands::resolve_program(program, &wt.root, &Default::default());
+    let mut cmd = std::process::Command::new(program);
+    lock.mark_child(&id, &mut cmd);
+    let status = cmd
+        .args(args)
+        .current_dir(&wt.root)
+        .status()
+        .context("cannot run exec program")?;
+    #[cfg(unix)]
+    if let Some(signal) = std::os::unix::process::ExitStatusExt::signal(&status) {
+        return Ok(128 + signal);
+    }
+    status.code().context("exec program returned no exit code")
 }
 
 /// `bp down`.
