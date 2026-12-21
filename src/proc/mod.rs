@@ -81,6 +81,16 @@ impl Tree {
         self.0.child()
     }
 
+    /// Poll without releasing the process group id: a short-lived hook may leave children.
+    pub(crate) fn exited(&mut self) -> io::Result<bool> {
+        self.0.exited()
+    }
+
+    /// Terminate the whole tree before collecting the leader's status. Never wait here.
+    pub(crate) fn terminate(&mut self) -> io::Result<()> {
+        self.0.terminate()
+    }
+
     /// For another thread to wait for the leader to exit, while this tree is used as before.
     pub(crate) fn leader_exit(&self) -> io::Result<LeaderExit> {
         self.0.leader_exit().map(LeaderExit)

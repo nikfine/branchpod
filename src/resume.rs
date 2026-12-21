@@ -85,6 +85,7 @@ enum Start {
 struct Plan {
     ports: Vec<(String, u16)>,
     commands: Vec<(String, Start)>,
+    readiness: Option<crate::readiness::Plan>,
     services: Vec<Service>,
 }
 
@@ -238,6 +239,7 @@ fn plan(
     Ok(Plan {
         ports,
         commands,
+        readiness: crate::readiness::plan(config, &vars)?,
         services,
     })
 }
@@ -369,6 +371,9 @@ fn start(
         return Ok(());
     }
 
+    if let Some(hook) = plan.readiness {
+        hook.run(&wt.root)?;
+    }
     report.outcome = Outcome::Restarted;
     let id = &report.pod.id;
     let mut journal = Journal::open(store, id)?;
@@ -571,7 +576,21 @@ mod tests {
     #[test]
     fn only_the_service_that_does_not_run_is_started() {
         let r = setup();
-        let config = config(&["one", "two"]);
+        let hook = if cfg!(windows) {
+            "['cmd', '/d', '/c', 'if exist blocked (exit 3) else (echo x>>checked)']"
+        } else {
+            "['sh', '-c', 'test ! -e blocked || exit 3; echo x>>checked']"
+        };
+        let config = format!(
+            "{}[readiness]\nrun = {hook}\ntimeout_seconds = 10\n",
+            config(&["one", "two"])
+        );
+        let checks = || {
+            fs::read_to_string(r.linked.join("checked"))
+                .unwrap()
+                .lines()
+                .count()
+        };
         let (first, _reaper) = up(&r, &config);
         first.unwrap();
         wait_for_service(&r, "one");
@@ -581,6 +600,9 @@ mod tests {
             process(&r, "one"),
             process(&r, "two"),
         );
+        assert_eq!(checks(), 1);
+        assert_eq!(run(&r, &config).unwrap().report.outcome, Outcome::AlreadyUp);
+        assert_eq!(checks(), 1);
         proc::kill(one).unwrap();
         // Until the supervisor has noticed.
         let endpoint = status::supervisor_record(&resources(&r)).unwrap().endpoint;
@@ -594,11 +616,18 @@ mod tests {
             std::thread::sleep(Duration::from_millis(25));
         }
 
+        let failure = r.linked.join("blocked");
+        fs::write(&failure, "").unwrap();
+        let err = run(&r, &config).err().unwrap();
+        assert!(format!("{err:#}").contains("readiness"));
+        assert_eq!(process(&r, "one"), one);
+        fs::remove_file(failure).unwrap();
         let (again, _reaper) = up(&r, &config);
         assert_eq!(again.unwrap().report.outcome, Outcome::Restarted);
         assert_eq!((process(&r, "supervisor"), process(&r, "two")), (sup, two));
         assert!(proc::is_running(two));
         assert!(process(&r, "one") != one && proc::is_running(process(&r, "one")));
+        assert_eq!(checks(), 2);
         down(&r);
     }
 

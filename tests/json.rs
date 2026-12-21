@@ -194,6 +194,35 @@ fn a_pod_from_up_to_down() {
 }
 
 #[test]
+fn readiness_does_not_mix_output_or_arguments_into_json() {
+    let run = if cfg!(windows) {
+        r#"['cmd', '/d', '/c', 'echo private-{{port.web}} & echo blocked 1>&2 & exit 7']"#
+    } else {
+        r#"['sh', '-c', 'echo private-{{port.web}}; echo blocked >&2; exit 7']"#
+    };
+    let config = format!(
+        "[port.web]\nrange = [41000,41999]\n[readiness]\nrun = {run}\ntimeout_seconds = 10\n"
+    );
+    let s = Setup::new(Some(&config));
+    // No services: do not run the failing hook.
+    assert_eq!(s.json("up").0, 0);
+    assert_eq!(s.json("down").0, 0);
+    s.configure(&format!(
+        "{config}[[service]]\nname = 'web'\nrun = ['never-start']"
+    ));
+    let (code, doc, stderr) = s.json("up");
+    assert_eq!(code, 1);
+    assert_eq!(doc["error"]["code"], "incomplete");
+    let message = doc["error"]["message"].as_str().unwrap();
+    assert!(
+        message.contains("readiness") && message.contains("blocked"),
+        "{message}"
+    );
+    assert!(!format!("{doc}{stderr}").contains("private-"));
+    assert_eq!(s.json("down").0, 0);
+}
+
+#[test]
 fn up_that_stops_midway_is_incomplete_and_then_refused() {
     let fail = script("echo boom 1>&2 & exit 3", "echo boom >&2; exit 3");
     let s = Setup::new(Some(&format!(

@@ -76,7 +76,8 @@ impl Tree {
         if let Err(e) = started {
             // Not killed, it stays suspended: waiting for it would never end.
             if child.kill().is_ok() {
-                let _ = child.wait();
+                // SAFETY: the child owns the process handle. Bound even the failed-start path.
+                unsafe { WaitForSingleObject(child.as_raw_handle(), 2000) };
             }
             return Err(e);
         }
@@ -85,6 +86,14 @@ impl Tree {
 
     pub(crate) fn child(&mut self) -> &mut Child {
         &mut self.child
+    }
+
+    pub(crate) fn exited(&mut self) -> io::Result<bool> {
+        Ok(self.child.try_wait()?.is_some())
+    }
+
+    pub(crate) fn terminate(&mut self) -> io::Result<()> {
+        self.job.terminate()
     }
 
     pub(crate) fn leader_exit(&self) -> io::Result<LeaderExit> {

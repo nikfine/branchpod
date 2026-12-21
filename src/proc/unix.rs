@@ -51,6 +51,27 @@ impl Tree {
         &mut self.0
     }
 
+    pub(crate) fn exited(&mut self) -> io::Result<bool> {
+        // SAFETY: as in LeaderExit::wait, but leave si_signo zero if still running.
+        unsafe {
+            let mut info: libc::siginfo_t = std::mem::zeroed();
+            if libc::waitid(
+                libc::P_PID,
+                self.0.id() as libc::id_t,
+                &mut info,
+                libc::WEXITED | libc::WNOWAIT | libc::WNOHANG,
+            ) == -1
+            {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(info.si_signo != 0)
+        }
+    }
+
+    pub(crate) fn terminate(&mut self) -> io::Result<()> {
+        signal_group(self.0.id() as libc::pid_t, libc::SIGKILL).map(drop)
+    }
+
     pub(crate) fn leader_exit(&self) -> io::Result<LeaderExit> {
         let pid = self.0.id();
         Ok(LeaderExit {
