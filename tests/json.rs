@@ -642,8 +642,7 @@ fn doctor_does_not_expand_a_link_inside_an_ignored_directory() {
 
 #[cfg(unix)]
 #[test]
-fn doctor_preserves_newlines_and_refuses_lossy_names() {
-    use std::os::unix::ffi::OsStrExt;
+fn doctor_preserves_newlines_in_names() {
     let s = Setup::doctor_repo(Some(""));
     fs::write(s.worktree.join(".gitignore"), "*.log\n").unwrap();
     assert_eq!(s.json("doctor").1["uncovered"], json!([]));
@@ -652,6 +651,15 @@ fn doctor_preserves_newlines_and_refuses_lossy_names() {
     let (code, text, _) = s.run(&["doctor".as_ref(), s.worktree.as_os_str()]);
     assert_eq!(code, 0);
     assert_eq!(text.trim_end(), r#""a\nb.log""#);
+}
+
+// macOS can reject the name before Git or doctor ever sees it.
+#[cfg(target_os = "linux")]
+#[test]
+fn doctor_refuses_non_utf8_names() {
+    use std::os::unix::ffi::OsStrExt;
+    let s = Setup::doctor_repo(Some(""));
+    fs::write(s.worktree.join(".gitignore"), "*.log\n").unwrap();
     fs::write(s.worktree.join(OsStr::from_bytes(b"bad\xff.log")), "").unwrap();
     let (code, doc, stderr) = s.json("doctor");
     assert_eq!(code, 1);
