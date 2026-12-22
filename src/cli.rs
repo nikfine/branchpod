@@ -39,6 +39,7 @@ pub fn fail(error: &anyhow::Error, json: bool) -> ExitCode {
 
 /// `bp config`.
 pub fn config(path: Option<&OsStr>, json: bool) -> Result<ExitCode> {
+    let _command = tracing::info_span!("config").entered();
     let wt = worktree::Worktree::resolve(path)?;
     runlog::pod(&pod::pod_id(&wt.root));
     let config = config::Config::load(&wt.root, wt.main_checkout.as_deref())?;
@@ -52,6 +53,7 @@ pub fn config(path: Option<&OsStr>, json: bool) -> Result<ExitCode> {
 
 /// `bp usage`.
 pub fn usage(path: Option<&OsStr>, json: bool) -> Result<ExitCode> {
+    let _command = tracing::info_span!("usage").entered();
     let wt = worktree::Worktree::resolve(path)?;
     runlog::pod(&pod::pod_id(&wt.root));
     let config = config::Config::load(&wt.root, wt.main_checkout.as_deref())?;
@@ -83,6 +85,7 @@ pub fn usage(path: Option<&OsStr>, json: bool) -> Result<ExitCode> {
 
 /// `bp doctor`.
 pub fn doctor(path: Option<&OsStr>, json: bool) -> Result<ExitCode> {
+    let _command = tracing::info_span!("doctor").entered();
     const EMPTY: &str = "No uncovered ignored paths.";
     let wt = worktree::Worktree::resolve_with_git(path, worktree::git())?;
     runlog::pod(&pod::pod_id(&wt.root));
@@ -114,6 +117,7 @@ pub fn doctor(path: Option<&OsStr>, json: bool) -> Result<ExitCode> {
 /// `bp up`. Prints each resource as soon as it is done. Nothing here may panic because nobody reads the
 /// output any more: that would end `up` halfway.
 pub fn up(path: Option<&OsStr>, json: bool) -> Result<ExitCode> {
+    let _command = tracing::info_span!("up").entered();
     let wt = worktree::Worktree::resolve(path)?;
     let id = pod::pod_id(&wt.root);
     // First of all: whatever fails from here on, the caller sees for which worktree.
@@ -247,6 +251,7 @@ pub fn prune(
     force: bool,
     json: bool,
 ) -> Result<ExitCode> {
+    let _command = tracing::info_span!("prune").entered();
     let store = pod::Store::open()?;
     let (outcome, candidates) = match (path, scan) {
         (None, Some(dir)) if !yes && !force => ("scan", crate::prune::scan(&store, dir)?),
@@ -277,6 +282,7 @@ pub fn prune(
 
 /// `bp status`.
 pub fn status(path: Option<&OsStr>, json: bool) -> Result<ExitCode> {
+    let _command = tracing::info_span!("status").entered();
     let store = pod::Store::open()?;
     let (target, meta) = find_pod(&store, path)?;
     runlog::pod(&pod::pod_id(&target));
@@ -392,6 +398,7 @@ fn exec_worktree(store: &pod::Store, path: Option<&OsStr>) -> Result<worktree::W
 
 /// `bp exec`. Return a full process status only after the pod lock has been dropped.
 pub fn exec(path: Option<&OsStr>, argv: &[String]) -> Result<i32> {
+    let _command = tracing::info_span!("exec").entered();
     let store = pod::Store::open()?;
     let wt = exec_worktree(&store, path)?;
     let id = pod::pod_id(&wt.root);
@@ -439,11 +446,10 @@ pub fn exec(path: Option<&OsStr>, argv: &[String]) -> Result<i32> {
     let mut cmd = std::process::Command::new(program);
     prepare(&mut cmd);
     console::keep_waiting_on_interrupt().context("cannot handle Ctrl+C")?;
-    let status = cmd
-        .args(args)
-        .current_dir(&wt.root)
-        .status()
-        .context("cannot run exec program")?;
+    cmd.args(args).current_dir(&wt.root);
+    let span = crate::diagnostics::command("exec", &cmd);
+    let status = cmd.status().context("cannot run exec program")?;
+    span.record("status", tracing::field::display(status));
     #[cfg(unix)]
     if let Some(signal) = std::os::unix::process::ExitStatusExt::signal(&status) {
         return Ok(128 + signal);
@@ -453,6 +459,7 @@ pub fn exec(path: Option<&OsStr>, argv: &[String]) -> Result<i32> {
 
 /// `bp down`.
 pub fn down(path: Option<&OsStr>, json: bool) -> Result<ExitCode> {
+    let _command = tracing::info_span!("down").entered();
     let store = pod::Store::open()?;
     let (target, meta) = find_pod(&store, path)?;
     runlog::pod(&pod::pod_id(&target));
@@ -491,6 +498,7 @@ pub fn down(path: Option<&OsStr>, json: bool) -> Result<ExitCode> {
 
 /// `bp gc`.
 pub fn gc(json: bool) -> Result<ExitCode> {
+    let _command = tracing::info_span!("gc").entered();
     let store = pod::Store::open()?;
     let mut pods = Vec::new();
     let mut failed = false;
@@ -499,6 +507,7 @@ pub fn gc(json: bool) -> Result<ExitCode> {
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     let mut service_gc = service_gc;
     for id in gc::ids(&store)? {
+        let _step = tracing::info_span!("gc_pod", pod = id.as_str()).entered();
         runlog::pod(&id);
         let result = match gc::collect(&store, &id, |meta| {
             say(json, format_args!("pod {id} ({})", meta.worktree.display()));
@@ -583,6 +592,7 @@ pub fn gc(json: bool) -> Result<ExitCode> {
             let ids: std::collections::BTreeSet<_> =
                 snapshot.values().map(|owner| &owner.pod).collect();
             for id in ids {
+                let _step = tracing::info_span!("gc_ports", pod = id.as_str()).entered();
                 port_gc.push(match gc::collect_ports(&store, id, &snapshot) {
                     Ok(None) => continue,
                     Ok(Some(gc::PortOutcome::Busy)) => {
@@ -728,6 +738,7 @@ pub fn logs(
     follow: bool,
     lines: Option<Lines>,
 ) -> Result<ExitCode> {
+    let _command = tracing::info_span!("logs").entered();
     match print_logs(service, path, follow, lines) {
         Ok(()) => Ok(ExitCode::SUCCESS),
         // Whoever read our output (`| head`) has seen enough.
@@ -919,7 +930,7 @@ fn await_record(
     read: impl Fn() -> Result<Vec<ResourceState>>,
     up_runs: impl Fn() -> bool,
 ) -> Result<Vec<ResourceState>> {
-    let mut told = false;
+    let mut wait_span = None;
     loop {
         let open = |r: &[ResourceState]| match service {
             Some(name) => find_service(r, name).is_none(),
@@ -929,7 +940,7 @@ fn await_record(
         if !wait {
             return Ok(resources);
         }
-        if !told {
+        if wait_span.is_none() {
             match service {
                 Some(name) => notice(format_args!(
                     "no service {name} yet, and `branchpod up` is running; waiting"
@@ -939,7 +950,7 @@ fn await_record(
                      (name a service to follow it at once)"
                 )),
             }
-            told = true;
+            wait_span = Some(tracing::info_span!("lock_wait", registry = "up").entered());
         }
         std::thread::sleep(read::POLL);
     }
@@ -989,6 +1000,7 @@ fn service_state(
 
 /// `bp supervise`: the supervisor process of a pod.
 pub fn supervise(endpoint: &str) -> Result<ExitCode> {
+    let _subscriber = crate::diagnostics::install(false, None, true);
     supervisor::serve(endpoint, supervisor::TetherCheck::On)?;
     Ok(ExitCode::SUCCESS)
 }

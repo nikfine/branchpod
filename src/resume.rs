@@ -361,6 +361,8 @@ fn start(
         match start {
             Start::Run(argv) => {
                 let started = Instant::now();
+                let _step =
+                    tracing::info_span!("start", kind = "command", name = name.as_str()).entered();
                 commands::start(name, argv, &wt.root)?;
                 item(
                     Kind::Command,

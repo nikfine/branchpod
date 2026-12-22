@@ -119,6 +119,9 @@ fn run(store: &Store, meta: &PodMeta, mode: Mode) -> Result<Report> {
                 .is_some_and(|mark| mark.is_replaced_at(&meta.worktree));
         for i in todo {
             let r = &resources[i];
+            let _step =
+                tracing::info_span!("destroy", kind = r.kind.as_str(), name = r.name.as_str())
+                    .entered();
             let supervisor = supervisor.as_ref();
             let (undone, mut error, stuck, needs_gc) =
                 match destroy(store, meta, r, supervisor, replaced, mode, &mut ledger) {

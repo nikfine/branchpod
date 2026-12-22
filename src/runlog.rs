@@ -24,7 +24,12 @@ struct Run {
 }
 
 /// One user command, after parsing. Logging must never change its exit status or streams.
-pub fn logged(dispatch: impl FnOnce() -> ExitCode) -> ExitCode {
+pub fn logged(
+    verbose: bool,
+    trace: Option<&Path>,
+    dispatch: impl FnOnce() -> ExitCode,
+) -> ExitCode {
+    let _subscriber = crate::diagnostics::install(verbose, trace, false);
     if let Ok(store) = Store::open()
         && let Ok(mut run) = Run::start(store.home())
     {
@@ -51,12 +56,13 @@ pub fn exit_exec(code: i32) -> ! {
 }
 
 fn finish(exit: Option<i32>) {
+    crate::diagnostics::finish();
     if let Some(mut run) = CURRENT.take() {
         run.write(json!({"exit": exit, "elapsed_ms": run.started.elapsed().as_millis()}));
     }
 }
 
-fn emit(value: Value) {
+pub(crate) fn emit(value: Value) {
     CURRENT.with_borrow_mut(|run| {
         if let Some(run) = run {
             run.write(value);
@@ -72,10 +78,12 @@ pub(crate) fn pod(id: &str) {
     emit(json!({"pod": id}));
 }
 pub(crate) fn error(code: Code) {
+    tracing::error!(code = ?code, "command failed");
     emit(json!({"error": code}));
 }
 
 pub(crate) fn gc_error(pod: Option<&str>, code: Code) {
+    tracing::error!(code = ?code, "collection failed");
     emit(json!({"pod": pod, "error": code}));
 }
 
@@ -102,7 +110,7 @@ fn valid(id: &str) -> bool {
             .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
 }
 
-fn check_dir(path: &Path, private: bool) -> io::Result<()> {
+pub(crate) fn check_dir(path: &Path, private: bool) -> io::Result<()> {
     let meta = path.symlink_metadata()?;
     let mut safe = meta.is_dir();
     #[cfg(unix)]
@@ -221,6 +229,29 @@ fn initialize(path: &Path, init: impl FnOnce(&mut File) -> io::Result<()>) -> io
         return Err(error);
     }
     Ok(file)
+}
+
+/// An explicitly requested diagnostic file, not part of run rotation. CREATE_NEW also
+/// refuses dangling links. Resolve the parent for long Windows paths, never the leaf.
+pub(crate) fn new_private(path: &Path, prefix: &[u8]) -> io::Result<File> {
+    #[cfg(windows)]
+    let path = {
+        use std::os::windows::ffi::OsStrExt;
+        let name = path.file_name().ok_or(io::ErrorKind::InvalidInput)?;
+        if name.encode_wide().any(|c| c == b':' as u16) {
+            return Err(io::ErrorKind::InvalidInput.into()); // no alternate data streams
+        }
+        let parent = fs::canonicalize(
+            std::path::absolute(path)?
+                .parent()
+                .ok_or(io::ErrorKind::InvalidInput)?,
+        )?;
+        check_volume(&parent)?;
+        parent.join(name)
+    };
+    #[cfg(windows)]
+    let path = path.as_path();
+    initialize(path, |f| f.write_all(prefix))
 }
 
 impl Run {

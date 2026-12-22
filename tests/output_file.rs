@@ -163,7 +163,7 @@ fn the_output_is_in_its_file_and_nowhere_else() {
     let env = env.to_str().unwrap();
     assert_eq!(resources[0]["data"]["file"], env);
     assert!(resources[0]["data"].get("stdout").is_none(), "{text}");
-    // Only the ledger has the commands as they were run.
+    // The ledger and private run log have the rendered commands, not the status document.
     let ledger = fs::read_to_string(s.pod_dir().join("ledger.jsonl")).unwrap();
     let last: serde_json::Value = serde_json::from_str(ledger.lines().last().unwrap()).unwrap();
     assert_eq!(last["name"], "spelled");

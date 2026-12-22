@@ -82,15 +82,14 @@ pub(crate) struct Plan {
     vars: Vars,
 }
 
-/// Successful run of `create`. Its stderr is not kept until there is a run log (#9).
+/// Successful run of `create`.
 #[derive(Debug)]
 pub(crate) struct Output {
     /// Ledger data.
     pub(crate) record: Record,
 }
 
-/// A command ran and exited unsuccessfully. Kept as a typed error so that the run log can
-/// write the full stderr; the message quotes only its tail.
+/// A command ran and exited unsuccessfully. The message quotes only the tail of stderr.
 pub(crate) struct Failed {
     pub(crate) program: String,
     pub(crate) status: ExitStatus,
@@ -511,10 +510,12 @@ struct Run {
 /// after changing into `cwd`.
 fn run(argv: &[String], cwd: &Path) -> Result<Run> {
     let (program, args) = argv.split_first().context("empty argument array")?;
+    let span = crate::diagnostics::child("command", argv);
     let output = spawn(program, args, cwd)
         .map_err(NotStarted)?
         .wait_with_output()
         .with_context(|| format!("cannot read the output of {program}"))?;
+    crate::diagnostics::result(&span, output.status, &output.stderr);
     let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
     if !output.status.success() {
         return Err(Failed {

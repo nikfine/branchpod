@@ -23,7 +23,8 @@ fn repo(root: &Path) {
 
 fn bp(root: &Path, args: &[&str]) -> Command {
     let mut cmd = Command::new(BP);
-    cmd.current_dir(root)
+    cmd.env_remove("BP_LOG")
+        .current_dir(root)
         .env_remove("BP_MAX_PODS")
         .env_remove("BP_MIN_FREE_MEMORY")
         .env("BRANCHPOD_HOME", root.join("home"))
@@ -232,7 +233,11 @@ fn child_status_and_streams_and_no_holder_left() {
                 rows[0]["run_id"],
                 path.file_stem().unwrap().to_str().unwrap()
             );
-            assert!(rows[2]["pod"].is_string());
+            assert!(rows.iter().any(|row| row["pod"].is_string()));
+            assert!(
+                rows.iter()
+                    .any(|row| row["fields"]["role"] == "exec" && row["elapsed_us"].is_number())
+            );
             exits.push(rows.last().unwrap()["exit"].as_i64().unwrap());
         }
     }
@@ -546,4 +551,26 @@ fn interrupt_child() {
     }
     fs::write("interrupted", "").unwrap();
     assert!(lines.next().is_none());
+}
+
+#[test]
+fn exec_closes_the_timeline_before_exiting_with_child_status() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    repo(root);
+    ok(&mut bp(root, &["up"]));
+    let mut cmd = bp(root, &["exec", "--trace", "trace.json", "--"]);
+    #[cfg(unix)]
+    cmd.args(["sh", "-c", "exit 42"]);
+    #[cfg(windows)]
+    cmd.args(["cmd", "/d", "/c", "exit", "42"]);
+    failed(cmd.output().unwrap(), 42);
+    let spans: Vec<serde_json::Value> =
+        serde_json::from_slice(&fs::read(root.join("trace.json")).unwrap()).unwrap();
+    assert!(
+        spans
+            .iter()
+            .any(|row| row["name"] == "child" && row["args"]["role"] == "exec")
+    );
+    assert!(spans.iter().any(|row| row["name"] == "exec"));
 }

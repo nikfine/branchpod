@@ -31,6 +31,8 @@ pub(super) fn collect(store: &Store, meta: &PodMeta) -> Result<ServiceSweep> {
     }
     let mut ledger = Ledger::open(&store.ledger_path(id))?;
     for service in services {
+        let _step = tracing::info_span!("collect", kind = "service", name = service.name.as_str())
+            .entered();
         let result = match stop(store, id, service) {
             Err(e) => Err(ServiceError::Left(e)),
             Ok(intent) => ledger

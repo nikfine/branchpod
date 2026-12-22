@@ -35,12 +35,12 @@ use windows_sys::Win32::System::JobObjects::{
     TerminateJobObject,
 };
 use windows_sys::Win32::System::Threading::{
-    CreateProcessW, DeleteProcThreadAttributeList, EXTENDED_STARTUPINFO_PRESENT, GetCurrentProcess,
-    GetExitCodeProcess, GetProcessTimes, INFINITE, InitializeProcThreadAttributeList,
-    LPPROC_THREAD_ATTRIBUTE_LIST, OpenProcess, OpenThread, PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
-    PROCESS_INFORMATION, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE,
-    ResumeThread, STARTF_USESTDHANDLES, STARTUPINFOEXW, THREAD_SUSPEND_RESUME, TerminateProcess,
-    UpdateProcThreadAttribute, WaitForSingleObject,
+    CREATE_UNICODE_ENVIRONMENT, CreateProcessW, DeleteProcThreadAttributeList,
+    EXTENDED_STARTUPINFO_PRESENT, GetCurrentProcess, GetExitCodeProcess, GetProcessTimes, INFINITE,
+    InitializeProcThreadAttributeList, LPPROC_THREAD_ATTRIBUTE_LIST, OpenProcess, OpenThread,
+    PROC_THREAD_ATTRIBUTE_HANDLE_LIST, PROCESS_INFORMATION, PROCESS_QUERY_LIMITED_INFORMATION,
+    PROCESS_SYNCHRONIZE, PROCESS_TERMINATE, ResumeThread, STARTF_USESTDHANDLES, STARTUPINFOEXW,
+    THREAD_SUSPEND_RESUME, TerminateProcess, UpdateProcThreadAttribute, WaitForSingleObject,
 };
 
 use super::{POLL, ProcId, Program, Tether};
@@ -507,6 +507,26 @@ fn inheritable(handle: BorrowedHandle) -> io::Result<OwnedHandle> {
     }
 }
 
+/// Pass the level without mutating our own environment. Windows environment blocks are
+/// sorted case-insensitively, with a NUL after each entry and another after the block.
+fn supervisor_environment() -> Vec<u16> {
+    let key = crate::diagnostics::SUPERVISOR_LEVEL;
+    let mut vars: Vec<_> = std::env::vars_os()
+        .filter(|(k, _)| !k.eq_ignore_ascii_case(OsStr::new(key)))
+        .collect();
+    vars.push((key.into(), crate::diagnostics::level().to_string().into()));
+    vars.sort_by_cached_key(|(k, _)| k.to_string_lossy().to_uppercase());
+    let mut block = Vec::new();
+    for (name, value) in vars {
+        block.extend(name.encode_wide());
+        block.push(b'=' as u16);
+        block.extend(value.encode_wide());
+        block.push(0);
+    }
+    block.push(0);
+    block
+}
+
 /// Starts `program` with `stdio` as its standard handles and nothing else inherited. Handles that
 /// are not inheritable, or twice the same one, are an error.
 fn create_process(
@@ -517,6 +537,7 @@ fn create_process(
 ) -> io::Result<Detached> {
     let exe = wide(&executable(&program.exe))?;
     let mut command_line = command_line(program)?;
+    let environment = supervisor_environment();
     let cwd = wide(&working_directory(cwd))?;
     let handles = stdio.each_ref().map(AsRawHandle::as_raw_handle);
     let mut attributes = Attributes::inherit_only(&handles)?;
@@ -533,7 +554,7 @@ fn create_process(
     startup.lpAttributeList = attributes.as_mut_ptr();
     // SAFETY: NUL-terminated strings, the command line writable; a startup structure of the size
     // it says, whose attribute list and the handles in it outlive the call; both handles returned
-    // are owned. No environment: the child gets ours.
+    // are owned. The double-NUL-terminated UTF-16 environment lives across the call.
     unsafe {
         check(CreateProcessW(
             exe.as_ptr(),
@@ -541,8 +562,8 @@ fn create_process(
             ptr::null(),
             ptr::null(),
             1,
-            flags | EXTENDED_STARTUPINFO_PRESENT,
-            ptr::null(),
+            flags | EXTENDED_STARTUPINFO_PRESENT | CREATE_UNICODE_ENVIRONMENT,
+            environment.as_ptr().cast(),
             cwd.as_ptr(),
             (&raw const startup).cast(),
             &mut created,
