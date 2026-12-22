@@ -126,12 +126,12 @@ impl Worktree {
         // `symbolic-ref -q` exits with 1 and prints nothing when HEAD is not a branch. Not
         // `--short`: it abbreviates to a name unambiguous among all refs, so a tag with the same
         // name as the branch turns `feature` into `heads/feature`.
-        let output = git()
-            .arg("-C")
-            .arg(&self.root)
-            .args(["symbolic-ref", "-q", "HEAD"])
-            .output()
-            .context("cannot run git (is it installed and on PATH?)")?;
+        let output = crate::diagnostics::git(git().arg("-C").arg(&self.root).args([
+            "symbolic-ref",
+            "-q",
+            "HEAD",
+        ]))
+        .context("cannot run git (is it installed and on PATH?)")?;
         match output.status.code() {
             Some(0) => {
                 let full =
@@ -248,11 +248,7 @@ pub(crate) fn git_output(
     cwd: &Path,
     args: &[&str],
 ) -> Result<std::process::Output> {
-    let output = command
-        .arg("-C")
-        .arg(cwd)
-        .args(args)
-        .output()
+    let output = crate::diagnostics::git(command.arg("-C").arg(cwd).args(args))
         .context("cannot run git (is it installed and on PATH?)")?;
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);

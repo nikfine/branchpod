@@ -3,6 +3,7 @@
 `up`, `usage`, `down`, `status`, `exec`, `logs`, `doctor` and `config` take a worktree path. Without one, the worktree around the current
 directory is meant. `status`, `down` and `logs` refuse a directory inside a worktree that has a pod, with code `1`.
 `gc` takes no path. `prune` requires an explicit directory or `--scan DIR`.
+All commands accept `-v` and `--trace FILE` for [diagnostics](#tracing).
 
 | Command | What it does | Exit codes |
 |---|---|---|
@@ -527,10 +528,18 @@ The same `run_id` is on new ledger entries, including those later moved to `hist
 record can mean a running command, an interruption or a write failure. An incomplete last line
 can be ignored. Help, usage errors and the internal supervisor are not logged here.
 
-**Review before sharing.** Arguments, paths and resource names can be sensitive. This first version
-records no environment, rendered child arguments, child output, raw errors or ledger payloads.
-The original `exec` arguments after `--` are part of the CLI arguments and **are recorded**. It does not
-trace individual steps or lock waits. Files are created with mode 0600 in a 0700 directory on Unix,
+A span has a `begin` record and, once finished, an `end` with `elapsed_us` (microseconds).
+These cover steps, lock acquisition and child processes. For a service or detached supervisor
+this measures launch, not its lifetime. Child records include the argument array and captured
+stderr, even on success. For ordinary commands and Git this is the whole stream; for readiness
+and label recovery it is at most the last 8 KiB and may be absent if the pipe stays open.
+`exec` keeps its inherited terminal streams. Service output stays in the service log.
+
+**Review before sharing.** Paths, resource names, stderr and rendered arguments can contain
+passwords and tokens. This includes arguments after `exec --`, script text and values from
+other commands used in arguments. The log does not copy child stdout, environment blocks,
+ledger payloads or raw application errors. An argument or stderr can still repeat a secret.
+Files are created with mode 0600 in a 0700 directory on Unix,
 with access for the current user and SYSTEM on Windows. Use a private state directory on a filesystem
 that enforces these permissions. Logging is best effort; a linked home or `runs/`, unsafe Unix
 permissions or a write failure can leave no log. Diagnostics never replace a command's result.
@@ -539,3 +548,28 @@ Cleanup runs at most once a minute when commands start. Successful runs keep up 
 to seven days. Nonzero exits and interrupted runs have a separate 16 MiB budget and stay for seven
 days even over budget, at most thirty days before the next cleanup. Active writers are skipped.
 These limits do not apply to service logs or ledger history.
+
+## Tracing
+
+```sh
+branchpod -v up --json
+branchpod down --trace teardown.json
+```
+
+`-v` (`--verbose`) shows the steps and their timings on stderr, not stdout. For a hook, set
+`BP_LOG` to `error`, `warn`, `info`, `debug`, `trace` or `off` (default). `-v` selects `debug`
+even with `BP_LOG` set. These settings affect only extra diagnostics, not the run log, the
+usual progress and errors or the `--json` document. With `exec`, put options before `--`.
+
+`--trace FILE` writes the invocation's timeline in Chrome Trace Event format. Open the file
+in Perfetto after the command exits. Choose a **new file** in an existing, trusted directory.
+An existing file (even a link) is refused; a write failure is reported on stderr and does
+not change the command's result. The file is private like the run log but not rotated by
+`branchpod`. The timeline and extra stderr diagnostics omit child argv and captured stderr;
+review them for sensitive names before sharing. All these options work in release builds.
+
+A newly launched supervisor gets the level in its environment and writes its diagnostics to
+`pods/<id>/logs/supervisor.log` in the state directory, separate from service output. On Unix,
+if an older supervisor left a readable but non-private log, restart warns and discards supervisor
+diagnostics rather than appending to it or changing its permissions. A later
+invocation does not change a running supervisor's level or add its work to the caller's timeline.

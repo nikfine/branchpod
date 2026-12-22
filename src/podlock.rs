@@ -154,6 +154,7 @@ impl Store {
         let path = self.lock_path(id);
         let claim = Claim::new(&path)?;
         let file = open(&path)?;
+        let _lock = tracing::info_span!("lock", registry = "pod", pod = id).entered();
         match file.try_lock() {
             Ok(()) => {}
             Err(TryLockError::WouldBlock) => {
@@ -168,6 +169,7 @@ impl Store {
                         bail!("cannot wait for pod {id} from inside its own `branchpod exec`");
                     }
                 }
+                let _wait = tracing::info_span!("lock_wait", registry = "pod", pod = id).entered();
                 on_wait(holder.as_ref());
                 // `flock` is not restarted after a signal handler installed without `SA_RESTART`.
                 loop {
@@ -194,6 +196,7 @@ impl Store {
         let path = self.lock_path(id);
         let claim = Claim::new(&path)?;
         let file = open(&path)?;
+        let _lock = tracing::debug_span!("try_lock", registry = "pod", pod = id).entered();
         match file.try_lock() {
             Ok(()) => self.record_holder(id, command, file, claim).map(Some),
             Err(TryLockError::WouldBlock) => Ok(None),

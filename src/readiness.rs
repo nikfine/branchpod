@@ -1,9 +1,8 @@
 //! A one-shot barrier, not a service or a resource of the pod.
 
-use std::io::{self, Read};
+use std::io;
 use std::path::Path;
 use std::process::{Command, Stdio};
-use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -44,6 +43,7 @@ impl Plan {
     }
 
     pub(crate) fn run_with(&self, cwd: &Path, prepare: impl FnOnce(&mut Command)) -> Result<()> {
+        let _step = tracing::info_span!("readiness").entered();
         self.execute(cwd, prepare).context("readiness")
     }
 
@@ -51,11 +51,7 @@ impl Plan {
         // Keep the leader's pid reserved until the group has been signalled, even if the
         // caller ignored SIGCHLD. Start draining before spawn so thread failure is harmless.
         proc::collect_exits()?;
-        let (reader, writer) = io::pipe()?;
-        let (tx, rx) = mpsc::channel();
-        thread::Builder::new().spawn(move || {
-            let _ = tx.send(tail(reader));
-        })?;
+        let (writer, rx) = crate::diagnostics::stderr_pipe()?;
         let program = commands::resolve_program(&self.argv[0], cwd, &Default::default());
         let mut cmd = Command::new(program);
         cmd.args(&self.argv[1..])
@@ -64,6 +60,7 @@ impl Plan {
             .stdout(Stdio::null())
             .stderr(writer);
         prepare(&mut cmd);
+        let span = crate::diagnostics::child("readiness", &self.argv);
         let deadline = Instant::now()
             .checked_add(self.timeout)
             .context("timeout_seconds too large")?;
@@ -76,6 +73,10 @@ impl Plan {
         let stderr = rx
             .recv_timeout(until.saturating_duration_since(Instant::now()))
             .unwrap_or_default();
+        span.record("stderr", String::from_utf8_lossy(&stderr).as_ref());
+        if let Ok(status) = &cleanup {
+            span.record("status", tracing::field::display(status));
+        }
         let detail = commands::stderr_tail(&String::from_utf8_lossy(&stderr));
         if let Err(e) = result {
             if let Err(stop) = cleanup {
@@ -116,24 +117,6 @@ fn finish(tree: &mut proc::Tree, until: Instant) -> io::Result<std::process::Exi
         }
         thread::sleep(POLL);
     }
-}
-
-fn tail(mut reader: io::PipeReader) -> Vec<u8> {
-    const LIMIT: usize = 8192;
-    let mut buf = [0; LIMIT];
-    let mut bytes = std::collections::VecDeque::with_capacity(LIMIT);
-    loop {
-        match reader.read(&mut buf) {
-            Ok(0) => break,
-            Ok(n) => {
-                bytes.drain(..(bytes.len() + n).saturating_sub(LIMIT));
-                bytes.extend(&buf[..n]);
-            }
-            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-            Err(_) => break,
-        }
-    }
-    bytes.into()
 }
 
 #[cfg(test)]

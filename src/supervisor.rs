@@ -86,6 +86,20 @@ pub(crate) enum Request {
     Shutdown,
 }
 
+impl Request {
+    // Never format the request itself: it carries both arguments and environment.
+    fn operation(&self) -> &'static str {
+        match self {
+            Self::Start(_) => "start",
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            Self::StartGated { .. } => "start_gated",
+            Self::Stop { .. } => "stop",
+            Self::Status => "status",
+            Self::Shutdown => "shutdown",
+        }
+    }
+}
+
 /// A service to start, fully rendered.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Start {
@@ -263,6 +277,11 @@ impl Launcher {
     pub(crate) fn launch(&self, endpoint: &str, cwd: &Path, log: &Path) -> Result<Launched> {
         let log = open_log(log)?;
         let program = (self.build)(endpoint);
+        let argv = std::iter::once(program.exe.as_os_str())
+            .chain(program.args.iter().map(|arg| arg.as_os_str()))
+            .map(|s| s.to_string_lossy().into_owned())
+            .collect::<Vec<_>>();
+        let _launch = crate::diagnostics::child("supervisor launch", &argv);
         let (mut child, stdout) =
             proc::spawn_detached(&program, cwd, log).context("cannot start the supervisor")?;
         let mut lines = BufReader::new(stdout);
@@ -292,19 +311,49 @@ impl Launcher {
 }
 
 fn open_log(path: &Path) -> Result<fs::File> {
-    if let Some(dir) = path.parent() {
-        fs::create_dir_all(dir).with_context(|| format!("cannot create {}", dir.display()))?;
+    let dir = path.parent().context("missing log directory")?;
+    let mut builder = fs::DirBuilder::new();
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+    builder
+        .recursive(true)
+        .create(dir)
+        .with_context(|| format!("cannot create {}", dir.display()))?;
+    crate::runlog::check_dir(dir, false)?;
+    // A restart appends to the previous supervisor's log, including a pre-tracing log.
+    // Never truncate, follow a link, or append through another name for a file.
+    let mut options = OpenOptions::new();
+    options.append(true).create(true);
+    crate::fsutil::owner_only(&mut options);
+    let log = crate::fsutil::open_regular(path, &mut options)
+        .with_context(|| format!("cannot open log {}", path.display()))?;
+    let meta = log.metadata()?;
+    if !crate::fsutil::single_link(path, &meta)? {
+        bail!("multiple links to {}", path.display());
     }
-    OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(path)
-        .with_context(|| format!("cannot open log {}", path.display()))
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        // Pre-tracing supervisors could leave a 0644 log. Don't change permissions
+        // or append to it, but let the pod restart without supervisor diagnostics.
+        // SAFETY: geteuid has no preconditions.
+        if meta.uid() != unsafe { libc::geteuid() } || meta.mode() & 0o077 != 0 {
+            let _ = writeln!(
+                io::stderr(),
+                "branchpod: supervisor diagnostics disabled: {} is not private",
+                path.display()
+            );
+            return Ok(OpenOptions::new().write(true).open("/dev/null")?);
+        }
+    }
+    Ok(log)
 }
 
 /// Sends `request` to the supervisor at `endpoint` and returns the data of its answer. Fails with
 /// [`control::Unreachable`] when nothing listens there.
 pub(crate) fn request(endpoint: &str, request: &Request) -> Result<Value> {
+    let _request =
+        tracing::debug_span!("supervisor_request", operation = request.operation()).entered();
     let conn = control::connect(endpoint)?;
     let message = Message {
         v: PROTOCOL,
@@ -378,6 +427,8 @@ fn ask_telling(
 /// can block connecting (a full backlog, no free pipe instance) and writing as well as reading, and
 /// not all of these can be given a time limit. For a process that is about to end.
 pub(crate) fn services_within(endpoint: &str, limit: Duration) -> Result<Vec<ServiceStatus>> {
+    // The request worker has no dispatch-thread subscriber and may outlive this wait.
+    let _wait = tracing::debug_span!("supervisor_request", operation = "status").entered();
     let (sender, receiver) = sync_channel(1);
     let endpoint = endpoint.to_owned();
     thread::Builder::new()
@@ -517,6 +568,7 @@ fn watch(name: &str, exit: io::Result<LeaderExit>) -> Arc<OnceLock<u64>> {
 
 /// The supervisor process: listens on `endpoint` and serves requests until `shutdown`.
 pub(crate) fn serve(endpoint: &str, check: TetherCheck) -> Result<()> {
+    let _serve = tracing::info_span!("supervisor").entered();
     let mut server = match prepare(endpoint, check) {
         Ok((server, process, warning)) => {
             announce(&Ready {
@@ -603,6 +655,7 @@ fn handle(conn: &Conn, services: &mut BTreeMap<String, Service>) -> Result<(Valu
         );
     }
     let request: Request = serde_json::from_value(message.body).context("malformed request")?;
+    let _request = tracing::debug_span!("request", operation = request.operation()).entered();
     match request {
         Request::Start(start) => {
             let process = start_service(&start, services, Tree::spawn)?;
@@ -665,6 +718,7 @@ fn start_service(
     services: &mut BTreeMap<String, Service>,
     spawn: impl FnOnce(Command) -> io::Result<Tree>,
 ) -> Result<ProcId> {
+    let _step = tracing::info_span!("start_service", name = start.name.as_str()).entered();
     if let Some(service) = services.get_mut(&start.name)
         && service.ended().is_none()
     {
@@ -682,6 +736,7 @@ fn start_service(
     let mut cmd = Command::new(commands::resolve_program(program, &start.cwd, &start.env));
     cmd.args(args)
         .current_dir(&start.cwd)
+        .env_remove(crate::diagnostics::SUPERVISOR_LEVEL)
         .envs(&start.env)
         .stdin(Stdio::null())
         .stdout(output.try_clone()?)
@@ -689,6 +744,7 @@ fn start_service(
     // Keep spawning on the serving thread: Linux sends PDEATHSIG when that thread exits,
     // even if the rest of the supervisor is still running.
     // Spawn consumes the command, dropping our pipe writers so the pump can see EOF.
+    let _launch = crate::diagnostics::command("service launch", &cmd);
     let mut tree = spawn(cmd).map_err(|e| commands::spawn_error(program, args, e))?;
     let Some(process) = proc::identify(tree.child().id()) else {
         // Exited at once (a zombie has no identity): a start that failed.
@@ -722,6 +778,69 @@ mod tests {
         fail, launcher, long_running, read_log, short_running, wait_for_log,
     };
 
+    #[test]
+    fn supervisor_log_is_private_and_never_appends_through_links() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("logs");
+        let path = dir.join("supervisor.log");
+        open_log(&path).unwrap().write_all(b"first").unwrap();
+        open_log(&path).unwrap().write_all(b" second").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(dir.metadata().unwrap().permissions().mode() & 0o777, 0o700);
+            assert_eq!(path.metadata().unwrap().permissions().mode() & 0o777, 0o600);
+        }
+        let other = tmp.path().join("other");
+        fs::hard_link(&path, &other).unwrap();
+        assert!(open_log(&path).is_err());
+        fs::remove_file(&path).unwrap();
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&other, &path).unwrap();
+            assert!(open_log(&path).is_err());
+        }
+        assert_eq!(fs::read(&other).unwrap(), b"first second");
+        let redirect = tmp.path().join("redirect");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&dir, &redirect).unwrap();
+        #[cfg(windows)]
+        junction::create(&dir, &redirect).unwrap();
+        assert!(open_log(&redirect.join("new.log")).is_err());
+        assert!(!dir.join("new.log").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_legacy_public_log_does_not_prevent_restart_or_receive_diagnostics() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("logs");
+        fs::create_dir(&dir).unwrap();
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).unwrap();
+        let path = dir.join("supervisor.log");
+        fs::write(&path, b"legacy").unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+        open_log(&path).unwrap().write_all(b"private").unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"legacy");
+        assert_eq!(path.metadata().unwrap().permissions().mode() & 0o777, 0o644);
+        assert_eq!(dir.metadata().unwrap().permissions().mode() & 0o777, 0o755);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_existing_unsafe_log_directory_is_not_chmodded() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("logs");
+        fs::create_dir(&dir).unwrap();
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o775)).unwrap();
+        let path = dir.join("supervisor.log");
+        assert!(open_log(&path).is_err());
+        assert!(!path.exists());
+        assert_eq!(dir.metadata().unwrap().permissions().mode() & 0o777, 0o775);
+    }
+
     struct Running {
         _tmp: tempfile::TempDir,
         dir: PathBuf,
@@ -741,7 +860,7 @@ mod tests {
         let dir = dunce::canonicalize(tmp.path()).unwrap();
         let endpoint = control::new_endpoint("test").unwrap();
         let process = launcher()
-            .launch(&endpoint, &dir, &dir.join("supervisor.log"))
+            .launch(&endpoint, &dir, &dir.join("logs/supervisor.log"))
             .unwrap()
             .process;
         Running {
@@ -858,7 +977,7 @@ mod tests {
             }
         });
         let process = ignoring
-            .launch(&endpoint, &dir, &dir.join("supervisor.log"))
+            .launch(&endpoint, &dir, &dir.join("logs/supervisor.log"))
             .unwrap()
             .process;
         let r = Running {
@@ -941,6 +1060,9 @@ mod tests {
     /// Nobody is ever served. On Windows the second one cannot even connect.
     #[test]
     fn a_supervisor_that_hangs_is_given_up_on() {
+        let tmp = tempfile::tempdir().unwrap();
+        let trace = tmp.path().join("trace.json");
+        let _subscriber = crate::diagnostics::install(false, Some(&trace), false);
         let endpoint = control::new_endpoint("test").unwrap();
         let server = Server::bind(&endpoint).unwrap();
         for _ in 0..3 {
@@ -950,6 +1072,13 @@ mod tests {
             assert!(started.elapsed() < Duration::from_secs(5));
         }
         drop(server);
+        crate::diagnostics::finish();
+        let spans: Vec<Value> = serde_json::from_slice(&fs::read(trace).unwrap()).unwrap();
+        assert_eq!(spans.len(), 3);
+        assert!(
+            spans.iter().all(|span| span["name"] == "supervisor_request"
+                && span["args"]["operation"] == "status")
+        );
     }
 
     #[test]

@@ -296,6 +296,7 @@ impl Registry {
         }
         let file = fsutil::open_regular(&self.lock, OpenOptions::new().create(true).write(true))
             .with_context(|| format!("cannot open {}", self.lock.display()))?;
+        let _wait = tracing::info_span!("lock", registry = "ports").entered();
         let deadline = Instant::now() + self.lock_timeout;
         loop {
             match file.try_lock() {

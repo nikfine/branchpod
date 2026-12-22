@@ -20,11 +20,17 @@ struct Run {
     id: String,
     file: File,
     broken: bool,
+    deferred: Option<Vec<Value>>,
     started: Instant,
 }
 
 /// One user command, after parsing. Logging must never change its exit status or streams.
-pub fn logged(dispatch: impl FnOnce() -> ExitCode) -> ExitCode {
+pub fn logged(
+    verbose: bool,
+    trace: Option<&Path>,
+    dispatch: impl FnOnce() -> ExitCode,
+) -> ExitCode {
+    let _subscriber = crate::diagnostics::install(verbose, trace, false);
     if let Ok(store) = Store::open()
         && let Ok(mut run) = Run::start(store.home())
     {
@@ -51,9 +57,51 @@ pub fn exit_exec(code: i32) -> ! {
 }
 
 fn finish(exit: Option<i32>) {
+    crate::diagnostics::finish();
     if let Some(mut run) = CURRENT.take() {
         run.write(json!({"exit": exit, "elapsed_ms": run.started.elapsed().as_millis()}));
     }
+}
+
+/// Only one command create runs at a time. Give its recovery record first claim on
+/// disk space: once stderr arrives, hold the remaining span rows in order. The
+/// ledger's own breadcrumb bypasses this queue and follows sync_data directly.
+pub(crate) struct CommandLog;
+
+pub(crate) fn defer_command_output() -> CommandLog {
+    CURRENT.with_borrow_mut(|run| {
+        if let Some(run) = run {
+            run.deferred = Some(Vec::new());
+        }
+    });
+    CommandLog
+}
+
+impl Drop for CommandLog {
+    fn drop(&mut self) {
+        CURRENT.with_borrow_mut(|run| {
+            if let Some(run) = run
+                && let Some(rows) = run.deferred.take()
+            {
+                for row in rows {
+                    run.write(row);
+                }
+            }
+        });
+    }
+}
+
+pub(crate) fn diagnostic(value: Value) {
+    CURRENT.with_borrow_mut(|run| {
+        let Some(run) = run else { return };
+        if let Some(rows) = &mut run.deferred
+            && (!rows.is_empty() || value.get("stderr").is_some())
+        {
+            rows.push(value);
+        } else {
+            run.write(value);
+        }
+    });
 }
 
 fn emit(value: Value) {
@@ -72,10 +120,12 @@ pub(crate) fn pod(id: &str) {
     emit(json!({"pod": id}));
 }
 pub(crate) fn error(code: Code) {
+    tracing::error!(code = ?code, "command failed");
     emit(json!({"error": code}));
 }
 
 pub(crate) fn gc_error(pod: Option<&str>, code: Code) {
+    tracing::error!(code = ?code, "collection failed");
     emit(json!({"pod": pod, "error": code}));
 }
 
@@ -102,7 +152,7 @@ fn valid(id: &str) -> bool {
             .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
 }
 
-fn check_dir(path: &Path, private: bool) -> io::Result<()> {
+pub(crate) fn check_dir(path: &Path, private: bool) -> io::Result<()> {
     let meta = path.symlink_metadata()?;
     let mut safe = meta.is_dir();
     #[cfg(unix)]
@@ -223,6 +273,29 @@ fn initialize(path: &Path, init: impl FnOnce(&mut File) -> io::Result<()>) -> io
     Ok(file)
 }
 
+/// An explicitly requested diagnostic file, not part of run rotation. CREATE_NEW also
+/// refuses dangling links. Resolve the parent for long Windows paths, never the leaf.
+pub(crate) fn new_private(path: &Path, prefix: &[u8]) -> io::Result<File> {
+    #[cfg(windows)]
+    let path = {
+        use std::os::windows::ffi::OsStrExt;
+        let name = path.file_name().ok_or(io::ErrorKind::InvalidInput)?;
+        if name.encode_wide().any(|c| c == b':' as u16) {
+            return Err(io::ErrorKind::InvalidInput.into()); // no alternate data streams
+        }
+        let parent = fs::canonicalize(
+            std::path::absolute(path)?
+                .parent()
+                .ok_or(io::ErrorKind::InvalidInput)?,
+        )?;
+        check_volume(&parent)?;
+        parent.join(name)
+    };
+    #[cfg(windows)]
+    let path = path.as_path();
+    initialize(path, |f| f.write_all(prefix))
+}
+
 impl Run {
     fn start(home: &Path) -> io::Result<Self> {
         let dir = home.join("runs");
@@ -252,6 +325,7 @@ impl Run {
             id,
             file,
             broken: false,
+            deferred: None,
             started: Instant::now(),
         })
     }

@@ -280,10 +280,15 @@ pub(crate) fn collect(
     // If a destroy succeeded but was not recorded, its retry must tolerate an absent id.
     while let Some(id) = ids.pop_first() {
         let argv = record.gc.as_ref().unwrap().argv(&id);
-        let status = command(&argv, cwd)
+        let span = crate::diagnostics::child("gc destroy", &argv);
+        let (mut cmd, errors) = command(&argv, cwd);
+        let status = cmd
             .stdout(Stdio::null())
             .status()
             .context("cannot run gc destroy")?;
+        drop(cmd);
+        span.record("status", tracing::field::display(status));
+        record_errors(&span, errors, Duration::from_millis(50));
         ensure!(status.success(), "gc destroy failed: {status}");
         checkpoint(record, &ids, &mut save)?;
     }
@@ -299,25 +304,44 @@ fn checkpoint(
     save(serde_json::to_value(record)?)
 }
 
-fn command(argv: &[String], cwd: &Path) -> Command {
+type Errors = Option<std::sync::mpsc::Receiver<Vec<u8>>>;
+
+fn command(argv: &[String], cwd: &Path) -> (Command, Errors) {
     let mut cmd = Command::new(resolve_program(&argv[0], cwd, &BTreeMap::new()));
     cmd.args(&argv[1..])
         .current_dir(cwd)
         .stdin(Stdio::null())
         .stderr(Stdio::null());
-    cmd
+    let errors = crate::diagnostics::stderr_pipe().ok().map(|(writer, rx)| {
+        cmd.stderr(writer);
+        rx
+    });
+    (cmd, errors)
+}
+
+// A pipe inherited by a descendant is not part of the query protocol. Never let it
+// extend the query deadline or turn a successful destroy into a failure.
+fn record_errors(span: &tracing::Span, errors: Errors, remaining: Duration) {
+    if let Some(rx) = errors
+        && let Ok(bytes) = rx.recv_timeout(remaining.min(Duration::from_millis(50)))
+    {
+        span.record("stderr", String::from_utf8_lossy(&bytes).as_ref());
+    }
 }
 
 /// Wait for both EOF and successful exit. A descendant can inherit the pipe after the
 /// program exits: never join a blocked reader on timeout. No query output goes to errors.
 fn query(argv: &[String], cwd: &Path, timeout: Duration) -> Result<Vec<u8>> {
-    let mut child = command(argv, cwd)
+    let span = crate::diagnostics::child("gc query", argv);
+    let (mut cmd, errors) = command(argv, cwd);
+    let mut child = cmd
         .stdout(Stdio::piped())
         .spawn()
         .context("cannot start gc query")?;
+    drop(cmd);
     let stdout = child.stdout.take().unwrap();
+    let start = Instant::now();
     let result = (|| {
-        let start = Instant::now();
         let reader = std::thread::Builder::new().spawn(move || {
             let mut buf = Vec::new();
             stdout.take(MAX_BYTES as u64 + 1).read_to_end(&mut buf)?;
@@ -338,6 +362,7 @@ fn query(argv: &[String], cwd: &Path, timeout: Duration) -> Result<Vec<u8>> {
             .map_err(|_| anyhow::anyhow!("gc query reader failed"))??;
         loop {
             if let Some(status) = child.try_wait()? {
+                span.record("status", tracing::field::display(status));
                 ensure!(status.success(), "gc query failed: {status}");
                 return Ok(bytes);
             }
@@ -348,6 +373,7 @@ fn query(argv: &[String], cwd: &Path, timeout: Duration) -> Result<Vec<u8>> {
         let _ = child.kill();
         let _ = child.wait();
     }
+    record_errors(&span, errors, timeout.saturating_sub(start.elapsed()));
     result
 }
 

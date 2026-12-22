@@ -345,6 +345,10 @@ pub(crate) fn spawn_detached(
 ) -> io::Result<Detached> {
     let mut cmd = Command::new(&program.exe);
     cmd.args(&program.args)
+        .env(
+            crate::diagnostics::SUPERVISOR_LEVEL,
+            crate::diagnostics::level().to_string(),
+        )
         .current_dir(cwd)
         .stdin(Stdio::null())
         .stdout(stdout)

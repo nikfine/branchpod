@@ -200,7 +200,9 @@ impl Registry {
             fsutil::single_link(&path, &lock.metadata()?)?,
             "admission.lock has multiple links"
         );
-        lock.lock().context("cannot lock the admission registry")?;
+        tracing::info_span!("lock", registry = "admission")
+            .in_scope(|| lock.lock())
+            .context("cannot lock the admission registry")?;
         // tempfile publishes via Win32 directly, without std's long-path conversion.
         // Canonicalize only this existing directory, after rejecting redirected entries.
         #[cfg(windows)]

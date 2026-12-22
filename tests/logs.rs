@@ -43,7 +43,8 @@ fn up_process() {
         assert!(AssignProcessToJobObject(job, GetCurrentProcess()) != 0);
     }
     let status = Command::new(env!("CARGO_BIN_EXE_branchpod"))
-        .arg("up")
+        .args(["up", "-v"])
+        .env("BP_LOG", "off")
         .arg(worktree)
         .status()
         .unwrap();
@@ -595,7 +596,12 @@ fn a_service_named_supervisor_has_a_log_of_its_own() {
     let pod = Pod::up_as("supervisor", &ticking());
     pod.wait_for("supervisor", "tick");
     assert!(pod.log_file("service-supervisor.log").contains("tick"));
-    assert!(!pod.log_file("supervisor.log").contains("tick"));
+    let supervisor = pod.log_file("supervisor.log");
+    assert!(
+        supervisor.contains("INFO start_service") && supervisor.contains("DEBUG request"),
+        "{supervisor}"
+    );
+    assert!(!supervisor.contains("tick"));
 }
 
 /// #72: MSYS programs cannot write to an append-only handle. Skipped without an MSYS `bash`.

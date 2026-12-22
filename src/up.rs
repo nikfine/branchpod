@@ -252,6 +252,7 @@ fn check(
     vars: &Vars,
     pod_dir: &Path,
 ) -> Result<()> {
+    let _step = tracing::debug_span!("preflight").entered();
     let mut probe = vars.clone();
     for (name, spec) in &config.port {
         probe.set(format!("port.{name}"), spec.range[0].to_string());
@@ -455,6 +456,7 @@ pub(crate) fn start_service(
         };
         #[cfg(not(any(target_os = "macos", target_os = "linux")))]
         let request = Request::Start(plan.start.clone());
+        let _launch = crate::diagnostics::child("service launch", &plan.start.run);
         let data = supervisor::ask(pod, supervisor, &request)?;
         let process = serde_json::from_value(data)?;
         Ok(plan.record.started(
@@ -507,6 +509,10 @@ fn step_or<T: Serialize>(
     create: impl FnOnce() -> Result<T>,
     left: impl FnOnce(&anyhow::Error) -> Value,
 ) -> Result<T> {
+    // Drop after the span: neither the child nor the step timing includes flushing
+    // potentially large stderr, and the ledger gets the destroy id before the run log.
+    let _output = (kind == Kind::Command).then(crate::runlog::defer_command_output);
+    let _step = tracing::info_span!("create", kind = kind.as_str(), name).entered();
     // Set before the write: a failed write may still have reached the file.
     journal.wrote = true;
     let ledger = &mut journal.ledger;

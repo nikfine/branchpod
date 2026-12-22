@@ -31,6 +31,7 @@ mod commands;
 mod config;
 mod console;
 mod control;
+mod diagnostics;
 mod doctor;
 mod down;
 mod files;

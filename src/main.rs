@@ -28,6 +28,12 @@ exec returns the child status instead. Only the child of exec may ask for input.
     after_help = EXIT_CODES
 )]
 struct Cli {
+    /// Show diagnostic spans on stderr (overrides BP_LOG).
+    #[arg(short, long, global = true)]
+    verbose: bool,
+    /// Write a Chrome/Perfetto timeline to a new file.
+    #[arg(long, global = true, value_name = "FILE")]
+    trace: Option<std::path::PathBuf>,
     #[command(subcommand)]
     command: Cmd,
 }
@@ -179,7 +185,7 @@ enum Cmd {
 }
 
 fn main() -> ExitCode {
-    let cli = Cli::parse();
+    let mut cli = Cli::parse();
     let json = match cli.command {
         Cmd::Config { json, .. }
         | Cmd::Doctor { json, .. }
@@ -195,7 +201,10 @@ fn main() -> ExitCode {
     if matches!(cli.command, Cmd::Supervise { .. }) {
         return run(cli).unwrap_or_else(|e| cli::fail(&e, false));
     }
-    cli::logged(|| run(cli).unwrap_or_else(|e| cli::fail(&e, json)))
+    let trace = cli.trace.take();
+    cli::logged(cli.verbose, trace.as_deref(), || {
+        run(cli).unwrap_or_else(|e| cli::fail(&e, json))
+    })
 }
 
 fn run(cli: Cli) -> Result<ExitCode> {

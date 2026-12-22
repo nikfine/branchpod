@@ -69,6 +69,7 @@ impl Setup {
     fn bp(&self) -> Command {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_branchpod"));
         cmd.env("BRANCHPOD_HOME", self.home())
+            .env_remove("BP_LOG")
             .env_remove("BP_MAX_PODS")
             .env_remove("BP_MIN_FREE_MEMORY");
         cmd
@@ -983,15 +984,24 @@ fn exit_codes_are_the_same_with_and_without_json() {
 }
 
 #[test]
-fn run_log_links_both_ways_without_copying_child_output() {
-    let create = script("echo private-output", "echo private-output");
+fn run_log_links_both_ways_and_only_captures_stderr() {
+    // These values come from files, not from argv (which the private run file does record).
+    let create = script(
+        "type secret & type notice 1>&2",
+        "cat secret; cat notice >&2",
+    );
     let fail = script(
-        "echo private-error 1>&2 & exit 3",
-        "echo private-error >&2; exit 3",
+        "type secret & type failure 1>&2 & exit 3",
+        "cat secret; cat failure >&2; exit 3",
     );
     let s = Setup::new(Some(&format!(
         "[[command]]\nname = 'a'\ncreate = {create}\n[[command]]\nname = 'b'\ncreate = {fail}\n"
     )));
+    fs::write(s.worktree.join("secret"), "private-output").unwrap();
+    let notice = "private-notice\n".repeat(8192);
+    fs::write(s.worktree.join("notice"), &notice).unwrap();
+    let failure = "private-error\n".repeat(8192);
+    fs::write(s.worktree.join("failure"), &failure).unwrap();
     let (code, up, _) = s.json("up");
     assert_eq!(code, 1);
     let pod = up["pod"]["id"].as_str().unwrap();
@@ -1006,23 +1016,73 @@ fn run_log_links_both_ways_without_copying_child_output() {
     assert!(entries.iter().all(|e| e["run_id"] == id));
     let log = s.home().join("runs").join(format!("{id}.jsonl"));
     let text = fs::read_to_string(&log).unwrap();
-    assert!(!text.contains("private-"), "{text}");
+    assert!(!text.contains("private-output"), "{text}");
     let lines: Vec<Value> = text
         .lines()
         .map(|line| serde_json::from_str(line).unwrap())
         .collect();
     assert_eq!(lines[0]["run_id"], id);
     assert_eq!(lines[1]["argv"], json!(["up", "--json", s.path()]));
-    assert_eq!(lines[2]["pod"], pod);
-    for (line, entry) in lines[3..7].iter().zip(&entries) {
+    assert!(lines.iter().any(|row| row["pod"] == pod));
+    let operations: Vec<_> = lines.iter().filter(|row| row["op"].is_string()).collect();
+    assert_eq!(operations.len(), entries.len());
+    for (line, entry) in operations.into_iter().zip(&entries) {
         for field in ["kind", "name", "op", "ts_ms"] {
             assert_eq!(line[field], entry[field]);
         }
         assert_eq!(line.as_object().unwrap().len(), 4);
     }
-    assert_eq!(lines[7]["error"], "incomplete");
-    assert_eq!(lines[8]["exit"], 1);
-    assert!(lines[8]["elapsed_ms"].is_number());
+    let commands: Vec<_> = lines
+        .iter()
+        .filter(|row| row["fields"]["role"] == "command")
+        .collect();
+    assert_eq!(commands.len(), 4);
+    assert_eq!(
+        commands[0]["argv"],
+        serde_json::from_str::<Value>(&create).unwrap()
+    );
+    assert_eq!(
+        commands[1]["stderr"]
+            .as_str()
+            .unwrap()
+            .replace("\r\n", "\n"),
+        notice
+    );
+    assert_eq!(
+        commands[2]["argv"],
+        serde_json::from_str::<Value>(&fail).unwrap()
+    );
+    assert_eq!(
+        commands[3]["stderr"]
+            .as_str()
+            .unwrap()
+            .replace("\r\n", "\n"),
+        failure
+    );
+    // Each breadcrumb is written only after the ledger has synced the outcome.
+    // Large child stderr must not consume the last space before that happens.
+    for (name, op, marker) in [
+        ("a", "created", "private-notice"),
+        ("b", "failed", "private-error"),
+    ] {
+        let synced = lines
+            .iter()
+            .position(|row| row["name"] == name && row["op"] == op)
+            .unwrap();
+        let logged = lines
+            .iter()
+            .position(|row| {
+                row["stderr"]
+                    .as_str()
+                    .is_some_and(|s| s.starts_with(marker))
+            })
+            .unwrap();
+        assert!(synced < logged);
+    }
+    assert!(commands[3]["elapsed_us"].is_number());
+    assert!(lines.iter().any(|row| row["error"] == "incomplete"));
+    assert_eq!(lines.last().unwrap()["exit"], 1);
+    assert!(lines.last().unwrap()["elapsed_ms"].is_number());
     let status = || s.run(&["status".as_ref(), s.worktree.as_os_str()]).1;
     assert!(!s.json("status").1.to_string().contains(id));
     assert!(status().contains(log.to_str().unwrap()));
@@ -1057,9 +1117,11 @@ fn a_queued_down_that_finds_no_pod_preserves_the_incident() {
     use std::process::Stdio;
     let lock = fs::File::open(s.home().join("locks").join(format!("{pod}.lock"))).unwrap();
     lock.lock().unwrap();
+    let trace = s.base.join("queued.json");
     let mut down = s
         .bp()
-        .args(["down", "--json"])
+        .args(["down", "--json", "--trace"])
+        .arg(&trace)
         .arg(&s.worktree)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -1080,6 +1142,12 @@ fn a_queued_down_that_finds_no_pod_preserves_the_incident() {
     assert!(output.status.success(), "{output:?}");
     let doc: Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(doc["outcome"], "no_pod");
+    let spans: Vec<Value> = serde_json::from_slice(&fs::read(trace).unwrap()).unwrap();
+    assert!(
+        spans
+            .iter()
+            .any(|span| span["name"] == "lock_wait" && span["args"]["pod"] == pod)
+    );
     assert!(status().contains(incident));
 }
 
@@ -1135,8 +1203,8 @@ fn parallel_invocations_have_separate_run_files() {
             rows[0]["run_id"],
             path.file_stem().unwrap().to_str().unwrap()
         );
-        assert_eq!(rows[3]["error"], "no_config");
-        assert_eq!(rows[4]["exit"], 1);
+        assert!(rows.iter().any(|row| row["error"] == "no_config"));
+        assert_eq!(rows.last().unwrap()["exit"], 1);
     }
     assert_eq!(count, 6);
 }
@@ -1192,13 +1260,13 @@ fn usage_and_refused_up_log_the_same_pod_without_a_ledger() {
             .lines()
             .map(|line| serde_json::from_str(line).unwrap())
             .collect();
-        assert_eq!(rows[2]["pod"], doc["pod"]["id"]);
+        assert!(rows.iter().any(|row| row["pod"] == doc["pod"]["id"]));
         let command = rows[1]["argv"][0].as_str().unwrap();
         if command == "up" {
-            assert_eq!(rows[3]["error"], "limit_reached");
-            assert_eq!(rows[4]["exit"], 6);
+            assert!(rows.iter().any(|row| row["error"] == "limit_reached"));
+            assert_eq!(rows.last().unwrap()["exit"], 6);
         } else {
-            assert_eq!(rows[3]["exit"], 0);
+            assert_eq!(rows.last().unwrap()["exit"], 0);
         }
         commands.push(command.to_owned());
     }
@@ -1378,4 +1446,75 @@ fn a_torn_destroy_or_bad_ledger_cannot_give_away_a_slot() {
     fs::write(ledger, original).unwrap();
     assert_eq!(a.json_of("down", &b.worktree).0, 0);
     assert_eq!(a.json("down").0, 0);
+}
+
+#[test]
+fn verbose_and_timeline_share_spans_without_exporting_argv_or_stderr() {
+    let create = script("echo sensitive 1>&2", "echo sensitive >&2");
+    let s = Setup::new(Some(&format!(
+        "[[command]]\nname = 'app'\ncreate = {create}\n"
+    )));
+    let path = s.base.join("timeline é.json");
+    let out = s
+        .bp()
+        .env("BP_LOG", "off")
+        .args(["-v", "up", "--json", "--trace"])
+        .arg(&path)
+        .arg(&s.worktree)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let doc: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(doc["outcome"], "created");
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    assert!(
+        stderr.contains("INFO create") && stderr.contains("DEBUG preflight"),
+        "{stderr}"
+    );
+    let trace = fs::read_to_string(&path).unwrap();
+    assert!(!trace.contains("sensitive") && !stderr.contains("sensitive"));
+    let spans: Vec<Value> = serde_json::from_str(&trace).unwrap();
+    for name in ["lock", "create", "child", "up"] {
+        assert!(
+            spans.iter().any(|row| row["name"] == name
+                && row["ph"] == "X"
+                && row["dur"].is_number()
+                && row["ts"].is_number()),
+            "{trace}"
+        );
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(path.metadata().unwrap().permissions().mode() & 0o777, 0o600);
+    }
+    // Existing files, including links, must not be opened even to append.
+    let status = |level: &str, path: &Path| {
+        let out = s
+            .bp()
+            .env("BP_LOG", level)
+            .arg("--trace")
+            .arg(path)
+            .args(["status", "--json"])
+            .arg(&s.worktree)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        let _: Value = serde_json::from_slice(&out.stdout).unwrap();
+        let text = String::from_utf8(out.stderr).unwrap();
+        assert!(text.contains("cannot create trace"), "{text}");
+        text
+    };
+    assert!(status("info", &path).contains("INFO status"));
+    assert!(!status("warn", &path).contains("INFO status"));
+    assert_eq!(fs::read_to_string(&path).unwrap(), trace);
+    #[cfg(unix)]
+    {
+        let link = s.base.join("trace.link");
+        let target = s.base.join("missing");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        status("trace", &link);
+        assert!(!target.exists());
+    }
+    assert_eq!(s.json("down").0, 0);
 }
