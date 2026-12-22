@@ -523,5 +523,7 @@ not change the command's result. The file is private like the run log but not ro
 review them for sensitive names before sharing. All these options work in release builds.
 
 A newly launched supervisor gets the level in its environment and writes its diagnostics to
-`pods/<id>/logs/supervisor.log` in the state directory, separate from service output. A later
+`pods/<id>/logs/supervisor.log` in the state directory, separate from service output. On Unix,
+if an older supervisor left a readable but non-private log, restart warns and discards supervisor
+diagnostics rather than appending to it or changing its permissions. A later
 invocation does not change a running supervisor's level or add its work to the caller's timeline.

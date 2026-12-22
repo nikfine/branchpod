@@ -327,8 +327,24 @@ fn open_log(path: &Path) -> Result<fs::File> {
     crate::fsutil::owner_only(&mut options);
     let log = crate::fsutil::open_regular(path, &mut options)
         .with_context(|| format!("cannot open log {}", path.display()))?;
-    if !crate::fsutil::single_link(path, &log.metadata()?)? {
+    let meta = log.metadata()?;
+    if !crate::fsutil::single_link(path, &meta)? {
         bail!("multiple links to {}", path.display());
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        // Pre-tracing supervisors could leave a 0644 log. Don't change permissions
+        // or append to it, but let the pod restart without supervisor diagnostics.
+        // SAFETY: geteuid has no preconditions.
+        if meta.uid() != unsafe { libc::geteuid() } || meta.mode() & 0o077 != 0 {
+            let _ = writeln!(
+                io::stderr(),
+                "branchpod: supervisor diagnostics disabled: {} is not private",
+                path.display()
+            );
+            return Ok(OpenOptions::new().write(true).open("/dev/null")?);
+        }
     }
     Ok(log)
 }
@@ -411,6 +427,8 @@ fn ask_telling(
 /// can block connecting (a full backlog, no free pipe instance) and writing as well as reading, and
 /// not all of these can be given a time limit. For a process that is about to end.
 pub(crate) fn services_within(endpoint: &str, limit: Duration) -> Result<Vec<ServiceStatus>> {
+    // The request worker has no dispatch-thread subscriber and may outlive this wait.
+    let _wait = tracing::debug_span!("supervisor_request", operation = "status").entered();
     let (sender, receiver) = sync_channel(1);
     let endpoint = endpoint.to_owned();
     thread::Builder::new()
@@ -794,6 +812,23 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn a_legacy_public_log_does_not_prevent_restart_or_receive_diagnostics() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("logs");
+        fs::create_dir(&dir).unwrap();
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).unwrap();
+        let path = dir.join("supervisor.log");
+        fs::write(&path, b"legacy").unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+        open_log(&path).unwrap().write_all(b"private").unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"legacy");
+        assert_eq!(path.metadata().unwrap().permissions().mode() & 0o777, 0o644);
+        assert_eq!(dir.metadata().unwrap().permissions().mode() & 0o777, 0o755);
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn an_existing_unsafe_log_directory_is_not_chmodded() {
         use std::os::unix::fs::PermissionsExt;
         let tmp = tempfile::tempdir().unwrap();
@@ -1025,6 +1060,9 @@ mod tests {
     /// Nobody is ever served. On Windows the second one cannot even connect.
     #[test]
     fn a_supervisor_that_hangs_is_given_up_on() {
+        let tmp = tempfile::tempdir().unwrap();
+        let trace = tmp.path().join("trace.json");
+        let _subscriber = crate::diagnostics::install(false, Some(&trace), false);
         let endpoint = control::new_endpoint("test").unwrap();
         let server = Server::bind(&endpoint).unwrap();
         for _ in 0..3 {
@@ -1034,6 +1072,13 @@ mod tests {
             assert!(started.elapsed() < Duration::from_secs(5));
         }
         drop(server);
+        crate::diagnostics::finish();
+        let spans: Vec<Value> = serde_json::from_slice(&fs::read(trace).unwrap()).unwrap();
+        assert_eq!(spans.len(), 3);
+        assert!(
+            spans.iter().all(|span| span["name"] == "supervisor_request"
+                && span["args"]["operation"] == "status")
+        );
     }
 
     #[test]

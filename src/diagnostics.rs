@@ -115,7 +115,7 @@ impl Fields {
 
     fn emit(&mut self, mut row: Value) {
         row.as_object_mut().unwrap().append(&mut self.private);
-        runlog::emit(row);
+        runlog::diagnostic(row);
     }
 }
 

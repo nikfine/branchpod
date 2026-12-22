@@ -910,8 +910,9 @@ fn run_log_links_both_ways_and_only_captures_stderr() {
         "[[command]]\nname = 'a'\ncreate = {create}\n[[command]]\nname = 'b'\ncreate = {fail}\n"
     )));
     fs::write(s.worktree.join("secret"), "private-output").unwrap();
-    fs::write(s.worktree.join("notice"), "private-notice").unwrap();
-    let failure = "private-error\n".repeat(30);
+    let notice = "private-notice\n".repeat(8192);
+    fs::write(s.worktree.join("notice"), &notice).unwrap();
+    let failure = "private-error\n".repeat(8192);
     fs::write(s.worktree.join("failure"), &failure).unwrap();
     let (code, up, _) = s.json("up");
     assert_eq!(code, 1);
@@ -953,8 +954,11 @@ fn run_log_links_both_ways_and_only_captures_stderr() {
         serde_json::from_str::<Value>(&create).unwrap()
     );
     assert_eq!(
-        commands[1]["stderr"].as_str().unwrap().trim(),
-        "private-notice"
+        commands[1]["stderr"]
+            .as_str()
+            .unwrap()
+            .replace("\r\n", "\n"),
+        notice
     );
     assert_eq!(
         commands[2]["argv"],
@@ -967,6 +971,26 @@ fn run_log_links_both_ways_and_only_captures_stderr() {
             .replace("\r\n", "\n"),
         failure
     );
+    // Each breadcrumb is written only after the ledger has synced the outcome.
+    // Large child stderr must not consume the last space before that happens.
+    for (name, op, marker) in [
+        ("a", "created", "private-notice"),
+        ("b", "failed", "private-error"),
+    ] {
+        let synced = lines
+            .iter()
+            .position(|row| row["name"] == name && row["op"] == op)
+            .unwrap();
+        let logged = lines
+            .iter()
+            .position(|row| {
+                row["stderr"]
+                    .as_str()
+                    .is_some_and(|s| s.starts_with(marker))
+            })
+            .unwrap();
+        assert!(synced < logged);
+    }
     assert!(commands[3]["elapsed_us"].is_number());
     assert!(lines.iter().any(|row| row["error"] == "incomplete"));
     assert_eq!(lines.last().unwrap()["exit"], 1);

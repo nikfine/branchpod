@@ -509,6 +509,9 @@ fn step_or<T: Serialize>(
     create: impl FnOnce() -> Result<T>,
     left: impl FnOnce(&anyhow::Error) -> Value,
 ) -> Result<T> {
+    // Drop after the span: neither the child nor the step timing includes flushing
+    // potentially large stderr, and the ledger gets the destroy id before the run log.
+    let _output = (kind == Kind::Command).then(crate::runlog::defer_command_output);
     let _step = tracing::info_span!("create", kind = kind.as_str(), name).entered();
     // Set before the write: a failed write may still have reached the file.
     journal.wrote = true;

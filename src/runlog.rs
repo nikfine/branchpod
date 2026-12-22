@@ -20,6 +20,7 @@ struct Run {
     id: String,
     file: File,
     broken: bool,
+    deferred: Option<Vec<Value>>,
     started: Instant,
 }
 
@@ -62,7 +63,48 @@ fn finish(exit: Option<i32>) {
     }
 }
 
-pub(crate) fn emit(value: Value) {
+/// Only one command create runs at a time. Give its recovery record first claim on
+/// disk space: once stderr arrives, hold the remaining span rows in order. The
+/// ledger's own breadcrumb bypasses this queue and follows sync_data directly.
+pub(crate) struct CommandLog;
+
+pub(crate) fn defer_command_output() -> CommandLog {
+    CURRENT.with_borrow_mut(|run| {
+        if let Some(run) = run {
+            run.deferred = Some(Vec::new());
+        }
+    });
+    CommandLog
+}
+
+impl Drop for CommandLog {
+    fn drop(&mut self) {
+        CURRENT.with_borrow_mut(|run| {
+            if let Some(run) = run
+                && let Some(rows) = run.deferred.take()
+            {
+                for row in rows {
+                    run.write(row);
+                }
+            }
+        });
+    }
+}
+
+pub(crate) fn diagnostic(value: Value) {
+    CURRENT.with_borrow_mut(|run| {
+        let Some(run) = run else { return };
+        if let Some(rows) = &mut run.deferred
+            && (!rows.is_empty() || value.get("stderr").is_some())
+        {
+            rows.push(value);
+        } else {
+            run.write(value);
+        }
+    });
+}
+
+fn emit(value: Value) {
     CURRENT.with_borrow_mut(|run| {
         if let Some(run) = run {
             run.write(value);
@@ -283,6 +325,7 @@ impl Run {
             id,
             file,
             broken: false,
+            deferred: None,
             started: Instant::now(),
         })
     }
