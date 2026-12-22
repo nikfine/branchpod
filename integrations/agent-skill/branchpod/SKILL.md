@@ -7,7 +7,11 @@ compatibility: Needs a shell and branchpod 0.4.0 or newer on PATH.
 # branchpod
 
 A *pod* is one worktree's ports, files, commands (often containers) and services (dev servers).
-An IDE hook may already have run `branchpod up`. Keep the same user and `BRANCHPOD_HOME` as the hook.
+An IDE hook may already have run `branchpod up`. Run `status`, `up`, `down` and `gc` only with the hook's
+user, `BRANCHPOD_HOME` and visibility of both the supervisor's control channel and its process. A sandbox can
+hide them without an access error: `up` could start a second supervisor or `down` delete resources still in use.
+If access is denied or visibility is uncertain, stop and request access. Never bypass restrictions.
+
 Allow minutes for `up` and `down`; do not kill them. An interruption can leave resources that cannot be undone.
 
 ## Look first
@@ -27,9 +31,6 @@ Allow minutes for `up` and `down`; do not kill them. An interruption can leave r
 | `health.state` is `healthy` | Use the pod. Verify the actual endpoint or container separately. |
 | `degraded` (4) | Read `health.problems`, service logs and `health.hint`. Fix the cause before recovery. |
 | `busy` (5) | Wait and check again. `up`, `down`, `exec` or `gc` may hold the lock. Do not tear down. |
-
-Access denied to the supervisor does not mean it died. A sandbox or different user can hide it. Ask for the
-appropriate access and repeat `status` in the original context; do not run `down` for this.
 
 ## Use the pod
 
@@ -89,10 +90,13 @@ errors and traces can contain sensitive data.
 ## Before `down`
 
 `down` deletes copied and rendered files and entire copied directories, **including edits**, and runs recorded
-`destroy` commands that may delete container or database data. Inspect `status --json` first:
+`destroy` commands that may delete container or database data. From the main checkout, run
+`branchpod status ../feature --json` and verify `pod.worktree` matches the intended root. Use that same
+explicit path for `config` and `down`.
 
-- Compare file and directory copies with their sources in `pod.main_checkout` (`branchpod config --json` shows
-  `source` and `mode`). Preserve edits separately. Never overwrite a source with a rendered template.
+- `branchpod config ../feature --json` shows **current** file rules. They may have changed since `up`:
+  verify the original source in `pod.main_checkout` before comparing copies. Preserve edits separately;
+  if unsure, stop and ask. Never overwrite a source with a rendered template.
 - Identify what each command made and what data would be lost. A command without `destroy` has no teardown.
 
 Ask before deleting unless the user requested this teardown or you created the worktree for this task and it

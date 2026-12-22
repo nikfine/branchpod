@@ -27,8 +27,11 @@ agent reads:
 This project uses `branchpod` 0.4.0 or newer. Read `.agents/skills/branchpod/SKILL.md` before using or changing
 a worktree environment, diagnosing a hook, or creating, moving or removing a worktree.
 
-Start with `branchpod status --json` for this worktree. Use `branchpod ls --json` to find pods across projects
-and `branchpod usage --json` to check capacity for another pod. Do not assume a running service is ready.
+For `status`, `up`, `down` and `gc`, require the hook's visibility of the supervisor process and control channel.
+If unsure, stop and request access. Start with `branchpod status --json` inside the target worktree; from
+elsewhere pass its root explicitly to `status`, `config` and `down` and verify `pod.worktree`.
+Use `branchpod ls --json` to find pods and `branchpod usage --json` to check capacity for another pod.
+Do not assume a running service is ready.
 Keep secrets out of arguments and redact logs before sharing. Check for data loss before `down`; never run
 `gc` or `prune --yes` without explicit approval.
 ```
