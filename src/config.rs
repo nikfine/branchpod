@@ -37,6 +37,11 @@ pub(crate) struct Config {
     /// Config schema version. Required, so that a future format change is detected, not guessed.
     pub(crate) version: u32,
 
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) max_pods: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) min_free_memory: Option<crate::memory::Threshold>,
+
     /// Named ports, referenced as `{{port.<name>}}`.
     #[serde(default)]
     pub(crate) port: std::collections::BTreeMap<String, PortSpec>,
@@ -211,9 +216,29 @@ impl Config {
     /// Loads the project file from `worktree` and layers the local file from `main_checkout` on top.
     /// Without a project file the local file alone is the configuration.
     pub(crate) fn load(worktree: &Path, main_checkout: Option<&Path>) -> Result<Config> {
+        Self::load_with(worktree, main_checkout, Self::effective)
+    }
+
+    fn load_with(
+        worktree: &Path,
+        main_checkout: Option<&Path>,
+        parse: fn(toml::Table) -> Result<Config>,
+    ) -> Result<Config> {
         let project_path = worktree.join(PROJECT_FILE);
         let local_path = main_checkout.map(|main| main.join(LOCAL_FILE));
         let project = read_table(&project_path)?;
+        for key in ["max_pods", "min_free_memory"] {
+            if project
+                .as_ref()
+                .is_some_and(|table| table.contains_key(key))
+            {
+                return Err(Invalid(format!(
+                    "{}: {key} belongs only in {LOCAL_FILE}",
+                    project_path.display()
+                ))
+                .into());
+            }
+        }
         let local = match &local_path {
             Some(path) => read_table(path)?.map(|table| (path, table)),
             None => None,
@@ -262,12 +287,40 @@ impl Config {
 
         // The config may come from another directory than the worktree, so every error names it.
         let invalid = || Invalid(format!("invalid configuration in {source}"));
-        Config::from_table(value).with_context(invalid)
+        parse(value).with_context(invalid)
     }
 
-    fn from_table(table: toml::Table) -> Result<Config> {
+    fn effective(mut table: toml::Table) -> Result<Config> {
+        if let Some(value) = std::env::var_os("BP_MAX_PODS") {
+            let n = value
+                .to_str()
+                .and_then(|s| s.parse::<u32>().ok())
+                .context("BP_MAX_PODS must be a non-negative integer")?;
+            table.insert("max_pods".into(), toml::Value::Integer(n.into()));
+        }
+        if let Some(value) = std::env::var_os("BP_MIN_FREE_MEMORY") {
+            let value = value
+                .into_string()
+                .map_err(|_| anyhow::anyhow!("invalid BP_MIN_FREE_MEMORY"))?;
+            crate::memory::Threshold::try_from(value.clone())
+                .map_err(|why| anyhow::anyhow!("invalid BP_MIN_FREE_MEMORY: {why}"))?;
+            table.insert("min_free_memory".into(), toml::Value::String(value));
+        }
+        Config::from_table(table)
+    }
+
+    fn from_table(mut table: toml::Table) -> Result<Config> {
+        // Admission policy is not part of the pod that resume must recognize.
+        let max_pods = table.remove("max_pods");
+        let min_free_memory = table.remove("min_free_memory");
         // Comments, spelling and the order of keys are gone by now.
         let digest = Sha256::digest(serde_json::to_vec(&table)?);
+        if let Some(value) = max_pods {
+            table.insert("max_pods".into(), value);
+        }
+        if let Some(value) = min_free_memory {
+            table.insert("min_free_memory".into(), value);
+        }
         let mut config: Config = table.try_into()?;
         config.validate()?;
         config.hash = digest.iter().map(|b| format!("{b:02x}")).collect();
@@ -505,6 +558,11 @@ pub(crate) fn normalize(path: &str) -> String {
 mod tests {
     use super::*;
 
+    // File layering tests must not inherit the invoking user's admission limits.
+    fn load(worktree: &Path, main_checkout: Option<&Path>) -> Result<Config> {
+        Config::load_with(worktree, main_checkout, Config::from_table)
+    }
+
     const EXAMPLE: &str = r#"
         version = 1
 
@@ -672,7 +730,7 @@ mod tests {
         )
         .unwrap();
 
-        let config = Config::load(&worktree, Some(&main)).unwrap();
+        let config = load(&worktree, Some(&main)).unwrap();
         assert_eq!(config.port["web"].range, [9001, 9005]);
         assert_eq!(config.file.len(), 1);
         assert_eq!(config.file[0].mode, FileMode::Copy);
@@ -682,7 +740,7 @@ mod tests {
     #[test]
     fn missing_project_file_is_an_error() {
         let dir = tempfile::tempdir().unwrap();
-        let err = format!("{:#}", Config::load(dir.path(), None).unwrap_err());
+        let err = format!("{:#}", load(dir.path(), None).unwrap_err());
         assert!(
             err.contains(PROJECT_FILE) && err.contains("no main checkout"),
             "{err}"
@@ -703,17 +761,17 @@ mod tests {
     fn local_file_alone_is_the_whole_config() {
         let (_dir, worktree, main) = checkouts();
         fs::write(main.join(LOCAL_FILE), EXAMPLE).unwrap();
-        let config = Config::load(&worktree, Some(&main)).unwrap();
+        let config = load(&worktree, Some(&main)).unwrap();
         assert_eq!(config, Config::parse(EXAMPLE).unwrap());
 
         // Run in the main checkout itself: both files are read from the same directory.
-        assert_eq!(Config::load(&main, Some(&main)).unwrap(), config);
+        assert_eq!(load(&main, Some(&main)).unwrap(), config);
         fs::write(
             main.join(PROJECT_FILE),
             "version = 1\n[port.api]\nrange = [7000, 7001]\n",
         )
         .unwrap();
-        let layered = Config::load(&main, Some(&main)).unwrap();
+        let layered = load(&main, Some(&main)).unwrap();
         assert_eq!(layered.port.len(), 2);
         assert_eq!(layered.command, config.command);
     }
@@ -722,7 +780,7 @@ mod tests {
     fn local_file_alone_must_set_version() {
         let (_dir, worktree, main) = checkouts();
         fs::write(main.join(LOCAL_FILE), "[port.web]\nrange = [8001, 8020]\n").unwrap();
-        let err = format!("{:#}", Config::load(&worktree, Some(&main)).unwrap_err());
+        let err = format!("{:#}", load(&worktree, Some(&main)).unwrap_err());
         assert!(
             err.contains("must set `version = 1`") && err.contains(LOCAL_FILE),
             "{err}"
@@ -730,7 +788,7 @@ mod tests {
         // Layered on a project file, the local file needs no version of its own.
         fs::write(worktree.join(PROJECT_FILE), "version = 1\n").unwrap();
         assert_eq!(
-            Config::load(&worktree, Some(&main)).unwrap().port["web"].range,
+            load(&worktree, Some(&main)).unwrap().port["web"].range,
             [8001, 8020]
         );
     }
@@ -738,7 +796,7 @@ mod tests {
     #[test]
     fn no_config_names_both_places() {
         let (_dir, worktree, main) = checkouts();
-        let err = format!("{:#}", Config::load(&worktree, Some(&main)).unwrap_err());
+        let err = format!("{:#}", load(&worktree, Some(&main)).unwrap_err());
         let project = worktree.join(PROJECT_FILE).display().to_string();
         let local = main.join(LOCAL_FILE).display().to_string();
         assert!(err.contains(&project) && err.contains(&local), "{err}");
@@ -748,14 +806,14 @@ mod tests {
     fn errors_name_the_files_they_come_from() {
         let (_dir, worktree, main) = checkouts();
         fs::write(main.join(LOCAL_FILE), "version = 1\nport = 3\n").unwrap();
-        let err = format!("{:#}", Config::load(&worktree, Some(&main)).unwrap_err());
+        let err = format!("{:#}", load(&worktree, Some(&main)).unwrap_err());
         assert!(
             err.contains(&main.join(LOCAL_FILE).display().to_string()),
             "{err}"
         );
 
         fs::write(worktree.join(PROJECT_FILE), "version = 1\n").unwrap();
-        let err = format!("{:#}", Config::load(&worktree, Some(&main)).unwrap_err());
+        let err = format!("{:#}", load(&worktree, Some(&main)).unwrap_err());
         assert!(err.contains("layered on top"), "{err}");
 
         // Validation errors too, not only parse errors.
@@ -769,7 +827,7 @@ mod tests {
             ),
         ] {
             fs::write(main.join(LOCAL_FILE), text).unwrap();
-            let err = format!("{:#}", Config::load(&worktree, Some(&main)).unwrap_err());
+            let err = format!("{:#}", load(&worktree, Some(&main)).unwrap_err());
             assert!(err.contains(&local) && err.contains(problem), "{err}");
         }
     }

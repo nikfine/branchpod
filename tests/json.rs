@@ -66,13 +66,17 @@ impl Setup {
         self.base.join("home")
     }
 
+    fn bp(&self) -> Command {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_branchpod"));
+        cmd.env("BRANCHPOD_HOME", self.home())
+            .env_remove("BP_MAX_PODS")
+            .env_remove("BP_MIN_FREE_MEMORY");
+        cmd
+    }
+
     /// Exit code, stdout and stderr.
     fn run(&self, args: &[&OsStr]) -> (i32, String, String) {
-        let out = Command::new(env!("CARGO_BIN_EXE_branchpod"))
-            .args(args)
-            .env("BRANCHPOD_HOME", self.home())
-            .output()
-            .unwrap();
+        let out = self.bp().args(args).output().unwrap();
         let text = |bytes: &[u8]| String::from_utf8_lossy(bytes).into_owned();
         (
             out.status.code().unwrap(),
@@ -96,10 +100,10 @@ impl Setup {
     }
 
     fn exit_code_into(&self, args: &[&str], stdout: std::process::Stdio) -> i32 {
-        let status = Command::new(env!("CARGO_BIN_EXE_branchpod"))
+        let status = self
+            .bp()
             .args(args)
             .arg(&self.worktree)
-            .env("BRANCHPOD_HOME", self.home())
             .stdout(stdout)
             .status();
         status.unwrap().code().unwrap()
@@ -306,11 +310,11 @@ fn up_with_a_changed_config_says_so_and_what_it_takes() {
     let inside = s.worktree.join("sub");
     fs::create_dir(&inside).unwrap();
     for json in [false, true] {
-        let out = Command::new(env!("CARGO_BIN_EXE_branchpod"))
+        let out = s
+            .bp()
             .arg("up")
             .args(json.then_some("--json"))
             .current_dir(&inside)
-            .env("BRANCHPOD_HOME", s.home())
             .output()
             .unwrap();
         assert_eq!(out.status.code(), Some(1));
@@ -464,10 +468,10 @@ fn a_command_that_was_at_work_when_up_was_killed_is_left() {
         }
         panic!("{name} never appeared");
     };
-    let mut up = Command::new(env!("CARGO_BIN_EXE_branchpod"))
+    let mut up = s
+        .bp()
         .arg("up")
         .arg(&s.worktree)
-        .env("BRANCHPOD_HOME", s.home())
         .stdout(std::process::Stdio::null())
         .spawn()
         .unwrap();
@@ -707,10 +711,10 @@ fn doctor_uses_the_requested_repository_even_from_a_git_hook() {
         fs::write(repo.worktree.join(".gitignore"), "*.log\n").unwrap();
         fs::write(repo.worktree.join(name), "").unwrap();
     }
-    let out = Command::new(env!("CARGO_BIN_EXE_branchpod"))
+    let out = target
+        .bp()
         .args(["doctor", "--json"])
         .arg(&target.worktree)
-        .env("BRANCHPOD_HOME", target.home())
         .env("GIT_DIR", other.worktree.join(".git"))
         .env("GIT_WORK_TREE", &other.worktree)
         .env("GIT_COMMON_DIR", other.worktree.join(".git"))
@@ -883,4 +887,173 @@ fn exit_codes_are_the_same_with_and_without_json() {
     for code in 0..=5 {
         assert!(help.contains(&format!("\n  {code}  ")), "{help}");
     }
+}
+
+#[test]
+fn two_projects_compete_for_one_slot() {
+    let a = Setup::new(Some(PORT));
+    let b = Setup::new(Some(PORT));
+    let start = |project: &Setup| {
+        a.bp()
+            .args(["up", "--json"])
+            .arg(&project.worktree)
+            .env("BP_MAX_PODS", "1")
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap()
+    };
+    let children = [start(&a), start(&b)];
+    let mut results = children.map(|child| child.wait_with_output().unwrap());
+    results.sort_by_key(|out| out.status.code());
+    let [winner, loser] = results;
+    assert!(winner.status.success(), "{winner:?}");
+    assert_eq!(loser.status.code(), Some(6), "{loser:?}");
+    let up: Value = serde_json::from_slice(&winner.stdout).unwrap();
+    let blocked: Value = serde_json::from_slice(&loser.stdout).unwrap();
+    let id = up["pod"]["id"].as_str().unwrap();
+    assert_eq!(blocked["error"]["code"], "limit_reached");
+    assert!(
+        blocked["error"]["hint"]
+            .as_str()
+            .unwrap()
+            .contains("branchpod down <path>")
+    );
+    assert_eq!(blocked["resources"], json!([]));
+    assert_eq!(
+        blocked["admission"],
+        json!({"limit":"max_pods", "threshold":1, "actual":1, "pods":{(id):up["pod"]["worktree"]}})
+    );
+    assert!(
+        !a.home()
+            .join("pods")
+            .join(blocked["pod"]["id"].as_str().unwrap())
+            .exists()
+    );
+    let path = Path::new(up["pod"]["worktree"].as_str().unwrap());
+    assert_eq!(a.json_of("down", path).0, 0);
+}
+
+#[test]
+fn admission_counts_older_commands_and_leftovers_but_never_refuses_resume() {
+    let create = script("echo ok", "echo ok");
+    let destroy = script("if not exist ready exit /b 1", "test -f ready");
+    let s = Setup::new(Some(&format!(
+        "[[command]]\nname='app'\ncreate={create}\ndestroy={destroy}"
+    )));
+    let (code, up, stderr) = s.json("up");
+    assert_eq!(code, 0, "{stderr}");
+    let id = up["pod"]["id"].as_str().unwrap();
+    // The unlimited pod counts even without a reservation, as one made by an older version would.
+    assert_eq!(s.json("usage").1["usage"]["pods"][id], json!(s.worktree));
+    let local = s.worktree.join("branchpod.local.toml");
+    fs::write(&local, "max_pods=1\nmin_free_memory='1000000000 GiB'").unwrap();
+    let (code, doc, stderr) = s.json("usage");
+    assert_eq!(code, 0, "{stderr}");
+    let usage = &doc["usage"];
+    assert_eq!(usage["max_pods"], 1);
+    assert_eq!(usage["pods"][id], json!(s.worktree));
+    assert_eq!(usage["reason"], "max_pods");
+    assert_eq!(usage["can_up"], false);
+    assert_eq!(usage["min_free_memory"], 1_000_000_000_u64 << 30);
+    assert!(usage["available_memory"].is_u64());
+    assert_eq!(s.json("up").1["outcome"], "already_up");
+    assert_eq!(s.json("down").0, 3);
+    assert_eq!(s.json("usage").1["usage"]["reason"], "max_pods");
+    fs::write(s.worktree.join("ready"), "").unwrap();
+    assert_eq!(s.json("down").0, 0);
+    let (code, doc, stderr) = s.json("up");
+    assert_eq!(code, 6, "{stderr}");
+    assert_eq!(doc["admission"]["limit"], "min_free_memory");
+    assert_eq!(doc["admission"]["pods"], json!({}));
+    let out = s
+        .bp()
+        .args(["usage", "--json"])
+        .arg(&s.worktree)
+        .env("BP_MAX_PODS", "2")
+        .env("BP_MIN_FREE_MEMORY", "0MiB")
+        .output()
+        .unwrap();
+    let doc: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(doc["usage"]["max_pods"], 2);
+    assert_eq!(doc["usage"]["can_up"], true);
+}
+
+#[test]
+fn limits_are_local_and_must_be_valid() {
+    let s = Setup::new(None);
+    s.configure(PORT);
+    let out = s
+        .bp()
+        .args(["up", "--json"])
+        .arg(&s.worktree)
+        .env("BP_MIN_FREE_MEMORY", "2 GB")
+        .output()
+        .unwrap();
+    let doc: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(doc["error"]["code"], "config_invalid");
+    assert!(
+        doc["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("BP_MIN_FREE_MEMORY")
+    );
+    for key in ["max_pods=1", "min_free_memory='2 GiB'"] {
+        s.configure(key);
+        assert_eq!(s.json("up").1["error"]["code"], "config_invalid");
+    }
+    s.configure(PORT);
+    for key in [
+        "max_pods=-1",
+        "min_free_memory='2 GB'",
+        "min_free_memory='18446744073709551615 MiB'",
+    ] {
+        fs::write(s.worktree.join("branchpod.local.toml"), key).unwrap();
+        assert_eq!(s.json("usage").1["error"]["code"], "config_invalid");
+    }
+}
+
+#[test]
+fn a_torn_destroy_or_bad_ledger_cannot_give_away_a_slot() {
+    let a = Setup::new(Some(PORT));
+    let b = Setup::new(Some(PORT));
+    fs::write(b.worktree.join("branchpod.local.toml"), "max_pods=1").unwrap();
+    let (code, up, stderr) = a.json("up");
+    assert_eq!(code, 0, "{stderr}");
+    let ledger = a
+        .home()
+        .join("pods")
+        .join(up["pod"]["id"].as_str().unwrap())
+        .join("ledger.jsonl");
+    let original = fs::read_to_string(&ledger).unwrap();
+    fs::write(&ledger, format!("{original}{{\"v\":1,\"op\":\"destroy")).unwrap();
+    assert_eq!(a.json_of("up", &b.worktree).0, 6);
+    let mut torn = original.as_bytes().to_vec();
+    torn.extend_from_slice(b"{\"name\":\"caf\xc3");
+    fs::write(&ledger, torn).unwrap();
+    assert_eq!(
+        a.json_of("usage", &b.worktree).1["usage"]["reason"],
+        "max_pods"
+    );
+    assert_eq!(a.json_of("up", &b.worktree).0, 6);
+    fs::write(&ledger, "broken\n").unwrap();
+    assert_eq!(a.json_of("up", &b.worktree).0, 1);
+    fs::write(
+        b.worktree.join("branchpod.local.toml"),
+        "max_pods=1\nmin_free_memory='1000000000 GiB'",
+    )
+    .unwrap();
+    let (code, doc, stderr) = a.json_of("up", &b.worktree);
+    assert_eq!(code, 6, "{stderr}");
+    assert_eq!(doc["error"]["code"], "limit_reached");
+    assert_eq!(doc["admission"]["limit"], "min_free_memory");
+    assert_eq!(doc["admission"]["pods"], Value::Null);
+    assert!(doc["admission"]["pods_error"].is_string());
+    assert!(stderr.contains("pod list unavailable"));
+    // No count limit: do not scan a different project's corrupt ledger.
+    fs::write(b.worktree.join("branchpod.local.toml"), "").unwrap();
+    assert_eq!(a.json_of("up", &b.worktree).0, 0);
+    fs::write(ledger, original).unwrap();
+    assert_eq!(a.json_of("down", &b.worktree).0, 0);
+    assert_eq!(a.json("down").0, 0);
 }

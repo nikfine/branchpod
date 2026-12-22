@@ -10,7 +10,7 @@ use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -213,10 +213,42 @@ impl Ledger {
     fn repair_torn_tail(&self) -> Result<()> {
         let bytes = fs::read(&self.path)?;
         if !bytes.is_empty() && !bytes.ends_with(b"\n") {
+            // Do not turn a partial UTF-8 character into corruption in the middle of
+            // the file when appending the newline. Only remove its incomplete bytes.
+            let tail = bytes.rsplit(|b| *b == b'\n').next().unwrap();
+            let valid = line_text(tail)?.len();
+            if valid < tail.len() {
+                // The append-only handle cannot truncate on Windows.
+                let file = fsutil::open_regular(&self.path, OpenOptions::new().write(true))?;
+                ensure!(
+                    fsutil::file_identity(&file)? == fsutil::file_identity(&self.file)?,
+                    "ledger replaced during repair"
+                );
+                file.set_len((bytes.len() - tail.len() + valid) as u64)?;
+            }
             (&self.file).write_all(b"\n")?;
             self.file.sync_data()?;
         }
         Ok(())
+    }
+}
+
+/// Accept a partial code point only at EOF inside an unfinished JSON string. `read_until`
+/// retains the newline, so even an incomplete character just before it is a hard error.
+fn line_text(bytes: &[u8]) -> Result<&str> {
+    match std::str::from_utf8(bytes) {
+        Ok(line) => Ok(line),
+        Err(e) if e.error_len().is_none() => {
+            let prefix = std::str::from_utf8(&bytes[..e.valid_up_to()])?;
+            // A non-ASCII character can only occur inside a string. A plain letter must
+            // therefore still leave a syntactically valid but incomplete JSON prefix.
+            ensure!(
+                serde_json::from_str::<Value>(&format!("{prefix}x")).is_err_and(|e| e.is_eof()),
+                "invalid UTF-8 at end of ledger entry"
+            );
+            Ok(prefix)
+        }
+        Err(e) => Err(e.into()),
     }
 }
 
@@ -226,15 +258,24 @@ pub(crate) fn read(path: &Path) -> Result<Vec<Entry>> {
 }
 
 fn read_version(path: &Path, max_version: u32) -> Result<Vec<Entry>> {
-    let file = match File::open(path) {
+    let file = match fsutil::open_regular(path, OpenOptions::new().read(true)) {
         Ok(f) => f,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
         Err(e) => return Err(e).with_context(|| format!("cannot open ledger {}", path.display())),
     };
-    let lines: Vec<String> = BufReader::new(file).lines().collect::<Result<_, _>>()?;
-
+    let mut reader = BufReader::new(file);
+    let mut bytes = Vec::new();
     let mut entries = Vec::new();
-    for (i, line) in lines.iter().enumerate() {
+    for i in 0.. {
+        bytes.clear();
+        if reader.read_until(b'\n', &mut bytes)? == 0 {
+            break;
+        }
+        let line = line_text(&bytes)
+            .with_context(|| format!("{}:{}: corrupt ledger entry", path.display(), i + 1))?;
+        // Strip the delimiter only after validating UTF-8. An earlier repair can have
+        // inserted it in the middle of an unfinished JSON string.
+        let line = line.trim_end_matches(['\r', '\n']);
         if line.trim().is_empty() {
             continue;
         }
@@ -484,6 +525,33 @@ mod tests {
         let s = state(&read(&path).unwrap());
         assert_eq!(s.len(), 2);
         assert_eq!(s[1].name, "vite");
+    }
+
+    #[test]
+    fn only_a_partial_utf8_character_in_an_unfinished_final_string_is_repaired() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ledger.jsonl");
+        let mut ledger = Ledger::open(&path).unwrap();
+        ledger.record(Kind::Port, "web", Event::intent()).unwrap();
+        drop(ledger);
+        let mut bytes = fs::read(&path).unwrap();
+        bytes.extend_from_slice(b"{\"name\":\"caf\xc3");
+        fs::write(&path, &bytes).unwrap();
+        assert_eq!(read(&path).unwrap().len(), 1);
+        let mut ledger = Ledger::open(&path).unwrap();
+        ledger.record(Kind::Port, "other", Event::intent()).unwrap();
+        drop(ledger);
+        assert_eq!(read(&path).unwrap().len(), 2);
+        for bad in [
+            b"{\"name\":\"caf\xc3\n".as_slice(),
+            b"{\"name\":\"caf\xff",
+            b"{}\xc3",
+            b"{\"name\":\xc3",
+            b"{\"name\":\"\xc3!\"}",
+        ] {
+            fs::write(&path, bad).unwrap();
+            assert!(read(&path).is_err(), "{bad:?}");
+        }
     }
 
     #[test]

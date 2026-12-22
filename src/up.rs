@@ -176,6 +176,8 @@ pub(crate) fn up(
         launcher.preflight().context("cannot run services")?;
     }
 
+    let _reservation = crate::admission::reserve(store, &id, &wt.root, config)?;
+
     if let Some(old) = store.meta(&id)?.and_then(|meta| meta.mark) {
         old.remove()?;
     }

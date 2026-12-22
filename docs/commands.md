@@ -1,12 +1,13 @@
 # Commands
 
-`up`, `down`, `status`, `exec`, `logs`, `doctor` and `config` take a worktree path. Without one, the worktree around the current
+`up`, `usage`, `down`, `status`, `exec`, `logs`, `doctor` and `config` take a worktree path. Without one, the worktree around the current
 directory is meant. `status`, `down` and `logs` refuse a directory inside a worktree that has a pod, with code `1`.
 `gc` takes no path. `prune` requires an explicit directory or `--scan DIR`.
 
 | Command | What it does | Exit codes |
 |---|---|---|
-| `branchpod up [PATH] [--json]` | Creates what the config describes. A pod that is there already is brought up again, see [Up again](#up-again). | `0` the pod is up, `1` failed or refused |
+| `branchpod up [PATH] [--json]` | Creates what the config describes. A pod that is there already is brought up again, see [Up again](#up-again). | `0` the pod is up, `6` admission limit reached, `1` other failure or refusal |
+| `branchpod usage [PATH] [--json]` | Checks [headroom](#usage) for another pod. | `0` checked, even if full; `1` failed |
 | `branchpod status [PATH] [--json]` | Shows what is recorded for the pod and whether it still runs, see [Status](#status). Only looks. | `0` healthy, or there is no pod; `4` degraded; `5` busy; `1` failed, for example without a path outside a git worktree |
 | `branchpod down [PATH] [--json]` | Tears down everything recorded, in reverse order. | `0` nothing is left, or there is no pod (see below); `3` something is left: fix the cause and run it again; `1` could not run |
 | `branchpod gc [--json]` | Tears down pods with missing worktrees, collects orphaned services (Linux and macOS) and releases orphaned port registrations across all projects. See [Garbage collection](#garbage-collection). | `0` done, including busy skips; `3` leftovers; `1` check, teardown start or registry sweep failed (takes precedence) |
@@ -64,7 +65,8 @@ and readiness hook get a private lock marker but not `GIT_DIR`, `GIT_WORK_TREE`,
 Avoid secrets in arguments: other processes may see them.
 
 Run `up` first. `exec` never starts or repairs the pod. It refuses an unfinished pod, a different worktree
-at the same path or a changed configuration. It runs the optional [readiness hook](config.md#readiness)
+at the same path or a changed configuration. Changing [admission limits](config.md#admission-limits)
+alone does not block `exec`. It runs the optional [readiness hook](config.md#readiness)
 once before the program, even without services. Failure or timeout stops there. It does not check whether
 services are running or ready.
 
@@ -74,6 +76,40 @@ also come from the program itself. The pod stays locked until the program exits,
 exit. On Ctrl+C, `branchpod` keeps waiting if the foreground program continues to run.
 Do not call `up`, `down` or `exec` on the same pod from inside it: `branchpod` refuses the nested wait.
 Clearing the environment can defeat this check and leave both processes waiting.
+
+## Usage
+
+`branchpod usage` checks whether **one more** pod fits the [local limits](config.md#admission-limits)
+of the selected worktree. It reserves nothing: `up` checks again. All projects in the same
+[state directory](#state) count, including pods created before limits were set. Another user or
+`BRANCHPOD_HOME` with separate state has a separate count. A pod counts once while starting or
+while its ledger has any resource not recorded as destroyed, even just a file, command, failed
+creation or leftover from `down`. This is not a health check. `down` or `gc` frees the slot when
+nothing remains. No running pod is stopped and [up again](#up-again) needs no new slot.
+
+`usage --json` returns `schema: 1` and `usage`:
+
+```json
+{
+  "schema": 1,
+  "usage": {
+    "pods": { "feature-x-1a2b3c4d": "/work/feature-x" },
+    "max_pods": 1,
+    "available_memory": 3221225472,
+    "min_free_memory": null,
+    "can_up": false,
+    "reason": "max_pods"
+  }
+}
+```
+
+`pods` maps pod ids to paths; its size is the count. Memory is in bytes. Unset limits and the
+reason on success are `null`. When both limits prevent admission, `max_pods` takes precedence
+over `min_free_memory`. A refused `up --json` exits with `6` and adds `admission` to its error
+document: `limit` (the reason), `threshold`, `actual` (both counts or both bytes) and `pods` as above.
+If memory is below the threshold and the pod scan fails, `up` still exits with `6`: `admission.pods`
+is `null` and `admission.pods_error` explains why. Without a known refusal a failed count check
+exits with `1`; it never grants a slot.
 
 ## Doctor
 
@@ -199,7 +235,7 @@ started.
   `left as it is`.
 - Ports stay as they are and are not checked. Files stay as they are, and deleted ones are not brought back.
 
-It refuses with `the config has changed since pod ... was created` if that is so (other than in comments): the new
+It refuses with `the config has changed since pod ... was created` if that is so (other than in comments or admission limits): the new
 config takes effect after `down` and `up`, and `down` deletes edited copies and whatever the commands created.
 
 It refuses, with `already has resources recorded` and the reason, if an earlier `up` or `down` did not finish, if
@@ -258,7 +294,7 @@ may have printed secrets, and nothing is masked. The supervisor gets 3 seconds t
 
 ## JSON
 
-With `--json`, `up`, `down`, `gc`, `status`, `prune`, `doctor` and `config` print one document on stdout, at the end. Everything else is on
+With `--json`, `up`, `usage`, `down`, `gc`, `status`, `prune`, `doctor` and `config` print one document on stdout, at the end. Everything else is on
 stderr: errors and notices as without `--json`, and for `up`, `down` and `gc` also the text that is on stdout otherwise.
 `logs` and `exec` have no `--json`: stdout belongs to the service or program. Nor is there a document for a usage error (exit code
 `2`), or if `branchpod` is killed: then ask `status`.
@@ -342,7 +378,7 @@ The separate registry sweep adds `port_gc` only when it has results. Each item h
 
 ### Errors
 
-Except for failures listed in `pods`, `service_gc` or `port_gc` by `gc`, a command that could not do its work (exit code `1`) has an `error`, and no `outcome`:
+Except for failures listed in `pods`, `service_gc` or `port_gc` by `gc`, a command that could not do its work (exit code `1` or `6`) has an `error`, and no `outcome`:
 
 ```json
 {
@@ -378,6 +414,7 @@ what to do next:
 | `not_a_worktree` | Pass another path: this one is not in a git worktree, not the root of one where that is needed, holds a variable that was not expanded, or is the main checkout, where `up` has no use for file rules. |
 | `no_config` | Nothing: the project does not use `branchpod`. |
 | `config_invalid` | Correct the configuration. The message names the file. |
+| `limit_reached` | No new pod was created. Free capacity or take an unused pod down after checking what would be deleted. See [Usage](#usage). |
 | `down_first` | `up` refused, and created and destroyed nothing. Run `down`, then `up`. `down` deletes edited copies: look at them first. If the supervisor of the pod hangs, `down` waits for it. |
 | `incomplete` | `up` stopped midway. Fix the cause, then run `down`, then `up`. If `down` says that it cannot finish the pod, see [`left`](#json). |
 | `failed` | Anything else: read the message. Nothing has to be taken down first. If the supervisor of the pod hangs, `hint` names the process to end before `up` is run again. If [access to it was denied](#access-denied), run the same command outside of the sandbox. |

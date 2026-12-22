@@ -47,7 +47,7 @@ there already. Exit codes 4 and 5 are answers, not failures: the JSON is on stdo
   also when the pod is `healthy`.
 - **Linked files and directories** (`data.type` is `link`) are those of the main checkout: installing packages into
   one changes it for every worktree.
-- **A changed config** takes `down`, then `up`: read [Before `down`](#before-down). `branchpod.local.toml` counts only
+- **A changed config** (except `max_pods` and `min_free_memory`) takes `down`, then `up`: read [Before `down`](#before-down). `branchpod.local.toml` counts only
   in the main checkout (`pod.main_checkout`) and applies to all worktrees: ask before you edit it.
 
 ## When something fails
@@ -59,6 +59,7 @@ Act on `error.code`, `outcome` and the hint, not on the wording of messages.
 | `no_config` | Nothing: the project does not use `branchpod`. |
 | `not_a_worktree` | Pass the root of a linked worktree. |
 | `config_invalid` | Correct the file that the message names; ask first if it is `branchpod.local.toml`. |
+| `limit_reached` | No pod was created. Check `branchpod usage --json` and ask before taking any other pod down. |
 | `down_first` | Nothing was changed. Read [Before `down`](#before-down), then `down` and `up`. |
 | `incomplete` | Fix the cause, in the config or the main checkout, not in a copy. Then `down`, without asking, and `up`. |
 | `failed`, or any other | Read the message and follow `error.hint`. |
