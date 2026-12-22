@@ -17,7 +17,7 @@ For Windows, macOS and Linux.
 elsewhere). Either way it needs `git` 2.31 or newer on `PATH` at run time.
 
 ```
-cargo install --locked --git https://github.com/nikfine/branchpod --tag v0.3.0
+cargo install --locked --git https://github.com/nikfine/branchpod --tag v0.4.0
 ```
 
 ## Usage
