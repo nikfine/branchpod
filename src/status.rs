@@ -8,6 +8,8 @@
 //! also why what looks broken is looked at again: the `bp down` that took it apart may have ended in
 //! between.
 
+pub(crate) mod list;
+
 use std::fmt::Write;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -174,11 +176,11 @@ pub(crate) fn look(
     read: impl Fn() -> Result<Option<Recorded>>,
     at_work: impl Fn(bool) -> Option<String>,
 ) -> Result<Option<Report>> {
-    look_with(pod_dir, read, at_work, observe)
+    look_with(Some(pod_dir), read, at_work, observe)
 }
 
 fn look_with(
-    pod_dir: &Path,
+    log_dir: Option<&Path>,
     read: impl Fn() -> Result<Option<Recorded>>,
     at_work: impl Fn(bool) -> Option<String>,
     observe: impl Fn(Option<&supervisor::Record>) -> Supervisor,
@@ -202,7 +204,9 @@ fn look_with(
                 continue;
             }
         }
-        add_logs(&mut views, pod_dir);
+        if let Some(dir) = log_dir {
+            add_logs(&mut views, dir);
+        }
         let pod = recorded.meta;
         let hang = hang(&supervisor, record.and_then(|r| r.process));
         let (state, hint) = match work {
@@ -810,7 +814,7 @@ mod tests {
         let reads = RefCell::new(reads.into_iter());
         let dir = tempfile::tempdir().unwrap();
         look_with(
-            dir.path(),
+            Some(dir.path()),
             || {
                 let read = reads.borrow_mut().next().expect("one read too many");
                 Ok(read.map(recorded))
@@ -866,6 +870,35 @@ mod tests {
         assert_eq!(report.unwrap().health.state, Health::Degraded);
     }
 
+    #[test]
+    fn listing_never_pairs_pre_down_metadata_with_a_torn_down_ledger() {
+        use std::cell::Cell;
+
+        for removed in [false, true] {
+            let down = Cell::new(false);
+            let read = || {
+                list::read_consistent(
+                    || match (down.get(), removed) {
+                        (false, _) => Ok(Some(meta(None))),
+                        (true, false) => Ok(Some(meta(Some(Unfinished::Down)))),
+                        (true, true) => Ok(None),
+                    },
+                    || {
+                        // Down has destroyed the last resource and either crashed or finished.
+                        down.set(true);
+                        Ok(vec![port(Status::Destroyed)])
+                    },
+                )
+            };
+            let report = look_with(None, read, |_| None, |_| Supervisor::Gone).unwrap();
+            if removed {
+                assert!(report.is_none());
+            } else {
+                assert_eq!(report.unwrap().health.state, Health::Degraded);
+            }
+        }
+    }
+
     /// Whatever is left looks fine: `up` rejected the next resource before recording it, or `down`
     /// had only come to the first one.
     #[test]
@@ -889,7 +922,7 @@ mod tests {
                     work.map(str::to_owned)
                 };
                 look_with(
-                    dir.path(),
+                    Some(dir.path()),
                     || Ok(Some(read())),
                     at_work,
                     |_| Supervisor::Gone,
@@ -909,7 +942,7 @@ mod tests {
             let read = || first.take().unwrap_or(recorded(vec![port(Status::Live)]));
             let at_work = |_| None;
             let health = look_with(
-                dir.path(),
+                Some(dir.path()),
                 || Ok(Some(read())),
                 at_work,
                 |_| Supervisor::Gone,

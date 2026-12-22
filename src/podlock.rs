@@ -207,9 +207,19 @@ impl Store {
     /// leaves no trace: a held lock is not touched, and a free one is taken for a moment only,
     /// without becoming its recorded holder. When it cannot tell, the lock counts as held.
     pub(crate) fn is_pod_locked(&self, id: &str) -> bool {
-        match read_lock_file(&self.lock_path(id)) {
-            Ok(file) => file.try_lock_shared().is_err(),
-            Err(e) => e.kind() != ErrorKind::NotFound,
+        self.probe_lock(id).unwrap_or(true)
+    }
+
+    pub(crate) fn probe_lock(&self, id: &str) -> io::Result<bool> {
+        let file = match read_lock_file(&self.lock_path(id)) {
+            Ok(file) => file,
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(false),
+            Err(e) => return Err(e),
+        };
+        match file.try_lock_shared() {
+            Ok(()) => Ok(false),
+            Err(TryLockError::WouldBlock) => Ok(true),
+            Err(TryLockError::Error(e)) => Err(e),
         }
     }
 

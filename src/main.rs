@@ -85,6 +85,14 @@ enum Cmd {
         #[arg(last = true, required = true, num_args = 1.., value_name = "PROGRAM")]
         argv: Vec<String>,
     },
+    /// List recorded pods and their health across all projects in this home.
+    ///
+    /// Exits with 0 even for an empty list or unknown pods, 1 if the scan fails.
+    Ls {
+        /// Print JSON instead of text.
+        #[arg(long)]
+        json: bool,
+    },
     /// Show the pod of a worktree, its resources and what its services are doing now.
     ///
     /// Only looks. For a service that is not running it shows the end of its log, which may hold
@@ -177,6 +185,7 @@ fn main() -> ExitCode {
         | Cmd::Doctor { json, .. }
         | Cmd::Up { json, .. }
         | Cmd::Usage { json, .. }
+        | Cmd::Ls { json }
         | Cmd::Status { json, .. }
         | Cmd::Prune { json, .. }
         | Cmd::Down { json, .. }
@@ -200,6 +209,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
         Cmd::Config { path, json } => cli::config(path.as_deref(), json),
         Cmd::Usage { path, json } => cli::usage(path.as_deref(), json),
         Cmd::Up { path, json } => cli::up(path.as_deref(), json),
+        Cmd::Ls { json } => cli::ls(json),
         Cmd::Status { path, json } => cli::status(path.as_deref(), json),
         Cmd::Down { path, json } => cli::down(path.as_deref(), json),
         Cmd::Gc { json } => cli::gc(json),

@@ -7,6 +7,7 @@ directory is meant. `status`, `down` and `logs` refuse a directory inside a work
 | Command | What it does | Exit codes |
 |---|---|---|
 | `branchpod up [PATH] [--json]` | Creates what the config describes. A pod that is there already is brought up again, see [Up again](#up-again). | `0` the pod is up, `6` admission limit reached, `1` other failure or refusal |
+| `branchpod ls [--json]` | Lists [recorded pods](#ls) across all projects in this home. | `0` listed, even if empty or some states are unknown; `1` scan failed |
 | `branchpod usage [PATH] [--json]` | Checks [headroom](#usage) for another pod. | `0` checked, even if full; `1` failed |
 | `branchpod status [PATH] [--json]` | Shows what is recorded for the pod and whether it still runs, see [Status](#status). Only looks. | `0` healthy, or there is no pod; `4` degraded; `5` busy; `1` failed, for example without a path outside a git worktree |
 | `branchpod down [PATH] [--json]` | Tears down everything recorded, in reverse order. | `0` nothing is left, or there is no pod (see below); `3` something is left: fix the cause and run it again; `1` could not run |
@@ -77,6 +78,48 @@ exit. On Ctrl+C, `branchpod` keeps waiting if the foreground program continues t
 Do not call `up`, `down` or `exec` on the same pod from inside it: `branchpod` refuses the nested wait.
 Clearing the environment can defeat this check and leave both processes waiting.
 
+## Ls
+
+Run `branchpod ls` from any directory, even outside Git. It lists recorded pods in the current
+[branchpod home](#state) by id, one row per pod. A dash means no known ports or path.
+The last line gives the total (`0 pods` for an empty list, `1 pod` for one) and nonzero counts
+in this order: `healthy`, `degraded`, `busy`, `orphaned`, `unknown`.
+
+```text
+POD                 STATE      PORTS               WORKTREE
+feature-x-1a2b3c4d  degraded   api=8003,web=5176   /work/feature-x
+fix-01234567        busy       -                   /work/fix
+2 pods: 1 degraded, 1 busy
+```
+
+`healthy`, `degraded` and `busy` mean the same as in [status](#status). A service that exited
+still counts as degraded after a reboot. `ls` does not wait for busy pod locks, run configured
+commands, read service logs, probe containers or check whether ports are listening. Use
+`branchpod status PATH` for details about one pod.
+
+`orphaned` means the recorded worktree root is missing under an accessible, unchanged parent,
+not just that `.git` is gone. An inaccessible path or missing parent gives `unknown`, as does
+an unreadable record. One such pod does not hide the rest. The list is a snapshot per pod, not
+an atomic snapshot of all projects. Listing succeeds (exit `0`) even with `unknown` rows;
+a failure to scan the home exits with `1`. A usage error exits with `2`.
+
+`branchpod ls --json` returns `{"schema":1,"pods":[]}` for an empty home. For example:
+
+```json
+{
+  "schema": 1,
+  "pods": [
+    {"id":"feature-x-1a2b3c4d","worktree":"/work/feature-x","state":"degraded","ports":{"api":8003,"web":5176}},
+    {"id":"fix-01234567","worktree":null,"state":"unknown","ports":{},"error":{"code":"metadata"}}
+  ]
+}
+```
+
+`id` is the stable pod directory name. `worktree` is the recorded absolute path or `null` if
+unknown. `ports` maps known live port names to numbers, empty while busy. Only `unknown` rows
+have `error.code`: `metadata` (missing or invalid pod metadata), `lock` (cannot inspect the lock),
+`record` (cannot read pod state or a port assignment) or `worktree` (cannot verify the root).
+
 ## Usage
 
 `branchpod usage` checks whether **one more** pod fits the [local limits](config.md#admission-limits)
@@ -86,6 +129,9 @@ of the selected worktree. It reserves nothing: `up` checks again. All projects i
 while its ledger has any resource not recorded as destroyed, even just a file, command, failed
 creation or leftover from `down`. This is not a health check. `down` or `gc` frees the slot when
 nothing remains. No running pod is stopped and [up again](#up-again) needs no new slot.
+
+Text shows totals, limits and whether another pod fits, with the reason if not. For individual pods
+use [ls](#ls): a recorded pod with no remaining resources may still be listed without taking a slot.
 
 `usage --json` returns `schema: 1` and `usage`:
 
@@ -294,7 +340,7 @@ may have printed secrets, and nothing is masked. The supervisor gets 3 seconds t
 
 ## JSON
 
-With `--json`, `up`, `usage`, `down`, `gc`, `status`, `prune`, `doctor` and `config` print one document on stdout, at the end. Everything else is on
+With `--json`, `up`, `ls`, `usage`, `down`, `gc`, `status`, `prune`, `doctor` and `config` print one document on stdout, at the end. Everything else is on
 stderr: errors and notices as without `--json`, and for `up`, `down` and `gc` also the text that is on stdout otherwise.
 `logs` and `exec` have no `--json`: stdout belongs to the service or program. Nor is there a document for a usage error (exit code
 `2`), or if `branchpod` is killed: then ask `status`.

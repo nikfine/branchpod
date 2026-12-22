@@ -120,6 +120,19 @@ impl Pod {
             .unwrap()
     }
 
+    fn check_listing(&self, status: &Value) {
+        let out = self.bp(&["ls".as_ref(), "--json".as_ref()]);
+        assert!(out.status.success(), "{}", text(&out.stderr));
+        let doc: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(
+            doc,
+            json!({"schema": 1, "pods": [{
+                "id": status["pod"]["id"], "worktree": self.worktree,
+                "state": status["health"]["state"], "ports": {}
+            }]})
+        );
+    }
+
     /// Exit code and text.
     fn text(&self) -> (i32, String) {
         let out = self.bp(&["status".as_ref(), self.worktree.as_os_str()]);
@@ -233,6 +246,7 @@ fn a_pod_whose_services_run_is_healthy() {
     let (code, status) = pod.json();
     assert_eq!(code, HEALTHY, "{status:#}");
     assert_eq!(status["schema"], 1);
+    pod.check_listing(&status);
     assert_eq!(
         status["health"],
         json!({ "state": "healthy", "problems": [] })
@@ -275,6 +289,7 @@ fn a_service_that_exited_degrades_the_pod() {
     assert_eq!(runtime["exit"], json!({ "code": 3 }));
     assert!(runtime["exited_at_ms"].as_u64().unwrap() > 1_700_000_000_000);
     assert_eq!(runtime["log"]["tail"], json!(["last words"]));
+    pod.check_listing(&status);
     assert_eq!(runtime["log"]["truncated"], false);
     assert!(PathBuf::from(runtime["log"]["path"].as_str().unwrap()).is_file());
     let health = &status["health"];
@@ -359,6 +374,7 @@ fn a_pod_that_is_worked_on_is_busy() {
     let (code, status) = pod.json();
     assert_eq!(code, BUSY);
     assert_eq!(status["health"]["state"], "busy");
+    pod.check_listing(&status);
     let hint = status["health"]["hint"].as_str().unwrap();
     assert!(hint.contains("branchpod down (pid 5"), "{hint}");
     let (code, out) = pod.text();

@@ -34,6 +34,7 @@ service = [{ name = "web", run = ["your-dev-server", "--port", "{{port.web}}"] }
 
 - `branchpod up ../feature` creates everything the config describes. Run it again after a reboot: it starts what does
   not run any more.
+- [`branchpod ls`](docs/commands.md#ls) lists pods, health and named ports across all your projects.
 - [`branchpod usage`](docs/commands.md#usage) shows whether another pod fits your pod count and memory limits.
 - `branchpod status ../feature` shows what is there, whether it still runs, and what to do if not.
 - `branchpod logs web ../feature` prints the output of a service.
