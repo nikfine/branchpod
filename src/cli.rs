@@ -53,6 +53,7 @@ pub fn config(path: Option<&OsStr>, json: bool) -> Result<ExitCode> {
 
 /// `bp ls`.
 pub fn ls(json: bool) -> Result<ExitCode> {
+    let _command = tracing::info_span!("ls").entered();
     let pods = status::list::scan(&pod::Store::open()?)?;
     if json {
         print_document(&json!({"schema": SCHEMA, "pods": pods}))?;
