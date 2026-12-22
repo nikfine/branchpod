@@ -552,3 +552,43 @@ fn root_inspection_errors_are_reported_only_after_taking_the_lock() {
 #[cfg(unix)]
 #[path = "gc/labels.rs"]
 mod labels;
+
+#[test]
+fn run_log_scopes_collected_errors_to_the_pod_or_the_whole_registry() {
+    let broken = "broken-12345678";
+    let owner = "owner-87654321";
+    for registry_error in [true, false] {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path();
+        fs::create_dir(home.join("pods")).unwrap();
+        fs::write(home.join("pods").join(broken), "not a directory").unwrap();
+        let registry = if registry_error {
+            "broken".to_owned()
+        } else {
+            // Fail the pod-specific sweep, after a successful registry snapshot.
+            fs::create_dir_all(home.join("locks").join(format!("{owner}.lock"))).unwrap();
+            json!({"v":1,"ports":{"20000":{"pod":owner,"name":"web"}}}).to_string()
+        };
+        fs::write(home.join("ports.json"), registry).unwrap();
+        let doc = bp(home, &["gc"], 1);
+        let log = fs::read_dir(home.join("runs"))
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .find(|p| p.extension().is_some_and(|ext| ext == "jsonl"))
+            .unwrap();
+        let errors: Vec<Value> = fs::read_to_string(log)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str::<Value>(line).unwrap())
+            .filter(|row| row.get("error").is_some())
+            .collect();
+        let scope = (!registry_error).then_some(owner);
+        assert_eq!(
+            errors,
+            [
+                json!({"pod":broken, "error":doc["pods"][0]["error"]["code"]}),
+                json!({"pod":scope, "error":doc["port_gc"][0]["error"]["code"]}),
+            ]
+        );
+    }
+}

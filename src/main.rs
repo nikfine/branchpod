@@ -183,7 +183,10 @@ fn main() -> ExitCode {
         | Cmd::Gc { json } => json,
         Cmd::Exec { .. } | Cmd::Logs { .. } | Cmd::Supervise { .. } => false,
     };
-    run(cli).unwrap_or_else(|e| cli::fail(&e, json))
+    if matches!(cli.command, Cmd::Supervise { .. }) {
+        return run(cli).unwrap_or_else(|e| cli::fail(&e, false));
+    }
+    cli::logged(|| run(cli).unwrap_or_else(|e| cli::fail(&e, json)))
 }
 
 fn run(cli: Cli) -> Result<ExitCode> {
@@ -191,7 +194,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
         Cmd::Exec { path, argv } => {
             // cli::exec has dropped the lock and removed the holder. ExitCode::from(u8)
             // would truncate a Windows process status.
-            std::process::exit(cli::exec(path.as_deref(), &argv)?)
+            cli::exit_exec(cli::exec(path.as_deref(), &argv)?)
         }
         Cmd::Doctor { path, json } => cli::doctor(path.as_deref(), json),
         Cmd::Config { path, json } => cli::config(path.as_deref(), json),

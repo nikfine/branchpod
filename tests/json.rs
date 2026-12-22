@@ -655,7 +655,12 @@ mode = "ignore"
             "normal/a b.log"
         ])
     );
-    assert!(!s.home().exists());
+    // Diagnostics only: doctor creates no pod or registry.
+    assert!(
+        fs::read_dir(s.home())
+            .unwrap()
+            .all(|e| e.unwrap().file_name() == "runs")
+    );
 }
 
 #[test]
@@ -884,9 +889,233 @@ fn exit_codes_are_the_same_with_and_without_json() {
 
     let (code, help, _) = s.run(&["--help".as_ref()]);
     assert_eq!(code, 0);
-    for code in 0..=5 {
+    for code in 0..=6 {
         assert!(help.contains(&format!("\n  {code}  ")), "{help}");
     }
+}
+
+#[test]
+fn run_log_links_both_ways_without_copying_child_output() {
+    let create = script("echo private-output", "echo private-output");
+    let fail = script(
+        "echo private-error 1>&2 & exit 3",
+        "echo private-error >&2; exit 3",
+    );
+    let s = Setup::new(Some(&format!(
+        "[[command]]\nname = 'a'\ncreate = {create}\n[[command]]\nname = 'b'\ncreate = {fail}\n"
+    )));
+    let (code, up, _) = s.json("up");
+    assert_eq!(code, 1);
+    let pod = up["pod"]["id"].as_str().unwrap();
+    let ledger = s.home().join("pods").join(pod).join("ledger.jsonl");
+    let entries: Vec<Value> = fs::read_to_string(&ledger)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    let id = entries[0]["run_id"].as_str().unwrap();
+    assert_eq!(entries.len(), 4);
+    assert!(entries.iter().all(|e| e["run_id"] == id));
+    let log = s.home().join("runs").join(format!("{id}.jsonl"));
+    let text = fs::read_to_string(&log).unwrap();
+    assert!(!text.contains("private-"), "{text}");
+    let lines: Vec<Value> = text
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(lines[0]["run_id"], id);
+    assert_eq!(lines[1]["argv"], json!(["up", "--json", s.path()]));
+    assert_eq!(lines[2]["pod"], pod);
+    for (line, entry) in lines[3..7].iter().zip(&entries) {
+        for field in ["kind", "name", "op", "ts_ms"] {
+            assert_eq!(line[field], entry[field]);
+        }
+        assert_eq!(line.as_object().unwrap().len(), 4);
+    }
+    assert_eq!(lines[7]["error"], "incomplete");
+    assert_eq!(lines[8]["exit"], 1);
+    assert!(lines[8]["elapsed_ms"].is_number());
+    let status = || s.run(&["status".as_ref(), s.worktree.as_os_str()]).1;
+    assert!(!s.json("status").1.to_string().contains(id));
+    assert!(status().contains(log.to_str().unwrap()));
+    // A parseable old ledger needs no migration, even when the new down appends to it.
+    let mut old = String::new();
+    for mut e in entries.clone() {
+        e.as_object_mut().unwrap().remove("run_id");
+        old.push_str(&format!("{e}\n"));
+    }
+    fs::write(ledger, old).unwrap();
+    assert_eq!(s.json("down").1["outcome"], "clean");
+    assert!(!status().contains("Last failed"));
+}
+
+#[test]
+fn a_queued_down_that_finds_no_pod_preserves_the_incident() {
+    let fail = script("exit 3", "exit 3");
+    let s = Setup::new(Some(&format!(
+        "[[command]]\nname = 'app'\ncreate = {fail}\n"
+    )));
+    let (code, up, _) = s.json("up");
+    assert_eq!(code, 1);
+    let pod = up["pod"]["id"].as_str().unwrap();
+    let status = || s.run(&["status".as_ref(), s.worktree.as_os_str()]).1;
+    let first = status();
+    let incident = first
+        .lines()
+        .find(|line| line.starts_with("Last failed"))
+        .unwrap();
+    // A queued down has not superseded this failure. Wait for its lock notice, not a timer.
+    use std::io::{BufRead, BufReader};
+    use std::process::Stdio;
+    let lock = fs::File::open(s.home().join("locks").join(format!("{pod}.lock"))).unwrap();
+    lock.lock().unwrap();
+    let mut down = s
+        .bp()
+        .args(["down", "--json"])
+        .arg(&s.worktree)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut notice = String::new();
+    BufReader::new(down.stderr.as_mut().unwrap())
+        .read_line(&mut notice)
+        .unwrap();
+    assert!(notice.contains("waiting"), "{notice}");
+    assert!(status().contains(incident));
+    // Model the previous holder failing to remove the directory after removing pod.json.
+    let dir = s.home().join("pods").join(pod);
+    fs::remove_file(dir.join("ledger.jsonl")).unwrap();
+    fs::remove_file(dir.join("pod.json")).unwrap();
+    drop(lock);
+    let output = down.wait_with_output().unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let doc: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(doc["outcome"], "no_pod");
+    assert!(status().contains(incident));
+}
+
+#[test]
+fn unavailable_log_does_not_change_command_or_json() {
+    let s = Setup::new(Some(""));
+    fs::create_dir(s.home()).unwrap();
+    fs::write(s.home().join("runs"), "not ours").unwrap();
+    assert_eq!(s.json("up").0, 0);
+    assert_eq!(s.json("down").0, 0);
+    assert_eq!(
+        fs::read_to_string(s.home().join("runs")).unwrap(),
+        "not ours"
+    );
+}
+
+#[test]
+fn parallel_invocations_have_separate_run_files() {
+    let s = Setup::new(None);
+    let children: Vec<_> = (0..6)
+        .map(|_| {
+            s.bp()
+                .args(["up", "--json"])
+                .arg(&s.worktree)
+                .env("SECRET", "private-value")
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped())
+                .spawn()
+                .unwrap()
+        })
+        .collect();
+    for child in children {
+        let output = child.wait_with_output().unwrap();
+        let doc: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(doc["error"]["code"], "no_config");
+    }
+    let mut count = 0;
+    for path in fs::read_dir(s.home().join("runs"))
+        .unwrap()
+        .map(|e| e.unwrap().path())
+    {
+        if path.extension() != Some(OsStr::new("jsonl")) {
+            continue;
+        }
+        count += 1;
+        let text = fs::read_to_string(&path).unwrap();
+        assert!(!text.contains("private-value"));
+        let rows: Vec<Value> = text
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(
+            rows[0]["run_id"],
+            path.file_stem().unwrap().to_str().unwrap()
+        );
+        assert_eq!(rows[3]["error"], "no_config");
+        assert_eq!(rows[4]["exit"], 1);
+    }
+    assert_eq!(count, 6);
+}
+
+#[test]
+fn status_does_not_advertise_a_run_it_rotates_away() {
+    let fail = script("exit 3", "exit 3");
+    let s = Setup::new(Some(&format!(
+        "[[command]]\nname = 'app'\ncreate = {fail}\n"
+    )));
+    assert_eq!(s.json("up").0, 1);
+    let status = || s.run(&["status".as_ref(), s.worktree.as_os_str()]).1;
+    let first = status();
+    let log = Path::new(
+        first
+            .lines()
+            .find_map(|line| line.strip_prefix("Last failed up/down: "))
+            .unwrap(),
+    );
+    let old = std::time::SystemTime::now() - std::time::Duration::from_secs(40 * 86400);
+    for path in [log, &s.home().join("runs/rotate.lock")] {
+        fs::OpenOptions::new()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_modified(old)
+            .unwrap();
+    }
+    let after = status();
+    assert!(!log.exists());
+    assert!(!after.contains("Last failed"), "{after}");
+}
+
+#[test]
+fn usage_and_refused_up_log_the_same_pod_without_a_ledger() {
+    let s = Setup::new(Some(PORT));
+    fs::write(
+        s.worktree.join("branchpod.local.toml"),
+        "min_free_memory='1000000000 GiB'",
+    )
+    .unwrap();
+    assert_eq!(s.json("usage").0, 0);
+    let (code, doc, _) = s.json("up");
+    assert_eq!(code, 6);
+    let mut commands = Vec::new();
+    for item in fs::read_dir(s.home().join("runs")).unwrap() {
+        let path = item.unwrap().path();
+        if path.extension() != Some(OsStr::new("jsonl")) {
+            continue;
+        }
+        let rows: Vec<Value> = fs::read_to_string(path)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(rows[2]["pod"], doc["pod"]["id"]);
+        let command = rows[1]["argv"][0].as_str().unwrap();
+        if command == "up" {
+            assert_eq!(rows[3]["error"], "limit_reached");
+            assert_eq!(rows[4]["exit"], 6);
+        } else {
+            assert_eq!(rows[3]["exit"], 0);
+        }
+        commands.push(command.to_owned());
+    }
+    commands.sort();
+    assert_eq!(commands, ["up", "usage"]);
 }
 
 #[test]

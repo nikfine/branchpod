@@ -13,6 +13,8 @@ use crate::ledger::{self, Kind, ResourceState, Status};
 use crate::logs::read;
 use crate::proc::{self, ProcId};
 use crate::report::{Failure, Pod, Resource, SCHEMA, Undone};
+use crate::runlog;
+pub use crate::runlog::{exit_exec, logged};
 use crate::{config, console, down, fsutil, gc, pod, services, status, supervisor, up, worktree};
 
 /// Exit code of `bp down` when resources are left behind. 1 means teardown could not run at all;
@@ -27,6 +29,7 @@ const EXIT_LIMIT: u8 = 6;
 
 /// Ends a command that failed with `error`.
 pub fn fail(error: &anyhow::Error, json: bool) -> ExitCode {
+    runlog::error(crate::report::Code::of(error));
     notice(format_args!("{error:#}"));
     if json {
         document(&json!({ "schema": SCHEMA, "error": Failure::new(error) }));
@@ -37,6 +40,7 @@ pub fn fail(error: &anyhow::Error, json: bool) -> ExitCode {
 /// `bp config`.
 pub fn config(path: Option<&OsStr>, json: bool) -> Result<ExitCode> {
     let wt = worktree::Worktree::resolve(path)?;
+    runlog::pod(&pod::pod_id(&wt.root));
     let config = config::Config::load(&wt.root, wt.main_checkout.as_deref())?;
     if json {
         print_document(&json!({ "schema": SCHEMA, "config": config }))?;
@@ -49,6 +53,7 @@ pub fn config(path: Option<&OsStr>, json: bool) -> Result<ExitCode> {
 /// `bp usage`.
 pub fn usage(path: Option<&OsStr>, json: bool) -> Result<ExitCode> {
     let wt = worktree::Worktree::resolve(path)?;
+    runlog::pod(&pod::pod_id(&wt.root));
     let config = config::Config::load(&wt.root, wt.main_checkout.as_deref())?;
     let usage = crate::admission::usage(&pod::Store::open()?, &config)?;
     if json {
@@ -80,6 +85,7 @@ pub fn usage(path: Option<&OsStr>, json: bool) -> Result<ExitCode> {
 pub fn doctor(path: Option<&OsStr>, json: bool) -> Result<ExitCode> {
     const EMPTY: &str = "No uncovered ignored paths.";
     let wt = worktree::Worktree::resolve_with_git(path, worktree::git())?;
+    runlog::pod(&pod::pod_id(&wt.root));
     let config = config::Config::load(&wt.root, wt.main_checkout.as_deref())?;
     let Some(main) = wt.main_checkout.as_deref() else {
         bail!("doctor needs a main checkout with a .git directory");
@@ -112,6 +118,7 @@ pub fn up(path: Option<&OsStr>, json: bool) -> Result<ExitCode> {
     let id = pod::pod_id(&wt.root);
     // First of all: whatever fails from here on, the caller sees for which worktree.
     say(json, format_args!("pod {id} ({})", wt.root.display()));
+    runlog::pod(&id);
     let result = bring_up(&wt, json);
 
     let pod = Pod {
@@ -146,6 +153,7 @@ pub fn up(path: Option<&OsStr>, json: bool) -> Result<ExitCode> {
         Err(e) => {
             let refused = e.downcast_ref::<crate::admission::Refused>();
             let failure = Failure::of_up(&e, &wt.root);
+            runlog::error(failure.code);
             notice(format_args!("{e:#}"));
             for line in failure.hint.iter().flat_map(|hint| hint.lines()) {
                 notice(format_args!("{line}"));
@@ -271,6 +279,7 @@ pub fn prune(
 pub fn status(path: Option<&OsStr>, json: bool) -> Result<ExitCode> {
     let store = pod::Store::open()?;
     let (target, meta) = find_pod(&store, path)?;
+    runlog::pod(&pod::pod_id(&target));
     let report = match meta {
         Some(meta) => status::look(
             &store.pod_dir(&meta.id),
@@ -287,6 +296,7 @@ pub fn status(path: Option<&OsStr>, json: bool) -> Result<ExitCode> {
             }))?;
         } else {
             print_out(&format!("no pod for {path}"))?;
+            print_incident(&pod::pod_id(&target))?;
         }
         return Ok(ExitCode::SUCCESS);
     };
@@ -304,12 +314,20 @@ pub fn status(path: Option<&OsStr>, json: bool) -> Result<ExitCode> {
         }))?;
     } else {
         print_out(report.text(ledger::now_ms()).trim_end())?;
+        print_incident(&report.pod.id)?;
     }
     Ok(match report.health.state {
         status::Health::Healthy => ExitCode::SUCCESS,
         status::Health::Degraded => ExitCode::from(EXIT_DEGRADED),
         status::Health::Busy => ExitCode::from(EXIT_BUSY),
     })
+}
+
+fn print_incident(id: &str) -> io::Result<()> {
+    if let Some(path) = runlog::incident(id) {
+        print_out(&format!("Last failed up/down: {}", path.display()))?;
+    }
+    Ok(())
 }
 
 /// Prints `text` and a newline. Whoever does not want to read all of it (`| head`) need not.
@@ -377,6 +395,7 @@ pub fn exec(path: Option<&OsStr>, argv: &[String]) -> Result<i32> {
     let store = pod::Store::open()?;
     let wt = exec_worktree(&store, path)?;
     let id = pod::pod_id(&wt.root);
+    runlog::pod(&id);
     let lock = store.lock_pod(&id, "exec", |holder| match holder {
         Some(h) => notice(format_args!("pod {id} is busy: waiting for {h}")),
         None => notice(format_args!("pod {id} is busy: waiting")),
@@ -436,6 +455,7 @@ pub fn exec(path: Option<&OsStr>, argv: &[String]) -> Result<i32> {
 pub fn down(path: Option<&OsStr>, json: bool) -> Result<ExitCode> {
     let store = pod::Store::open()?;
     let (target, meta) = find_pod(&store, path)?;
+    runlog::pod(&pod::pod_id(&target));
     let Some(meta) = meta else {
         return Ok(no_pod_to_tear_down(&target, json));
     };
@@ -443,14 +463,19 @@ pub fn down(path: Option<&OsStr>, json: bool) -> Result<ExitCode> {
         Some(h) => notice(format_args!("pod {} is busy: waiting for {h}", meta.id)),
         None => notice(format_args!("pod {} is busy: waiting", meta.id)),
     })?;
-    // Whoever held the lock may have torn the pod down already.
-    let Some(meta) = store.find_by_worktree(&meta.worktree)? else {
+    // A previous holder may have removed pod.json but failed to remove the directory.
+    // Finding no pod is not a successful teardown and must not clear that incident.
+    let Some(meta) = store
+        .find_by_worktree(&meta.worktree)
+        .inspect_err(|_| runlog::outcome(&meta.id, true))?
+    else {
         return Ok(no_pod_to_tear_down(&target, json));
     };
-
     let worktree = meta.worktree.display();
     say(json, format_args!("pod {} ({worktree})", meta.id));
-    let report = down::teardown(&store, &meta)?;
+    let result = down::teardown(&store, &meta);
+    runlog::outcome(&meta.id, !result.as_ref().is_ok_and(down::Report::is_clean));
+    let report = result?;
     let mut out = teardown_result(&meta, &report, json, false);
     if json {
         out["schema"] = json!(SCHEMA);
@@ -474,6 +499,7 @@ pub fn gc(json: bool) -> Result<ExitCode> {
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     let mut service_gc = service_gc;
     for id in gc::ids(&store)? {
+        runlog::pod(&id);
         let result = match gc::collect(&store, &id, |meta| {
             say(json, format_args!("pod {id} ({})", meta.worktree.display()));
         }) {
@@ -488,13 +514,16 @@ pub fn gc(json: bool) -> Result<ExitCode> {
                     Ok(gc::ServiceSweep::Left(e)) => {
                         left = true;
                         notice(format_args!("services of {id}: {e:#}"));
-                        service_gc.push(json!({"id":id,"outcome":"left","error":Failure::new(&e)}));
+                        service_gc.push(
+                            json!({"id":id,"outcome":"left","error":gc_failure(Some(&id), &e)}),
+                        );
                     }
                     Err(e) => {
                         failed = true;
                         notice(format_args!("services of {id}: {e:#}"));
-                        service_gc
-                            .push(json!({"id":id,"outcome":"failed","error":Failure::new(&e)}));
+                        service_gc.push(
+                            json!({"id":id,"outcome":"failed","error":gc_failure(Some(&id), &e)}),
+                        );
                     }
                     Ok(gc::ServiceSweep::Checked(results)) => {
                         for (name, result) in results {
@@ -511,7 +540,7 @@ pub fn gc(json: bool) -> Result<ExitCode> {
                                         }
                                     };
                                     notice(format_args!("service {name} of {id}: {e:#}"));
-                                    json!({"id":id,"name":name,"outcome":outcome,"error":Failure::new(&e)})
+                                    json!({"id":id,"name":name,"outcome":outcome,"error":gc_failure(Some(&id), &e)})
                                 }
                                 Ok(()) => {
                                     say(json, format_args!("service {name} of {id}: destroyed"));
@@ -538,7 +567,7 @@ pub fn gc(json: bool) -> Result<ExitCode> {
             Err(e) => {
                 failed = true;
                 notice(format_args!("pod {id}: {e:#}"));
-                json!({"id": id, "outcome": "failed", "error": Failure::new(&e)})
+                json!({"id": id, "outcome": "failed", "error": gc_failure(Some(&id), &e)})
             }
         };
         pods.push(result);
@@ -548,7 +577,7 @@ pub fn gc(json: bool) -> Result<ExitCode> {
         Err(e) => {
             failed = true;
             notice(format_args!("port registry: {e:#}"));
-            port_gc.push(json!({"outcome":"failed", "error":Failure::new(&e)}));
+            port_gc.push(json!({"outcome":"failed", "error":gc_failure(None, &e)}));
         }
         Ok(snapshot) => {
             let ids: std::collections::BTreeSet<_> =
@@ -567,7 +596,7 @@ pub fn gc(json: bool) -> Result<ExitCode> {
                     Err(e) => {
                         failed = true;
                         notice(format_args!("ports of {id}: {e:#}"));
-                        json!({"id":id, "outcome":"failed", "error":Failure::new(&e)})
+                        json!({"id":id, "outcome":"failed", "error":gc_failure(Some(id), &e)})
                     }
                 });
             }
@@ -592,6 +621,13 @@ pub fn gc(json: bool) -> Result<ExitCode> {
     } else {
         ExitCode::SUCCESS
     })
+}
+
+// Unlike a command-level error, each failure collected by gc has its own scope.
+fn gc_failure(pod: Option<&str>, error: &anyhow::Error) -> Failure {
+    let failure = Failure::new(error);
+    runlog::gc_error(pod, failure.code);
+    failure
 }
 
 fn teardown_result(
@@ -713,6 +749,7 @@ fn print_logs(
 ) -> Result<()> {
     let store = pod::Store::open()?;
     let (target, meta) = find_pod(&store, path)?;
+    runlog::pod(&pod::pod_id(&target));
     let Some(meta) = meta else {
         bail!("no pod for {}", target.display());
     };

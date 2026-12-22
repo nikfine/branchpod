@@ -143,14 +143,17 @@ fn round_trip(s: &Setup, home: &OsStr) {
     let (code, out) = s.bp(home, &["down"]);
     assert_eq!(code, 0, "{out}");
     assert!(out.contains("clean"), "{out}");
-    // Lock files and ledgers are kept on purpose; no pod is left and no second home inside the home.
+    // No pod is left and no second home inside the home. A linked home skips diagnostics.
     assert_eq!(names(&s.cwd), [HOME]);
-    assert_eq!(
-        names(&s.cwd.join(HOME)),
-        ["admission.lock", "history", "locks", "pods", "reservations"]
-    );
-    let (ledgers, others): (Vec<String>, Vec<String>) = files(&s.cwd.join(HOME))
+    let root = s.cwd.join(HOME);
+    let mut expected = vec!["admission.lock", "history", "locks", "pods", "reservations"];
+    if !root.is_symlink() {
+        expected.push("runs");
+    }
+    assert_eq!(names(&root), expected);
+    let (ledgers, others): (Vec<String>, Vec<String>) = files(&root)
         .into_iter()
+        .filter(|f| !f.starts_with("runs/"))
         .partition(|f| f.starts_with(&format!("history/{pod}-")));
     assert!(!ledgers.is_empty());
     assert_eq!(
@@ -161,7 +164,7 @@ fn round_trip(s: &Setup, home: &OsStr) {
 }
 
 #[test]
-fn only_locks_and_ledgers_are_left_after_down() {
+fn only_locks_ledgers_and_diagnostics_are_left_after_down() {
     let s = Setup::new();
     round_trip(&s, HOME.as_ref());
 }
