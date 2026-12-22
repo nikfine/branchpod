@@ -1,7 +1,8 @@
 # Agent skill
 
 [`branchpod/SKILL.md`](branchpod/SKILL.md) teaches a coding agent to use `branchpod` in your project. It needs
-`branchpod` 0.3.0 or newer.
+`branchpod` 0.4.0 or newer on `PATH`. The agent learns when to inspect a pod, resume it without teardown,
+run a foreground command and ask before deleting data.
 
 ## Install
 
@@ -23,7 +24,11 @@ agent reads:
 ```markdown
 ## Worktree environment
 
-This project uses `branchpod` for ports, copied files, containers and dev servers of a git worktree. Read
-`.agents/skills/branchpod/SKILL.md` and follow it before you need a port, URL, dev server or its logs, and before you
-create, move or remove a worktree. Never run `branchpod down` without having read it.
+This project uses `branchpod` 0.4.0 or newer. Read `.agents/skills/branchpod/SKILL.md` before using or changing
+a worktree environment, diagnosing a hook, or creating, moving or removing a worktree.
+
+Start with `branchpod status --json` for this worktree. Use `branchpod ls --json` to find pods across projects
+and `branchpod usage --json` to check capacity for another pod. Do not assume a running service is ready.
+Keep secrets out of arguments and redact logs before sharing. Check for data loss before `down`; never run
+`gc` or `prune --yes` without explicit approval.
 ```

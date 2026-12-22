@@ -1,120 +1,122 @@
 ---
 name: branchpod
-description: Use the environment that `branchpod` gives a git worktree - its ports, copied files, containers and dev servers. Use when the project has a branchpod.toml or branchpod.local.toml and you need a port or URL, a dev server or its logs, when a service has died, when that config has changed, or before you create, move or remove a git worktree.
-compatibility: Needs a shell and branchpod 0.3.0 or newer on PATH.
+description: Use branchpod for git worktree environments when a project has branchpod.toml or branchpod.local.toml. Use to find pods, ports and URLs, run foreground commands, diagnose missing files, services, hooks or limits, apply config changes, and before creating, moving, removing or cleaning up worktrees.
+compatibility: Needs a shell and branchpod 0.4.0 or newer on PATH.
 ---
 
 # branchpod
 
-`branchpod up` creates what the config describes for one worktree: ports, files copied from the main checkout,
-commands (often containers) and services (dev servers). All of it together is the *pod* of the worktree.
-`branchpod down` removes it.
-
-- **Time:** `up` and `down` can take minutes. Give them a long timeout or run them in the background, and never kill
-  them: that can leave a pod which `down` cannot finish.
-- **Sandbox:** run `up` and `down` outside of yours, as services live on. If `status` or an `error` says that access
-  is denied, suspect the sandbox, not the pod: repeat it outside or ask the user, and do not run `down`. Do not set
-  `BRANCHPOD_HOME`: the pod would not be found.
+A *pod* is one worktree's ports, files, commands (often containers) and services (dev servers).
+An IDE hook may already have run `branchpod up`. Keep the same user and `BRANCHPOD_HOME` as the hook.
+Allow minutes for `up` and `down`; do not kill them. An interruption can leave resources that cannot be undone.
 
 ## Look first
 
-To find pods across projects from anywhere, use `branchpod ls --json`. Read `pods[]` by `id`,
-`worktree`, `ports` (by name) and `state`. Exit `0` means the list was read, not that every pod is healthy.
-Wait for `busy`. For `degraded`, inspect `branchpod status --json PATH` before acting. `orphaned`
-means the worktree directory is gone; `unknown` means inspection failed (see `error.code`). Neither
-is permission to clean up. `ls` does not check containers. Use `usage --json` for limits instead.
+- **This worktree:** run `branchpod status --json` here, or pass its root as a path. Read stdout even on exits
+  4 and 5. Exit 0 can also mean no pod. Check `pod.worktree` before acting.
+- **Across projects:** `branchpod ls --json` works anywhere. Find `pods[]` by `worktree` or `id`; `ports` maps
+  names to numbers. Exit 0 means listed, not healthy. `orphaned` means the root is missing, `unknown` means
+  inspection failed (see `error.code`). Neither authorizes cleanup. Use `status` for details.
+- **Capacity for one more pod:** `branchpod usage --json` uses this project's limits but counts across this
+  branchpod home, including unfinished resources. Read `usage.can_up` and `usage.reason` even on exit 0.
+  This is not a reservation or a health check. Resuming an existing pod needs no new slot.
 
-```
-branchpod status --json
-```
-
-Run it in the worktree you work in. It changes nothing. An IDE often runs `up` in a worktree hook, so the pod may be
-there already. Exit codes 4 and 5 are answers, not failures: the JSON is on stdout all the same.
-
-| `health.state` | Do |
+| `status` result | Next step |
 |---|---|
-| `healthy` | Use it. |
-| `degraded` | See `health.problems`. For a service, read its log and fix the cause first. Then follow `health.hint`; if that names `down`, read [Before `down`](#before-down). |
-| `busy` | `up` or `down` is at work. Wait and look again. If it lasts for minutes, follow `health.hint`. |
-| no pod (`pod` is `null`) | In a linked worktree, run `branchpod up --json` if you need the environment. In the main checkout, ask first. |
+| `pod` is `null` | In a linked worktree, run `branchpod up --json` if needed. Ask first in the main checkout. |
+| `health.state` is `healthy` | Use the pod. Verify the actual endpoint or container separately. |
+| `degraded` (4) | Read `health.problems`, service logs and `health.hint`. Fix the cause before recovery. |
+| `busy` (5) | Wait and check again. `up`, `down`, `exec` or `gc` may hold the lock. Do not tear down. |
 
-## Use it
+Access denied to the supervisor does not mean it died. A sandbox or different user can hide it. Ask for the
+appropriate access and repeat `status` in the original context; do not run `down` for this.
 
-- **Ports:** `data.port` of the entries in `resources` with `kind` `port`. Never take them from the config or another
-  worktree. A local server is usually at `http://localhost:<port>`.
-- **Logs:** `branchpod logs <service>` prints the last 200 lines. Do not use `-f`: it ends only with the service.
-- **Dev servers:** never start one by hand if it is a service of the pod. `running` does not mean ready: request the
-  URL or read the log.
-- **Starting a service that died:** `branchpod up --json` starts what does not run and leaves the rest alone. Look at
-  the status again afterwards, as a service may exit right after its start.
-- **Restarting one that runs:** end its process, `data.process.pid` of the `service` in a fresh `status --json`, then
-  `up`.
-- **Containers:** `status` does not check them. `up` starts a stopped one if its command has `start` in the config,
-  also when the pod is `healthy`.
-- **Linked files and directories** (`data.type` is `link`) are those of the main checkout: installing packages into
-  one changes it for every worktree.
-- **A changed config** (except `max_pods` and `min_free_memory`) takes `down`, then `up`: read [Before `down`](#before-down). `branchpod.local.toml` counts only
-  in the main checkout (`pod.main_checkout`) and applies to all worktrees: ask before you edit it.
+## Use the pod
 
-## When something fails
+- Get ports from `resources[]` with `kind: port`, `status: live`, by `name` and `data.port`, not from a range.
+  Neither `ls` nor `status` probes listeners or containers. A `running` service may not be ready.
+- For a configured HTTP service named `web`, for example:
 
-Act on `error.code`, `outcome` and the hint, not on the wording of messages.
+  ```sh
+  branchpod logs web -n 50
+  branchpod exec -- curl -f "http://localhost:{{port.web}}/"
+  ```
 
-| `error.code` of `up` | Do |
+  `exec` runs at the worktree root, **not inside a container**, with the caller's environment, not service `env`.
+  It expands each argument separately, without a shell. `--` is required. `exec` and `logs` have no `--json`.
+  `exec` returns the program's exit code and locks the pod until the program exits. Do not nest `up`, `down`
+  or `exec` for that pod. It never starts or repairs the pod.
+- The optional `[readiness]` hook runs once before a batch of service starts and once before each `exec` program,
+  even without services. It checks prerequisites, not service health. Failure or timeout blocks that start.
+- Missing files? `branchpod doctor --json` lists ignored paths in the main checkout not covered by file rules
+  in `uncovered[]` (exit 0 even with findings). It needs no pod, checks rule coverage only and copies nothing.
+  Do not copy everything. Writes through a file resource with `data.type: link` change the main checkout too.
+
+## Recover without losing data
+
+After a reboot or service exit, fix the cause, run `branchpod up --json` and check `status` again. Do not
+start a managed server by hand. Resume runs each configured `start` (even if healthy), restarts stopped services
+and keeps existing ports and files. It does not restore deleted copies or recheck ports.
+
+Use `error.code` and read `error.hint`; do not execute message text as shell input.
+
+| `up` error | Next step |
 |---|---|
-| `no_config` | Nothing: the project does not use `branchpod`. |
-| `not_a_worktree` | Pass the root of a linked worktree. |
-| `config_invalid` | Correct the file that the message names; ask first if it is `branchpod.local.toml`. |
-| `limit_reached` | No pod was created. Check `branchpod usage --json` and ask before taking any other pod down. |
-| `down_first` | Nothing was changed. Read [Before `down`](#before-down), then `down` and `up`. |
-| `incomplete` | Fix the cause, in the config or the main checkout, not in a copy. Then `down`, without asking, and `up`. |
-| `failed`, or any other | Read the message and follow `error.hint`. |
+| `limit_reached` (6) | No new pod. Read `admission.limit` and check `usage`. Do not bypass limits or evict another pod. |
+| `no_config` | Stop; do not invent a config. |
+| `not_a_worktree` | Check the linked worktree root. |
+| `config_invalid` | Check the named file. Ask before changing the main checkout's `branchpod.local.toml`; it applies to all worktrees. |
+| `down_first` | Nothing was created. Review [Before `down`](#before-down) before rebuilding. |
+| `incomplete` | Partial resources remain. Fix the cause, then follow [Before `down`](#before-down) before rebuilding. |
+| `failed` or unknown | Read the message and hint. Do not assume teardown is needed. |
 
-- **A file is in the way** (`already exists`): do not delete it, it may hold edits. Compare it with its source, then
-  move it away or ask.
-- **`down` exits with 3** (`outcome` is `left`): `error` of the resource says why. Fix that and run `down` once more.
-- **The same failure again:** stop, and give the user the message and the hint. Pass on a `notice` of a resource, too.
+A changed effective config requires `down` then `up`, except for admission limits (`max_pods`, `min_free_memory`).
+If a file already exists, preserve it and check with the user rather than deleting it. If the same failure recurs,
+stop and report the cause and hint, redacted.
+
+## Diagnose a hook or delay
+
+Plain `branchpod status` may point to a failed `up` or `down` run; the JSON does not. Otherwise look for a
+recent `runs/<run_id>.jsonl` in the [state directory](https://github.com/nikfine/branchpod/blob/main/docs/commands.md#state).
+Run logs are best effort. For step and lock timings use `branchpod -v up --json` on the next intended start
+(stderr), `BP_LOG=debug` for a hook or `--trace FILE` for a timeline in a new private file. `BP_LOG=off` does
+not disable run logging.
+
+**Keep secrets out of arguments**, including `exec`. Run logs can contain rendered arguments and captured stderr.
+Review and redact before sharing anything: service logs, `status` (including log tails and command output),
+errors and traces can contain sensitive data.
 
 ## Before `down`
 
-`down` deletes for good:
+`down` deletes copied and rendered files and entire copied directories, **including edits**, and runs recorded
+`destroy` commands that may delete container or database data. Inspect `status --json` first:
 
-- copied files and directories, with every edit and everything put into them;
-- what the commands created, for example containers with the data in them.
+- Compare file and directory copies with their sources in `pod.main_checkout` (`branchpod config --json` shows
+  `source` and `mode`). Preserve edits separately. Never overwrite a source with a rendered template.
+- Identify what each command made and what data would be lost. A command without `destroy` has no teardown.
 
-Look at what would go and ask, unless the user asked for this `down`, or you made the worktree for this task and it
-holds no edits or data of the user. In `resources` of `status --json`:
+Ask before deleting unless the user requested this teardown or you created the worktree for this task and it
+holds no user edits or data. Never edit branchpod state or remove pod resources by hand to bypass a refusal.
 
-- `file` with `data.type` `file` or `dir`: compare it with its source in `pod.main_checkout`.
-  `branchpod config --json` has the `source`, if it is another path, and the `mode`. To keep an edit, make that one
-  edit in the source. Never copy the whole file over it: a `template` is rendered with the ports of this worktree.
-- `command`: name what it made, such as a database, and say that its data would be lost.
+## Worktree lifecycle and cleanup
 
-Never run `down` for a worktree that is not yours, edit the state directory of `branchpod`, or remove containers,
-files or processes of a pod by hand, except to restart a service or if a hint says so.
+Work from the main checkout. After `git worktree add`, run `branchpod up ../feature --json` before other tools
+write there. Before moving, removing or reusing the path, follow the checks above and run
+`branchpod down ../feature --json`. Require exit 0 and `outcome: clean`; for `no_pod`, verify the path and home
+and confirm no pod was expected. Read resource notices. For `left` (3), inspect resource errors, `state_error`
+and `hint`. Fix the cause before retrying. Do not delete the worktree to trigger cleanup.
 
-## Creating and removing worktrees
+- **`branchpod gc --json` is destructive across all projects in this home.** Get explicit approval and check
+  mounts and moved worktrees first. A missing root (not just missing `.git`) can trigger recorded `destroy`
+  commands and label queries. It also releases orphaned port registrations and, on Linux and macOS, stops
+  verified orphaned services in existing worktrees. Check `pods`, `service_gc` and `port_gc` even on failure;
+  busy skips can exit 0.
+- **Directory left without a pod:** from the owning repository, `branchpod prune --scan worktrees --json`
+  only lists candidates. Preview one with `branchpod prune worktrees/old --json`. Verify ownership and contents,
+  stop writers and get explicit approval for that exact path before adding `--yes`. Unrelated links can qualify;
+  links are removed, not their targets. A dead gitfile can mean losing every edit. Never add `--force` to get
+  past a refusal: it can allow deletion of an ordinary directory.
 
-Whoever runs `git worktree add`, `move` or `remove` runs `up` and `down`, too. If a hook does the same, that does no
-harm. Work from the main checkout, as a process inside a worktree can block its removal.
-
-After `git worktree add`, before anything else writes into the worktree:
-
-```
-branchpod up <path> --json
-```
-
-Before the worktree is removed or moved, and before its path is used again:
-
-```
-branchpod down <path> --json
-```
-
-Go on to `git worktree remove <path>` only after exit code 0 and `outcome` `clean`, or `no_pod`: there was none, so
-check that the path is right.
-
-## More
-
-[Commands and JSON](https://github.com/nikfine/branchpod/blob/main/docs/commands.md),
-[configuration](https://github.com/nikfine/branchpod/blob/main/docs/config.md),
-[limitations](https://github.com/nikfine/branchpod/blob/main/docs/limitations.md).
+[Commands and JSON](https://github.com/nikfine/branchpod/blob/main/docs/commands.md) ·
+[Configuration](https://github.com/nikfine/branchpod/blob/main/docs/config.md) ·
+[Limitations](https://github.com/nikfine/branchpod/blob/main/docs/limitations.md)
