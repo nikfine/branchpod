@@ -74,6 +74,21 @@ impl Setup {
         cmd
     }
 
+    fn ls(&self, json: bool) -> String {
+        let mut cmd = self.bp();
+        cmd.current_dir(&self.base).arg("ls");
+        if json {
+            cmd.arg("--json");
+        }
+        let out = cmd.output().unwrap();
+        assert!(out.status.success(), "{out:?}");
+        String::from_utf8(out.stdout).unwrap()
+    }
+
+    fn inventory(&self) -> Value {
+        serde_json::from_str(&self.ls(true)).unwrap()
+    }
+
     /// Exit code, stdout and stderr.
     fn run(&self, args: &[&OsStr]) -> (i32, String, String) {
         let out = self.bp().args(args).output().unwrap();
@@ -149,6 +164,79 @@ const PORT: &str = "[port.web]\nrange = [41000, 41999]\n";
 fn keys(value: &Value) -> Vec<&str> {
     let object = value.as_object().unwrap();
     object.keys().map(String::as_str).collect()
+}
+
+#[test]
+fn ls_lists_all_projects_outside_git_in_id_order_without_command_data() {
+    let a = Setup::new(Some(PORT));
+    assert_eq!(a.inventory(), json!({"schema": 1, "pods": []}));
+    assert_eq!(a.ls(false), "POD  STATE     PORTS  WORKTREE\n0 pods\n");
+    assert!(!a.home().join("pods").exists());
+    let echo = script("echo private-output", "echo private-output");
+    let b = Setup::new(Some(&format!("[[command]]\nname='app'\ncreate={echo}\n")));
+    let (code, first, stderr) = a.json("up");
+    assert_eq!(code, 0, "{stderr}");
+    assert!(a.ls(false).ends_with("1 pod: 1 healthy\n"));
+    let (code, second, stderr) = a.json_of("up", &b.worktree);
+    assert_eq!(code, 0, "{stderr}");
+    let id = first["pod"]["id"].as_str().unwrap();
+    let other = second["pod"]["id"].as_str().unwrap();
+    let port = &first["resources"][0]["data"]["port"];
+    let mut pods = [
+        json!({"id": id, "worktree": a.worktree, "state": "healthy", "ports": {"web": port}}),
+        json!({"id": other, "worktree": b.worktree, "state": "healthy", "ports": {}}),
+    ];
+    pods.sort_by(|x, y| x["id"].as_str().cmp(&y["id"].as_str()));
+    assert_eq!(a.inventory(), json!({"schema": 1, "pods": pods}));
+    let text = a.ls(false);
+    let table = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    assert!(
+        table.contains(&format!("{id} healthy web={port} {}", a.path())),
+        "{text}"
+    );
+    assert!(
+        table.contains(&format!("{other} healthy - {}", b.path())),
+        "{text}"
+    );
+    assert!(text.ends_with("2 pods: 2 healthy\n"));
+    assert!(!text.contains("private-output"));
+
+    fs::rename(&b.worktree, b.base.join("moved")).unwrap();
+    let other_row = usize::from(other > id);
+    pods[other_row]["state"] = json!("orphaned");
+    assert!(a.ls(false).ends_with("2 pods: 1 healthy, 1 orphaned\n"));
+    assert_eq!(a.inventory()["pods"], json!(pods));
+    fs::write(&b.worktree, "not a directory").unwrap();
+    pods[other_row]["state"] = json!("unknown");
+    pods[other_row]["error"] = json!({"code": "worktree"});
+    assert_eq!(a.inventory()["pods"], json!(pods));
+
+    // With the whole parent gone the drive may just be offline.
+    drop(b);
+    assert_eq!(a.inventory()["pods"], json!(pods));
+    let dir = a.home().join("pods").join(other);
+    fs::write(dir.join("ledger.jsonl"), "private-corrupt-data\n").unwrap();
+    pods[other_row]["error"] = json!({"code": "record"});
+    assert_eq!(a.inventory()["pods"], json!(pods));
+    fs::write(dir.join("pod.json"), "private-corrupt-data").unwrap();
+    pods[other_row]["worktree"] = Value::Null;
+    pods[other_row]["error"] = json!({"code": "metadata"});
+    assert_eq!(a.inventory()["pods"], json!(pods));
+    let text = a.ls(false);
+    assert!(text.ends_with("2 pods: 1 healthy, 1 unknown\n"));
+    assert!(!text.contains("private-corrupt-data"));
+}
+
+#[test]
+fn ls_reports_a_failed_home_scan_as_a_command_error() {
+    let s = Setup::new(None);
+    fs::create_dir(s.home()).unwrap();
+    fs::write(s.home().join("pods"), "not a directory").unwrap();
+    let (code, stdout, _) = s.run(&["ls".as_ref(), "--json".as_ref()]);
+    assert_eq!(code, 1);
+    let doc: Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(doc["schema"], 1);
+    assert_eq!(doc["error"]["code"], "failed");
 }
 
 #[test]
@@ -1183,6 +1271,11 @@ fn admission_counts_older_commands_and_leftovers_but_never_refuses_resume() {
     assert_eq!(usage["max_pods"], 1);
     assert_eq!(usage["pods"][id], json!(s.worktree));
     assert_eq!(usage["reason"], "max_pods");
+    let (code, text, _) = s.run(&["usage".as_ref(), s.worktree.as_os_str()]);
+    assert_eq!(code, 0);
+    assert!(text.starts_with("pods: 1 (max_pods: 1)\navailable memory: "));
+    assert!(text.ends_with("can_up: no (max_pods)\n"));
+    assert_eq!(text.lines().count(), 3);
     assert_eq!(usage["can_up"], false);
     assert_eq!(usage["min_free_memory"], 1_000_000_000_u64 << 30);
     assert!(usage["available_memory"].is_u64());

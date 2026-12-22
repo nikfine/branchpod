@@ -50,6 +50,17 @@ pub fn config(path: Option<&OsStr>, json: bool) -> Result<ExitCode> {
     Ok(ExitCode::SUCCESS)
 }
 
+/// `bp ls`.
+pub fn ls(json: bool) -> Result<ExitCode> {
+    let pods = status::list::scan(&pod::Store::open()?)?;
+    if json {
+        print_document(&json!({"schema": SCHEMA, "pods": pods}))?;
+    } else {
+        print_out(&status::list::text(&pods))?;
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
 /// `bp usage`.
 pub fn usage(path: Option<&OsStr>, json: bool) -> Result<ExitCode> {
     let wt = worktree::Worktree::resolve(path)?;
@@ -73,9 +84,6 @@ pub fn usage(path: Option<&OsStr>, json: bool) -> Result<ExitCode> {
         match usage.reason {
             Some(reason) => print_out(&format!("can_up: no ({reason})"))?,
             None => print_out("can_up: yes")?,
-        }
-        for (id, path) in usage.pods {
-            print_out(&format!("  {id} ({})", path.display()))?;
         }
     }
     Ok(ExitCode::SUCCESS)

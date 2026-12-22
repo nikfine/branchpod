@@ -18,6 +18,12 @@ commands (often containers) and services (dev servers). All of it together is th
 
 ## Look first
 
+To find pods across projects from anywhere, use `branchpod ls --json`. Read `pods[]` by `id`,
+`worktree`, `ports` (by name) and `state`. Exit `0` means the list was read, not that every pod is healthy.
+Wait for `busy`. For `degraded`, inspect `branchpod status --json PATH` before acting. `orphaned`
+means the worktree directory is gone; `unknown` means inspection failed (see `error.code`). Neither
+is permission to clean up. `ls` does not check containers. Use `usage --json` for limits instead.
+
 ```
 branchpod status --json
 ```

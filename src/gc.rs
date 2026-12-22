@@ -75,7 +75,7 @@ pub(crate) fn ids(store: &Store) -> Result<Vec<String>> {
     Ok(ids)
 }
 
-fn metadata(path: &Path) -> Result<Option<fs::Metadata>> {
+pub(crate) fn metadata(path: &Path) -> Result<Option<fs::Metadata>> {
     match fs::symlink_metadata(path) {
         Ok(meta) => Ok(Some(meta)),
         Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
@@ -198,14 +198,7 @@ fn collect_candidate(
     if first.as_ref() != Some(&meta) || metadata(root)?.is_some() {
         return Ok(None);
     }
-    // NotFound also covers a missing drive or ancestor. Require a reachable, unchanged parent.
-    let parent = root.parent().context("missing filesystem root")?;
-    ensure!(
-        worktree::canonical(parent)? == dunce::simplified(parent),
-        "parent changed: {}",
-        parent.display()
-    );
-    fs::read_dir(parent).with_context(|| format!("cannot open {}", parent.display()))?;
+    check_parent(root)?;
     check_ledger(store, id)?;
     // An offline parent may have returned with the worktree during the checks above.
     if metadata(root)?.is_some() {
@@ -214,6 +207,18 @@ fn collect_candidate(
     starting(&meta);
     let report = down::teardown_missing(store, &meta)?;
     Ok(Some(Outcome::Done(meta, report)))
+}
+
+/// NotFound also covers a missing drive or ancestor. Require a reachable, unchanged parent.
+pub(crate) fn check_parent(root: &Path) -> Result<()> {
+    let parent = root.parent().context("missing filesystem root")?;
+    ensure!(
+        worktree::canonical(parent)? == dunce::simplified(parent),
+        "parent changed: {}",
+        parent.display()
+    );
+    fs::read_dir(parent).with_context(|| format!("cannot open {}", parent.display()))?;
+    Ok(())
 }
 
 #[cfg(test)]
