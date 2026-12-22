@@ -870,6 +870,35 @@ mod tests {
         assert_eq!(report.unwrap().health.state, Health::Degraded);
     }
 
+    #[test]
+    fn listing_never_pairs_pre_down_metadata_with_a_torn_down_ledger() {
+        use std::cell::Cell;
+
+        for removed in [false, true] {
+            let down = Cell::new(false);
+            let read = || {
+                list::read_consistent(
+                    || match (down.get(), removed) {
+                        (false, _) => Ok(Some(meta(None))),
+                        (true, false) => Ok(Some(meta(Some(Unfinished::Down)))),
+                        (true, true) => Ok(None),
+                    },
+                    || {
+                        // Down has destroyed the last resource and either crashed or finished.
+                        down.set(true);
+                        Ok(vec![port(Status::Destroyed)])
+                    },
+                )
+            };
+            let report = look_with(None, read, |_| None, |_| Supervisor::Gone).unwrap();
+            if removed {
+                assert!(report.is_none());
+            } else {
+                assert_eq!(report.unwrap().health.state, Health::Degraded);
+            }
+        }
+    }
+
     /// Whatever is left looks fine: `up` rejected the next resource before recording it, or `down`
     /// had only come to the first one.
     #[test]

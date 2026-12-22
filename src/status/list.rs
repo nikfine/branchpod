@@ -7,9 +7,9 @@ use std::path::{Path, PathBuf};
 use anyhow::{Result, ensure};
 use serde::Serialize;
 
-use super::{Health, Recorded, look_with, observe};
-use crate::ledger::{Kind, Status};
-use crate::pod::Store;
+use super::{Health, LOOKS, Recorded, look_with, observe};
+use crate::ledger::{Kind, ResourceState, Status};
+use crate::pod::{PodMeta, Store};
 use crate::{down, gc, ports};
 
 #[derive(Serialize)]
@@ -60,16 +60,7 @@ fn inspect(store: &Store, row: &mut Row) -> Result<Option<&'static str>, &'stati
     if store.probe_lock(id).map_err(|_| "lock")? {
         return Ok(Some("busy"));
     }
-    let read = || {
-        let Some(meta) = gc::read_meta(store, id)? else {
-            return Ok(None);
-        };
-        let resources = store.resources(id)?;
-        if resources.is_empty() && gc::metadata(&store.pod_dir(id).join("pod.json"))?.is_none() {
-            return Ok(None);
-        }
-        Ok(Some(Recorded { meta, resources }))
-    };
+    let read = || read_consistent(|| gc::read_meta(store, id), || store.resources(id));
     let busy = |_| store.is_pod_locked(id).then(String::new);
     let Some(report) = look_with(None, read, busy, observe).map_err(|_| "record")? else {
         return Ok(None);
@@ -88,6 +79,31 @@ fn inspect(store: &Store, row: &mut Row) -> Result<Option<&'static str>, &'stati
     }
     let missing = missing(&report.pod.worktree).map_err(|_| "worktree")?;
     Ok(Some(if missing { "orphaned" } else { state }))
+}
+
+// A down between the two reads can leave only destroyed resources. With the old
+// metadata that would look healthy, so status would never ask for another look.
+pub(super) fn read_consistent(
+    mut metadata: impl FnMut() -> Result<Option<PodMeta>>,
+    mut resources: impl FnMut() -> Result<Vec<ResourceState>>,
+) -> Result<Option<Recorded>> {
+    let Some(mut meta) = metadata()? else {
+        return Ok(None);
+    };
+    for _ in 0..LOOKS {
+        let ledger = resources();
+        let Some(now) = metadata()? else {
+            return Ok(None);
+        };
+        if now == meta {
+            return Ok(Some(Recorded {
+                meta,
+                resources: ledger?,
+            }));
+        }
+        meta = now;
+    }
+    anyhow::bail!("pod metadata kept changing")
 }
 
 fn missing(root: &Path) -> Result<bool> {
