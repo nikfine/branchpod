@@ -3,8 +3,9 @@
 > A resource runtime for git worktrees: spin up everything a branch needs, track it, and clean it up completely.
 
 A fresh git worktree has the committed files and nothing else. `branchpod up` gives it ports, git-ignored files,
-containers and dev servers from a config file; `branchpod down` removes exactly what was created, also when the
-worktree is already gone. Any tool can create the worktree and call them. For Windows, macOS and Linux.
+containers and dev servers from a config file. Together they form a *pod*. `branchpod down` uses the recorded
+resources to tear it down, even if the worktree is gone. Any tool can create the worktree and call these commands.
+For Windows, macOS and Linux.
 
 ## Installation
 
@@ -32,15 +33,34 @@ file = [{ path = ".env", mode = "copy", optional = true }]
 service = [{ name = "web", run = ["your-dev-server", "--port", "{{port.web}}"] }]
 ```
 
-- `branchpod up ../feature` creates everything the config describes. Run it again after a reboot: it starts what does
-  not run any more.
-- [`branchpod ls`](docs/commands.md#ls) lists pods, health and named ports across all your projects.
-- [`branchpod usage`](docs/commands.md#usage) shows whether another pod fits your pod count and memory limits.
-- `branchpod status ../feature` shows what is there, whether it still runs, and what to do if not.
-- `branchpod logs web ../feature` prints the output of a service.
-- `branchpod down ../feature` removes everything that was created.
-- [`branchpod gc`](docs/commands.md#garbage-collection) tears down pods whose worktree directory is gone
-  and collects orphaned services (Linux and macOS) and port registrations across the same branchpod home.
+For a linked worktree at `../feature` and a web server that speaks HTTP:
+
+```sh
+branchpod up ../feature
+branchpod status ../feature
+branchpod logs web ../feature
+branchpod exec ../feature -- curl -f "http://localhost:{{port.web}}/"
+```
+
+[`exec`](docs/commands.md#exec) runs a foreground program at the worktree root with the pod's values in its
+arguments. It does not start the pod. An optional [readiness hook](docs/config.md#readiness) checks prerequisites
+before `up` starts services and before `exec` runs the program. Neither `healthy` nor `running` means the server is
+ready: try the URL. `status` does not probe containers or listening ports either.
+
+## Finding and recovering pods
+
+- [`branchpod ls`](docs/commands.md#ls) shows recorded pods and named ports across projects in this branchpod home.
+  Use `branchpod status ../feature` for one pod's resources, service health and recovery hint. Wait if it is busy.
+- [`branchpod usage ../feature`](docs/commands.md#usage) checks whether **one more** pod fits the local pod count
+  and memory limits. It reserves nothing. If `up` refuses a new pod (exit 6), check capacity before deleting anything.
+- After a reboot or a service failure, fix the cause and repeat `up` **without `down`**. Resuming needs no new slot.
+  It runs configured `start` commands and restarts stopped services, keeping files and ports as they are.
+- Missing a git-ignored file? [`branchpod doctor ../feature`](docs/commands.md#doctor) lists ignored paths in the
+  main checkout not covered by the worktree's file rules. It needs no pod and copies nothing.
+- If a hook failed silently, plain `status` may point to a [run log](docs/commands.md#run-log). For timings, use
+  `branchpod -v up ../feature`, set `BP_LOG=debug` for a hook or [trace](docs/commands.md#tracing) to a new file
+  with `--trace FILE`. Keep secrets out of arguments. Review logs and output before sharing: run logs can contain
+  rendered arguments and captured stderr, and `status` can include service output.
 
 ## Coding agents
 
@@ -48,12 +68,19 @@ An [agent skill](integrations/agent-skill/README.md) teaches Claude Code, Codex 
 directory into `.claude/skills/` or `.agents/skills/` of your project. For agents without skills there is a snippet for
 `AGENTS.md`.
 
-## Before you rely on it
+## Cleanup
 
-- This is an early version (0.x): the config format, the state on disk and the output may still change.
-- Run `down` before a worktree is removed, moved or its path is used again, and look for `clean` in its output.
-- `down` deletes copied files and directories, also what was edited in them.
-- `up` does not wait until a service is ready. All [limitations](docs/limitations.md).
+- **Save edits and data first.** `branchpod down ../feature` deletes copied files and directories, including edits,
+  and runs recorded `destroy` commands. Look for `clean` before moving, removing or reusing the worktree path.
+  If anything is left, fix the cause and retry. A command without `destroy` has no teardown.
+- [`branchpod gc`](docs/commands.md#garbage-collection) acts across **all projects** in this home. Check mounts and
+  moved worktrees first: a missing root can trigger destructive teardown. It also releases orphaned port registrations
+  and, on Linux and macOS, collects orphaned services even in existing worktrees.
+- A directory left behind without a pod? From the owning repository, preview it with
+  [`branchpod prune ../old`](docs/commands.md#prune). Verify the path and contents before adding `--yes`:
+  a dead Git pointer can mean **all contents** are deleted. Even unrelated directories of links can qualify.
+
+This is an early version (0.x): the config format, state on disk and output may still change. See [limitations](docs/limitations.md).
 
 ## Documentation
 

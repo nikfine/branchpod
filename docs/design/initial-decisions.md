@@ -880,6 +880,7 @@ Docker Desktop's built-in synchronized file shares require a paid subscription; 
   | `3` | resources are left behind | `down`, `gc` |
   | `4` | the pod is degraded: act on the hint | `status` |
   | `5` | the pod is busy: `up`, `down`, `exec` or `gc` is at work, wait | `status` |
+  | `6` | admission limit reached | `up` |
 
   Once `exec` runs its program, the program determines the exit code instead.
 
