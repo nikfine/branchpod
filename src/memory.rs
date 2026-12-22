@@ -70,7 +70,9 @@ pub(crate) fn available() -> Result<u64> {
         ) -> libc::kern_return_t;
     }
     let mut count = libc::HOST_VM_INFO64_COUNT;
-    let mut stats = std::mem::MaybeUninit::<libc::vm_statistics64>::uninit();
+    // The kernel may return an older, shorter revision. Only use the prefix through
+    // inactive_count and initialize the tail ourselves (all fields are integers).
+    let mut stats = std::mem::MaybeUninit::<libc::vm_statistics64>::zeroed();
     // SAFETY: count is in integer_t units for this flavor; release our host send right afterwards.
     #[allow(deprecated)] // libc recommends mach2 for the two port accessors only.
     let result = unsafe {
@@ -85,10 +87,16 @@ pub(crate) fn available() -> Result<u64> {
         result
     };
     anyhow::ensure!(
-        result == libc::KERN_SUCCESS && count == libc::HOST_VM_INFO64_COUNT,
+        result == libc::KERN_SUCCESS,
         "host_statistics64 failed ({result})"
     );
-    // SAFETY: the kernel filled the entire structure; sysconf takes no pointers.
+    let required =
+        std::mem::offset_of!(libc::vm_statistics64, inactive_count) + size_of::<libc::natural_t>();
+    anyhow::ensure!(
+        count as usize * size_of::<libc::integer_t>() >= required,
+        "host_statistics64 returned only {count} words"
+    );
+    // SAFETY: the required fields were returned, the rest zeroed; sysconf takes no pointers.
     let (stats, page) = unsafe { (stats.assume_init(), libc::sysconf(libc::_SC_PAGESIZE)) };
     let pages = u64::from(stats.free_count) + u64::from(stats.inactive_count);
     u64::try_from(page)
