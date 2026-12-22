@@ -34,7 +34,7 @@ The local file is layered on top of the project file:
 A key of a table cannot be removed, so a port of the project file can be changed but not dropped.
 
 Either file alone is a valid configuration. The local file must then set `version` itself; layered on a project
-file, it need not. With neither file, `up`, `doctor` and `config` fail and name both places. `status`, `down` and `logs` do
+file, it need not. With neither file, `up`, `usage`, `doctor` and `config` fail and name both places. `status`, `down` and `logs` do
 not read the configuration: `down` undoes what was recorded at `up`, whatever the files say by then.
 
 Both files are UTF-8 (a byte order mark is accepted) and valid TOML.
@@ -107,6 +107,26 @@ Unknown keys are errors. Names of ports, commands and services match `[a-z][a-z0
 ### `version`
 
 Required. The version of the format: `1`.
+
+### Admission limits
+
+Only in `branchpod.local.toml`, at the top level, before any tables. Either key in the project
+file is an error, even with an override. Both are optional; an unset limit is not checked.
+
+```toml
+max_pods = 4
+min_free_memory = "2 GiB"
+```
+
+- `max_pods` is a non-negative integer. Zero blocks all new pods. The count spans projects in
+  the same [state directory](commands.md#state), but the limit is that of the project being started.
+  Set it in each project where it should apply. An unlimited project can exceed another's limit.
+- `min_free_memory` is a whole number of `MiB` or `GiB`. The available memory of the host must
+  be at least that much. This is a snapshot, not a reservation of RAM or a limit on later growth.
+- `BP_MAX_PODS` and `BP_MIN_FREE_MEMORY` override the respective keys with the same syntax
+  (e.g. `4` and `2GiB`). Prefer the local file for IDE hooks that may not inherit a shell's environment.
+
+Changing a limit never requires `down`. Check [usage](commands.md#usage) before starting more pods.
 
 ### `[port.<name>]`
 

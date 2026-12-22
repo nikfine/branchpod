@@ -29,6 +29,7 @@ pub(crate) enum Code {
     /// The project does not use `bp`.
     NoConfig,
     ConfigInvalid,
+    LimitReached,
     /// `up` refused, and nothing was created: `down`, then `up`.
     DownFirst,
     /// `up` stopped midway: fix the cause, then `down`, then `up`.
@@ -41,6 +42,8 @@ impl Code {
     pub(crate) fn of(error: &anyhow::Error) -> Code {
         if error.is::<up::Failed>() {
             Code::Incomplete
+        } else if error.is::<crate::admission::Refused>() {
+            Code::LimitReached
         } else if error.is::<resume::DownFirst>() {
             Code::DownFirst
         } else if error.is::<worktree::NotAWorktree>() {
@@ -93,6 +96,9 @@ impl Failure {
         // Two commands, not `a && b`, which not every shell has.
         let again = format!("and then run it again: branchpod up {path}");
         let hint = match failure.code {
+            Code::LimitReached => {
+                format!("free capacity or take an unused pod down: branchpod down <path>\n{again}")
+            }
             Code::DownFirst => {
                 let cost = match error.downcast_ref::<resume::DownFirst>() {
                     Some(refusal) if refusal.config_changed => {

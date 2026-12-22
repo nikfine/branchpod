@@ -47,24 +47,6 @@ struct RegistryFile {
     ports: BTreeMap<u16, Owner>,
 }
 
-// A registry owner supplies both a path component and a lock name. Accept only the
-// shape produced by pod_id, even if a different spelling would work on this host.
-fn valid_id(id: &str) -> bool {
-    id.rsplit_once('-').is_some_and(|(slug, hash)| {
-        slug.len() <= 24
-            && slug.split('-').all(|part| {
-                !part.is_empty()
-                    && part
-                        .bytes()
-                        .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit())
-            })
-            && hash.len() == 8
-            && hash
-                .bytes()
-                .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
-    })
-}
-
 // Derived struct deserializers also accept positional arrays. Require an object without
 // going through serde_json::Value, which would lose duplicate keys before validation.
 struct Object<T>(T);
@@ -123,7 +105,7 @@ fn sweep_ports<'de, D: serde::Deserializer<'de>>(de: D) -> Result<BTreeMap<u16, 
                 map.next_entry::<u16, Object<Entry>>()?
             {
                 if port == 0
-                    || !valid_id(&pod)
+                    || !crate::pod::valid_id(&pod)
                     || ports.contains_key(&port)
                     || !owners.insert((pod.clone(), name.clone()))
                 {

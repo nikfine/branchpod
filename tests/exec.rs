@@ -24,6 +24,8 @@ fn repo(root: &Path) {
 fn bp(root: &Path, args: &[&str]) -> Command {
     let mut cmd = Command::new(BP);
     cmd.current_dir(root)
+        .env_remove("BP_MAX_PODS")
+        .env_remove("BP_MIN_FREE_MEMORY")
         .env("BRANCHPOD_HOME", root.join("home"))
         .args(args);
     cmd
@@ -96,6 +98,31 @@ timeout_seconds = 10
             ports[0]
         )
     );
+}
+
+#[test]
+fn changed_limits_do_not_block_exec_in_an_existing_pod() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    repo(root);
+    fs::write(
+        root.join("branchpod.toml"),
+        "version=1\n[port.web]\nrange=[41000,41999]",
+    )
+    .unwrap();
+    ok(&mut bp(root, &["up"]));
+    fs::write(
+        root.join("branchpod.local.toml"),
+        "max_pods=0\nmin_free_memory='1000000000 GiB'",
+    )
+    .unwrap();
+    let usage = ok(&mut bp(root, &["usage", "--json"]));
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&usage).unwrap()["usage"]["can_up"],
+        false
+    );
+    ok(&mut bp(root, &["exec", "--", "git", "--version"]));
+    ok(&mut bp(root, &["down"]));
 }
 
 #[test]

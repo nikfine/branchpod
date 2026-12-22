@@ -92,7 +92,7 @@ fn check_pods(store: &Store) -> Result<()> {
     Ok(())
 }
 
-fn read_meta(store: &Store, id: &str) -> Result<Option<PodMeta>> {
+pub(crate) fn read_meta(store: &Store, id: &str) -> Result<Option<PodMeta>> {
     check_pods(store)?;
     let dir = store.pod_dir(id);
     let Some(entry) = metadata(&dir)? else {

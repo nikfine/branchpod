@@ -577,7 +577,31 @@ mod tests {
 
         // The grandchild was started while the lock was held and is still running.
         let _lock = wait_free(&store, POD);
+        assert!(crate::admission::usage(&store, &limited()).unwrap().can_up);
         drop(grandchild);
+    }
+
+    fn limited() -> crate::config::Config {
+        crate::config::Config::parse("version = 1\nmax_pods = 1").unwrap()
+    }
+
+    #[test]
+    fn before_first_intent_only_a_live_reservation_counts() {
+        let (dir, store) = store();
+        let mut holder = spawn_self("podlock::tests::holder_process", Some(dir.path()), "hold");
+        wait_line(&mut holder.0, "BP-LOCKED");
+        let config = limited();
+        let usage = crate::admission::usage(&store, &config).unwrap();
+        assert_eq!(usage.reason, Some("max_pods"));
+        assert_eq!(usage.pods[&crate::pod::pod_id(dir.path())], dir.path());
+        let other = dir.path().join("other");
+        let id = crate::pod::pod_id(&other);
+        let _lock = store.lock_pod(&id, "up", |_| unreachable!()).unwrap();
+        let reserve = || crate::admission::reserve(&store, &id, &other, &config);
+        assert!(reserve().unwrap_err().is::<crate::admission::Refused>());
+        drop(holder);
+        let _released = wait_free(&store, POD);
+        let _slot = reserve().unwrap();
     }
 
     /// Not a test by itself: the lock holder process for the cross-process tests.
@@ -591,6 +615,14 @@ mod tests {
         let lock = store
             .lock_pod(POD, "up", |_| panic!("lock is busy"))
             .unwrap();
+        let config = crate::config::Config::parse("version = 1").unwrap();
+        let _slot = crate::admission::reserve(
+            &store,
+            &crate::pod::pod_id(store.home()),
+            store.home(),
+            &config,
+        )
+        .unwrap();
         match std::env::var(MODE_ENV).as_deref() {
             Ok("release") => {
                 println!("BP-LOCKED");

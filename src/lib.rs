@@ -24,6 +24,7 @@ macro_rules! message_error {
     };
 }
 
+mod admission;
 #[doc(hidden)]
 pub mod cli;
 mod commands;
@@ -39,6 +40,7 @@ mod inuse;
 mod ledger;
 mod logs;
 mod mark;
+mod memory;
 mod pod;
 mod podlock;
 mod ports;
