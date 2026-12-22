@@ -229,6 +229,29 @@ fn ls_lists_all_projects_outside_git_in_id_order_without_command_data() {
 }
 
 #[test]
+fn ls_traces_an_empty_home_without_changing_json() {
+    let s = Setup::new(None);
+    let path = s.base.join("trace.json");
+    let (code, stdout, stderr) = s.run(&[
+        "-v".as_ref(),
+        "--trace".as_ref(),
+        path.as_os_str(),
+        "ls".as_ref(),
+        "--json".as_ref(),
+    ]);
+    assert_eq!(code, 0, "{stderr}");
+    let doc: Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(doc, json!({"schema": 1, "pods": []}));
+    assert!(stderr.contains("INFO ls"), "{stderr}");
+    let spans: Vec<Value> = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+    assert!(
+        spans
+            .iter()
+            .any(|row| row["name"] == "ls" && row["ph"] == "X")
+    );
+}
+
+#[test]
 fn ls_reports_a_failed_home_scan_as_a_command_error() {
     let s = Setup::new(None);
     fs::create_dir(s.home()).unwrap();
