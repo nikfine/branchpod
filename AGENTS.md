@@ -15,9 +15,12 @@ Guidance for AI coding agents (and humans) working on branchpod.
 - One worktree per session, set up with `branchpod`: [CONTRIBUTING.md](CONTRIBUTING.md).
 - Changes reach `main` through pull requests; the PR body links the issue (`Closes #7`). CI runs on
   pull requests.
-- Open a pull request as a draft and keep it a draft while it is being reviewed: CI then runs the quick
-  checks only (tests on Linux and `msrv`). Mark it ready for review once the review is done: that runs the
-  full matrix (Linux, macOS, Windows), which merging requires.
+- Open a pull request as a draft and keep it a draft during review. Mark it ready after review and
+  wait for `CI passed` before merging. `CI draft` does not count, even on the same commit.
+- CI checks local links for changes to `README.md`, `CONTRIBUTING.md`, `AGENTS.md`, `CLAUDE.md` and
+  Markdown under `docs/` or `integrations/agent-skill/`. Skill changes also check the skill structure.
+  Any other path adds Rust checks: Linux and `msrv` on drafts, plus macOS and Windows once ready.
+  A manual run checks everything.
 - MSRV: raise `rust-version` freely when a newer language or library feature is needed, in the same PR
   as the toolchain of the `msrv` CI job. Older Rust versions are not supported; the field and the job
   only guarantee that the declared version is true.

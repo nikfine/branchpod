@@ -18,8 +18,39 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  select:
+    runs-on: ubuntu-latest
+    outputs:
+      rust: ${{ steps.plan.outputs.rust }}
+      docs: ${{ steps.plan.outputs.docs }}
+      skill: ${{ steps.plan.outputs.skill }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - run: python3 -B .github/ci/test_ci.py
+      - id: plan
+        run: python3 .github/ci/ci.py select
+
+  docs:
+    needs: select
+    if: needs.select.outputs.docs == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: python3 -B .github/ci/docs.py
+        env:
+          CHECK_SKILL: ${{ needs.select.outputs.skill }}
+
   test:
+    needs: select
+    if: needs.select.outputs.rust == 'true'
     name: test (${{ matrix.os }})
+    # Distinct output keys let the gate verify every expected matrix leg.
+    outputs:
+      Linux: ${{ steps.done.outputs.Linux }}
+      macOS: ${{ steps.done.outputs.macOS }}
+      Windows: ${{ steps.done.outputs.Windows }}
     strategy:
       fail-fast: false
       matrix:
@@ -52,8 +83,13 @@ jobs:
           grep -Fx 'test proc::scope::tests::linux_scope_invocation_is_not_reused ... ok' "$RUNNER_TEMP/scopes.log"
           grep -Fx 'test resume::tests::linux_scope_survives_the_leader_until_resume_or_down ... ok' "$RUNNER_TEMP/scopes.log"
 
-  # The job name is a required status check: keep it free of the version number.
+      - id: done
+        shell: bash
+        run: echo "$RUNNER_OS=true" >> "$GITHUB_OUTPUT"
+
   msrv:
+    needs: select
+    if: needs.select.outputs.rust == 'true'
     name: msrv
     runs-on: ubuntu-latest
     steps:
@@ -62,3 +98,18 @@ jobs:
       - uses: dtolnay/rust-toolchain@1.89
       - uses: Swatinem/rust-cache@v2
       - run: cargo check --all-targets
+
+  gate:
+    # Marking a draft ready doesn't change its head SHA. Never publish the
+    # required check name for a run that could have tested only Linux.
+    name: ${{ github.event.pull_request.draft && 'CI draft' || 'CI passed' }}
+    needs: [select, docs, test, msrv]
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - if: cancelled()
+        run: exit 1
+      - run: python3 .github/ci/ci.py gate
+        env:
+          NEEDS: ${{ toJSON(needs) }}
