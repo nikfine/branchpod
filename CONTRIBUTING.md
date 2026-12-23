@@ -137,3 +137,23 @@ target/debug/branchpod down "$trial/wt"
 Not `cargo run -- up`: on Windows Cargo runs programs in a Job Object that kills them when Cargo itself is
 killed, and `up` refuses to start services there. After a clean `down`, delete the trial directory and close
 the terminal.
+
+## Checking documentation and the agent skill
+
+From the worktree root, run both checks offline with Python 3.9 or newer:
+
+```
+python3 -B .github/ci/docs.py
+```
+
+Stage new files first: the checker uses Git’s list of tracked paths. It checks inline links to local
+files and directories and simple heading anchors in Markdown, skipping fenced code blocks. It does not
+fetch external URLs or parse all of GitHub’s Markdown. In `SKILL.md`, put each `---` delimiter on its
+own line, keep `name: branchpod` and a nonempty `description:` on separate single lines, and include
+instructions below the front matter.
+
+CI checks links for changes to `README.md`, `CONTRIBUTING.md`, `AGENTS.md`, `CLAUDE.md` and Markdown
+under `docs/` or `integrations/agent-skill/`. Changes under `integrations/agent-skill/` also trigger
+skill validation. Any path outside the Markdown list adds Rust checks: Linux and `msrv` on drafts,
+plus macOS and Windows once ready. After review, mark the pull request ready and wait for `CI passed`
+before merging. `CI draft` does not count, even on the same commit.
