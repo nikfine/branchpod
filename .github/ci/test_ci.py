@@ -78,9 +78,23 @@ class Docs(unittest.TestCase):
         del pages['README.md']
         self.assertRaises(ValueError, check_links, set(pages), pages)
 
+    def test_examples_are_not_links_or_headings(self):
+        for fence in ('```', '~~~'):
+            example = f'{fence}sh\n# bash\n[example](placeholder.md)\n{fence}\n'
+            pages = {'README.md': example + '## Real\n[ok](#real)'}
+            check_links(set(pages), pages)
+            pages['README.md'] += '\n[bad](#bash)'
+            self.assertRaises(ValueError, check_links, set(pages), pages)
+
+    def test_directory_links(self):
+        pages = {'README.md': '[design](docs/design/)'}
+        check_links({'README.md', 'docs/design/notes.md'}, pages)
+        self.assertRaises(ValueError, check_links, {'README.md', 'docs/design.md'}, pages)
+
     def test_skill(self):
         text = '---\nname: branchpod\ndescription: Help\n---\nInstructions'
         check_skill(text)
+        self.assertRaises(ValueError, check_skill, text.replace('Help\n---', 'Help---'))
         for field in ('branchpod', 'Help', 'Instructions'):
             self.assertRaises(ValueError, check_skill, text.replace(field, ''))
 
