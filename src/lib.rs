@@ -34,6 +34,7 @@ mod control;
 mod diagnostics;
 mod doctor;
 mod down;
+mod events;
 mod files;
 mod fsutil;
 mod gc;

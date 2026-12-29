@@ -18,6 +18,7 @@ Exit codes, the same with and without --json:
   6  up: a limit prevents starting a new pod
 
 With --json, stdout has one document, also for an error (exit code 1 or 6), and everything else is on stderr.
+events prints a document per line instead.
 exec returns the child status instead. Only the child of exec may ask for input.";
 
 #[derive(Parser)]
@@ -97,6 +98,15 @@ enum Cmd {
     Ls {
         /// Print JSON instead of text.
         #[arg(long)]
+        json: bool,
+    },
+    /// Watch the pods of all projects in this home: a snapshot, then a line of JSON per change.
+    ///
+    /// Only looks. Runs until it is interrupted or nobody reads its output any more (exits with 0
+    /// then); 1 if this home cannot be watched. A `heartbeat` comes after 10 seconds of silence.
+    Events {
+        /// Required: there is no other output.
+        #[arg(long, required = true)]
         json: bool,
     },
     /// Show the pod of a worktree, its resources and what its services are doing now.
@@ -196,7 +206,8 @@ fn main() -> ExitCode {
         | Cmd::Prune { json, .. }
         | Cmd::Down { json, .. }
         | Cmd::Gc { json } => json,
-        Cmd::Exec { .. } | Cmd::Logs { .. } | Cmd::Supervise { .. } => false,
+        // It reports errors itself, on one line.
+        Cmd::Events { .. } | Cmd::Exec { .. } | Cmd::Logs { .. } | Cmd::Supervise { .. } => false,
     };
     if matches!(cli.command, Cmd::Supervise { .. }) {
         return run(cli).unwrap_or_else(|e| cli::fail(&e, false));
@@ -219,6 +230,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
         Cmd::Usage { path, json } => cli::usage(path.as_deref(), json),
         Cmd::Up { path, json } => cli::up(path.as_deref(), json),
         Cmd::Ls { json } => cli::ls(json),
+        Cmd::Events { .. } => Ok(cli::events()),
         Cmd::Status { path, json } => cli::status(path.as_deref(), json),
         Cmd::Down { path, json } => cli::down(path.as_deref(), json),
         Cmd::Gc { json } => cli::gc(json),

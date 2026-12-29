@@ -83,7 +83,7 @@ fn inspect(store: &Store, row: &mut Row) -> Result<Option<&'static str>, &'stati
 
 // A down between the two reads can leave only destroyed resources. With the old
 // metadata that would look healthy, so status would never ask for another look.
-pub(super) fn read_consistent(
+pub(crate) fn read_consistent(
     mut metadata: impl FnMut() -> Result<Option<PodMeta>>,
     mut resources: impl FnMut() -> Result<Vec<ResourceState>>,
 ) -> Result<Option<Recorded>> {

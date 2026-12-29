@@ -104,10 +104,22 @@ pub(crate) struct Entry {
     pub(crate) ts_ms: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) run_id: Option<String>,
+    /// `gc` on what it records of a teardown, for `bp events`: afterwards nothing else tells it from
+    /// a `bp down`. Older versions ignore it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) by: Option<String>,
     pub(crate) kind: Kind,
     pub(crate) name: String,
     #[serde(flatten)]
     pub(crate) event: Event,
+}
+
+const GC: &str = "gc";
+
+impl Entry {
+    pub(crate) fn is_by_gc(&self) -> bool {
+        self.by.as_deref() == Some(GC)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -153,6 +165,7 @@ pub(crate) struct ResourceState {
 pub(crate) struct Ledger {
     path: PathBuf,
     file: File,
+    by: Option<&'static str>,
 }
 
 #[cfg(test)]
@@ -189,9 +202,15 @@ impl Ledger {
         let ledger = Ledger {
             path: path.to_path_buf(),
             file,
+            by: None,
         };
         ledger.repair_torn_tail()?;
         Ok(ledger)
+    }
+
+    /// What is recorded from now on is the work of `bp gc`.
+    pub(crate) fn by_gc(&mut self) {
+        self.by = Some(GC);
     }
 
     pub(crate) fn record(&mut self, kind: Kind, name: &str, event: Event) -> Result<()> {
@@ -199,6 +218,7 @@ impl Ledger {
             v: entry_version(kind, &event),
             ts_ms: now_ms(),
             run_id: crate::runlog::id(),
+            by: self.by.map(str::to_owned),
             kind,
             name: name.to_owned(),
             event,

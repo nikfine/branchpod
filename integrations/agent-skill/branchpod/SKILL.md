@@ -21,6 +21,10 @@ Allow minutes for `up` and `down`; do not kill them. An interruption can leave r
 - **Across projects:** `branchpod ls --json` works anywhere. Find `pods[]` by `worktree` or `id`; `ports` maps
   names to numbers. Exit 0 means listed, not healthy. `orphaned` means the root is missing, `unknown` means
   inspection failed (see `error.code`). Neither authorizes cleanup. Use `status` for details.
+- **Waiting for a change:** `branchpod events --json` (needs a version after 0.4.0) prints a JSON document per line:
+  a `snapshot` of all pods in this home, then `pod.up`, `service.exited` and the like. **It does not end by itself:**
+  run it in the background, filter by `pod.worktree`, and stop it when done. Also handle `pod.failed` and
+  `supervisor.exited`, or you may wait forever. For a single look use `status`.
 - **Capacity for one more pod:** `branchpod usage --json` uses this project's limits but counts across this
   branchpod home, including unfinished resources. Read `usage.can_up` and `usage.reason` even on exit 0.
   This is not a reservation or a health check. Resuming an existing pod needs no new slot.
