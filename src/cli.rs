@@ -69,7 +69,8 @@ pub fn ls(json: bool) -> Result<ExitCode> {
 pub fn events() -> ExitCode {
     let watch = || -> Result<std::convert::Infallible> {
         let store = pod::Store::open()?;
-        // On Windows the directory it was called from could not be removed while it runs.
+        // On Windows the directory it was called from could not be removed while it runs. The home is
+        // there: the run log is in it.
         let _ = std::env::set_current_dir(store.home());
         events::watch(&store, |line| {
             let mut out = io::stdout().lock();

@@ -89,8 +89,13 @@ impl Home {
     }
 
     fn watch(&self) -> Watcher {
+        self.watch_from(&self.base)
+    }
+
+    fn watch_from(&self, dir: &Path) -> Watcher {
         let mut child = self
             .command(&["events", "--json"])
+            .current_dir(dir)
             .stdout(Stdio::piped())
             .spawn()
             .unwrap();
@@ -254,6 +259,72 @@ fn a_killed_supervisor_is_told_and_so_is_the_end_of_its_services() {
     // That is all there is to tell before the end of the pod.
     home.run("down", &worktree, 0);
     watcher.expect("pod.down", &worktree);
+}
+
+/// `down` was interrupted before it came to the service. Nobody works on the pod any more, so what happens
+/// to it is news again.
+#[test]
+fn a_crash_after_an_interrupted_down_is_told_as_one() {
+    let home = Home::new();
+    let worktree = home.worktree("wt", &until_go());
+    home.run("up", &worktree, 0);
+    let watcher = home.watch();
+    let snapshot = watcher.next();
+    let pod = &snapshot["pods"][0];
+
+    let id = pod["pod"]["id"].as_str().unwrap();
+    let path = home.base.join("home/pods").join(id).join("pod.json");
+    let mut meta: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    meta["unfinished"] = json!("down");
+    fs::write(&path, meta.to_string()).unwrap();
+    let failed = watcher.expect("pod.failed", &worktree);
+    assert_eq!(failed["pod"]["unfinished"], "down");
+
+    fs::write(worktree.join("go"), "").unwrap();
+    let exited = watcher.expect("service.exited", &worktree);
+    assert_eq!(exited["service"]["state"], "exited");
+    assert_eq!(exited["service"]["exit"], json!({ "code": 3 }));
+
+    kill(&pod["supervisor"]["process"]);
+    let exited = watcher.expect("supervisor.exited", &worktree);
+    assert_eq!(exited["services"], json!([]));
+    home.run("down", &worktree, 0);
+    watcher.expect("pod.down", &worktree);
+}
+
+/// On Windows a process keeps its working directory from being removed. Elsewhere only Linux tells where
+/// it is.
+#[test]
+fn a_watcher_does_not_stay_where_it_was_started() {
+    let home = Home::new();
+    let dir = home.base.join("elsewhere");
+    fs::create_dir(&dir).unwrap();
+    let watcher = home.watch_from(&dir);
+    assert_eq!(watcher.next()["event"], "snapshot");
+    #[cfg(target_os = "linux")]
+    {
+        let cwd = fs::read_link(format!("/proc/{}/cwd", watcher.child.id())).unwrap();
+        assert_eq!(cwd, home.base.join("home"));
+    }
+    fs::remove_dir(&dir).unwrap();
+}
+
+/// Not on Windows, where the home cannot be moved while the watcher is in it.
+#[cfg(unix)]
+#[test]
+fn a_home_that_goes_away_ends_it_and_no_pod_is_told_to_be_gone() {
+    let home = Home::new();
+    let worktree = home.worktree("wt", &quiet());
+    home.run("up", &worktree, 0);
+    let mut watcher = home.watch();
+    watcher.next();
+    let (there, away) = (home.base.join("home"), home.base.join("away"));
+    fs::rename(&there, &away).unwrap();
+    let line = watcher.lines.recv_timeout(PATIENCE).unwrap();
+    fs::rename(&away, &there).unwrap();
+    let doc: Value = serde_json::from_str(&line).unwrap();
+    assert_eq!(doc["error"]["code"], "failed", "{doc:#}");
+    assert_eq!(watcher.child.wait().unwrap().code(), Some(1));
 }
 
 #[test]

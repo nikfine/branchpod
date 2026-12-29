@@ -141,13 +141,13 @@ For more than it says, start `events` first and then ask `status` or `ls`.
 | `event` | Meaning | Besides `schema`, `ts_ms`, `event` |
 |---|---|---|
 | `snapshot` | The pods there are, only as the first line. | `pods[]`: `pod`; `state`: `up`, `busy` (`up`, `down` or `gc` has not finished) or `failed` (nor will it); `supervisor`, if one was started; `services[]` |
-| `pod.up` | `up` made the pod and finished. Not told when it is [brought up again](#up-again). | `pod` |
+| `pod.up` | `up` made the pod and finished. Not told when it is [brought up again](#up-again), or only by chance if nothing had been created for it. | `pod` |
 | `pod.failed` | `up`, `down` or `gc` ended without finishing: it failed or was killed. The pod is still there. | `pod`, with `unfinished` |
 | `pod.down` | The pod is gone, nothing is left of it. | `pod` |
-| `gc.cleaned` | The same, but `gc` did it. There is no `pod.down` then. | `pod` |
+| `gc.cleaned` | The same, but `gc` did it. There is no `pod.down` then. If there was nothing left to destroy, as nothing had been created for the pod or a `down` was killed at the very end, it is `pod.down` even so. | `pod` |
 | `service.started` | `up` started a service, for the first time or again. | `pod`, `service` |
 | `service.exited` | It does not run any more; `service.state` says how it ended. | `pod`, `service` |
-| `supervisor.exited` | The supervisor was killed or crashed. Not told when `down` or `gc` ends it. | `pod`, `supervisor`, `services[]`: those it ran, as they are now |
+| `supervisor.exited` | The supervisor was killed or crashed. Not told when `down` or `gc` ends it, but it is again after `pod.failed`. | `pod`, `supervisor`, `services[]`: those it ran, as they are now |
 | `heartbeat` | Nothing has happened for 10 seconds. | |
 
 `ts_ms` is when the line was written (milliseconds since 1970, UTC). `pod` is as in [other documents](#json).
@@ -159,24 +159,32 @@ known, `exit` and `exited_at_ms` as in [`status`](#status).
 | `running` | Its process runs. Not that the service is ready. |
 | `orphaned` | The service runs without its supervisor. |
 | `exited` | The service ended by itself, or something else ended it. |
-| `gone` | It does not run, and how it ended is not known: its supervisor is gone, too, or `up` has replaced it already. |
-| `stopped` | The service ended while `down` or `gc` was taking the pod down. |
+| `gone` | It does not run, and how it ended is not known: its supervisor is gone, too, or did not answer within 3 seconds, or it had begun to stop the service for a `down` that was interrupted, or `up` has replaced it already. That stays so, even if the supervisor answers `status` later. |
+| `stopped` | The service ended while `down` or `gc` was taking the pod down. After `pod.failed` nobody is any more, and it is `exited` or `gone`. |
 | `unknown` | It cannot be seen, and [access to its supervisor is denied](#access-denied). |
 
 Each service that was started, or was running in the snapshot, gets exactly one `service.exited` before the pod is
 gone. After `supervisor.exited`, it comes at once for a `gone` service, and for an `orphaned` one when that ends.
-Whoever waits for a pod that is `busy` or not there yet can stop at `pod.up`, `pod.failed`, `pod.down` or `gc.cleaned`.
-Do not wait for `pod.up` of one that is `up` in the snapshot, even if `up` is run for it again: the exit code of that
-`up` tells how it went.
+Whoever waits for a pod that is `busy` can stop at `pod.up`, `pod.failed`, `pod.down` or `gc.cleaned`.
+
+**Whoever runs `up` must watch its exit code, too.** An `up` that is refused leaves nothing to see, so there is no event:
+the configuration is wrong, a limit is reached (`6`), a file is missing in the main checkout and the like. Nor is
+there a `pod.up` when a pod that is `up` is brought up again, or a `pod.failed` if that fails. The exit code tells in all
+these cases.
 
 `events` looks several times a second. What came and went between two looks may not be told, or only its end. If a pod
-was taken down and made anew meanwhile, both are told. Ports that `gc` releases without a pod give no event.
-A supervisor that hangs is not noticed: ask `status`. If the records of a pod cannot be read, a line on
-stderr says so, and it stays what it was; if they never could be, it is not in the stream.
+was taken down and made anew meanwhile, both are told, unless nothing had been created for it.
+Ports that `gc` releases without a pod give no event.
+A supervisor that hangs is not noticed: ask `status`. When one of its services ends, the events of all pods come up to 3
+seconds late.
+
+If the records of a pod cannot be read, or are missing although nobody took it down, a line on stderr says so. The pod
+stays what it was, the end of its processes is still told, and its records are tried again every 2 seconds. A pod whose
+records never could be read is not in the stream.
 
 It ends with code `0` when nobody reads its output any more, at the latest with the next `heartbeat`. Ctrl+C or killing
-it is just as fine. If the home itself cannot be read, the last line has an [`error`](#errors) and no `event`, and the
-code is `1`. Then, or if it was killed, start it again: the new `snapshot` tells where things are.
+it is just as fine. If the home itself cannot be read, or is not there any more, the last line has an
+[`error`](#errors) and no `event`, and the code is `1`. Then, or if it was killed, start it again: the new `snapshot` tells where things are.
 A reader that is too slow only delays its own `events`, which then tells less of what is over already.
 
 ## Usage

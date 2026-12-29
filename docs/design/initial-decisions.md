@@ -865,12 +865,19 @@ The lines are in [commands.md](../commands.md#events).
   services as they are, and `service.exited` for each once it does not run (#56). `pod.failed` was added to the
   events planned first: `up` or `down` ended without finishing, which is seen by the free pod lock. Each running service gets
   exactly one `service.exited` before the pod is gone.
+  A refused `up` leaves nothing to see, so whoever runs it has to watch its exit code.
 - **A deliberate end is no crash.** `down` and `gc` mark the pod `unfinished: down` before they stop anything; from then
   on a service is `stopped`, and the end of the supervisor is not told. If a process is found gone, the files are looked at
-  once more, as `down` may just have begun.
+  once more, as `down` may just have begun. That ends with `pod.failed`: the mark stays, but nobody stops anything any more.
 - **`gc.cleaned` instead of `pod.down`**, not after it. To tell them apart `gc` adds `by: "gc"` to the entries of its
   teardown in the ledger, which the watcher finds in the history. It is optional, and older versions ignore it, as they do
-  `run_id`. If it is missing (`gc` of 0.4.0), it is `pod.down`.
+  `run_id`. If it is missing (`gc` of 0.4.0, or one that had nothing left to destroy and so recorded nothing), it is
+  `pod.down`.
+- **Which ledger in the history is that of a pod** is told by which ones were there before it, not by time: the time in the
+  name is taken before the ledger is moved, and a look may come between that and the removal of `pod.json`.
+- **A pod is gone only if a teardown left its ledger in the history.** Records that are missing otherwise, like those that
+  cannot be read, mean that nothing is known, and `pod.down` would say that nothing is left. They are read again every 2 s,
+  as nothing about the files may tell that they are readable again.
 - **The supervisor is asked only for the exit status** of a service whose process is gone, with the limit of `bp status`.
   A pod lock is tried only while a pod is unfinished; a free one is held for a moment, once.
 - **The reader is gone** when a write fails: exit code 0. As nothing may happen for days, a `heartbeat` is written after
@@ -878,10 +885,12 @@ The lines are in [commands.md](../commands.md#events).
   each line is written in one piece. The working directory is the home, or on Windows the watcher would keep the directory
   it was started in from being removed.
 - `--json` is required: there is no text form, and one can be added without changing what a call means today.
-- **A home that cannot be read** ends the stream with an error document in one line and exit code 1. One pod that
-  cannot be read does not: a line on stderr, and it stays what it was.
+- **A home that cannot be read**, or that was there and is not any more (a drive that is offline), ends the
+  stream with an error document in one line and exit code 1. One pod that cannot be read does not: a line on stderr, and
+  it stays what it was.
 
-Limits: a supervisor that hangs is not noticed (`bp status` tells), nor is a change of ports, files or commands.
+Limits: a supervisor that hangs is not noticed (`bp status` tells), nor is a change of ports, files or commands. If a
+service of one that hangs ends, the news of all pods waits for its answer, 3 s at most, and the exit status is lost.
 
 ## File sync (Mutagen)
 

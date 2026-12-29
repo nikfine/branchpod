@@ -16,7 +16,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime};
 
-use anyhow::Result;
+use anyhow::{Context, Result, ensure};
 use serde::{Serialize, Serializer};
 
 use crate::ledger::{self, Kind, Status, now_ms};
@@ -33,6 +33,10 @@ const POLL: Duration = Duration::from_millis(250);
 /// After so long without a line there is one that says nothing. Only a write tells that the reader is
 /// gone, and a watcher that nobody reads must not stay for ever.
 const HEARTBEAT: Duration = Duration::from_secs(10);
+
+/// How often to try again to read a pod that cannot be read. Its files need not change for that: a
+/// virus scanner may have held them, or a network drive was away.
+const REREAD: Duration = Duration::from_secs(2);
 
 /// Of a supervisor or a service. The names that `bp status` has too mean the same there.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -212,6 +216,7 @@ fn changes<'a>(old: Option<&'a View>, new: &'a View) -> Vec<Event<'a>> {
         pod: new.pod(),
         service: service.clone(),
     };
+    // What is not recorded any more. `up` replaces nothing in a pod that a `down` did not finish.
     let over = if new.is_going_down() {
         State::Stopped
     } else {
@@ -221,14 +226,15 @@ fn changes<'a>(old: Option<&'a View>, new: &'a View) -> Vec<Event<'a>> {
 
     if let Some(old) = old {
         let services = || old.services.iter().filter(running);
-        // As it is now; a process that is not recorded any more has been replaced or stopped.
+        // As it is now.
         let now = |s: &Service| new.find(s).cloned().unwrap_or_else(|| s.with(over));
         if let Some(was) = old.supervisor
             && matches!(was.state, State::Running | State::Unknown)
-            && over == State::Gone
-            && new
-                .supervisor
-                .is_none_or(|is| is.process != was.process || is.state == State::Gone)
+            && State::Gone
+                == new
+                    .supervisor
+                    .filter(|is| is.process == was.process)
+                    .map_or(over, |is| is.state)
         {
             events.push(Event::SupervisorExited {
                 pod: pod(),
@@ -299,15 +305,16 @@ fn end(old: &View, by_gc: bool) -> Vec<Event<'_>> {
     events
 }
 
-/// The supervisor and the services as they are. What is over stays as it was seen to end. `ask` is for
-/// the supervisor, and called only if a process is gone and nobody took it down.
+/// The supervisor and the services as they are. What is over stays as it was seen to end. `going_down`:
+/// what does not run was stopped by `down` or `gc`. `ask` is for the supervisor, and called only if a
+/// process is gone and nobody took it down.
 fn assess(
     recorded: &Recorded,
     old: Option<&View>,
+    going_down: bool,
     alive: impl Fn(ProcId) -> bool,
     ask: impl Fn(Option<&supervisor::Record>) -> status::Supervisor,
 ) -> (Option<Supervisor>, Vec<Service>) {
-    let going_down = recorded.meta.unfinished == Some(Unfinished::Down);
     let record = status::supervisor_record(&recorded.resources);
     let answer = OnceCell::new();
     let answer = || answer.get_or_init(|| ask(record.as_ref()));
@@ -322,7 +329,7 @@ fn assess(
             State::Running
         } else if going_down {
             State::Stopped
-        } else if let Some(over @ (State::Gone | State::Unknown)) = was {
+        } else if let Some(over @ (State::Gone | State::Stopped | State::Unknown)) = was {
             over
         } else {
             match answer() {
@@ -422,22 +429,58 @@ impl Stamp {
             of(store.ledger_path(id)),
         ])
     }
+
+    /// Whether anything is recorded in it, so that a teardown leaves it in the history.
+    fn has_ledger(&self) -> bool {
+        self.0[1].is_some_and(|(len, _)| len > 0)
+    }
+}
+
+/// A ledger in the history: when it was moved there, the number that tells it from others of the same
+/// time, and where it is.
+type Past = (u64, u64, PathBuf);
+
+/// Records that cannot be read.
+struct Unreadable {
+    stamp: Stamp,
+    tried: Instant,
+}
+
+/// What reading the records of a pod gave.
+enum Records {
+    /// There is no such pod.
+    Gone,
+    /// They have not changed, or cannot be read: what is known has to do.
+    Kept,
+    Read(Box<Recorded>, Vec<Past>),
 }
 
 struct Tracked {
-    /// Taken before the files were read, so a change in between is seen by the next look.
+    /// Of the files that were read, taken before that: a change in between is seen by the next look.
     stamp: Stamp,
-    /// Before that: a teardown of what was read is later.
-    looked_ms: u64,
+    /// Teardowns of earlier pods with this id. Any other in the history is that of this one. Not told by
+    /// time: that in the name of the file is from before the ledger is moved, and clocks are set.
+    past: Vec<Past>,
     recorded: Recorded,
     view: View,
 }
 
+impl Tracked {
+    /// Whether `meta` is of the same pod, not of one that was made after a `down`.
+    fn is(&self, meta: &PodMeta) -> bool {
+        self.recorded.meta.mark == meta.mark
+    }
+}
+
 struct Watcher<'a> {
     store: &'a Store,
+    alive: Box<dyn Fn(ProcId) -> bool + 'a>,
+    reread: Duration,
     pods: BTreeMap<String, Tracked>,
-    /// Pods whose records cannot be read, as they were when that was found out: said once.
-    unreadable: BTreeMap<String, Stamp>,
+    /// As they were when that was found out: said once.
+    unreadable: BTreeMap<String, Unreadable>,
+    /// Whether the home has been there. It is made by the first `bp up`.
+    found: bool,
     /// Whether the first look was told.
     started: bool,
 }
@@ -446,15 +489,28 @@ impl<'a> Watcher<'a> {
     fn new(store: &'a Store) -> Watcher<'a> {
         Watcher {
             store,
+            alive: Box::new(proc::is_running),
+            reread: REREAD,
             pods: BTreeMap::new(),
             unreadable: BTreeMap::new(),
+            found: false,
             started: false,
         }
     }
 
     /// Looks once at every pod; the lines about what has changed. The first look gives a snapshot.
     fn step(&mut self) -> Result<Vec<String>> {
-        let mut ids = fsutil::retry_any(|| gc::ids(self.store))?;
+        let mut ids = fsutil::retry_any(|| {
+            let ids = gc::ids(self.store)?;
+            let there = self.is_home_there()?;
+            ensure!(
+                there || !self.found,
+                "{} is not there any more",
+                self.store.home().join("pods").display()
+            );
+            self.found = there;
+            anyhow::Ok(ids)
+        })?;
         ids.extend(self.pods.keys().cloned());
         ids.sort();
         ids.dedup();
@@ -480,6 +536,10 @@ impl<'a> Watcher<'a> {
         Ok(lines)
     }
 
+    fn is_home_there(&self) -> Result<bool> {
+        Ok(gc::metadata(&self.store.home().join("pods"))?.is_some())
+    }
+
     fn compare<'b>(
         &self,
         id: &str,
@@ -488,13 +548,10 @@ impl<'a> Watcher<'a> {
     ) -> Vec<Event<'b>> {
         match (old, new) {
             (None, None) => Vec::new(),
-            (Some(old), None) => {
-                let by_gc = torn_down_by_gc(self.store, id, old.looked_ms);
-                end(&old.view, by_gc == Some(true))
-            }
-            (Some(old), Some(new)) if old.recorded.meta.mark != new.recorded.meta.mark => {
+            (Some(old), None) => end(&old.view, self.torn_down_by_gc(id, old) == Some(true)),
+            (Some(old), Some(new)) if !old.is(&new.recorded.meta) => {
                 // Another `up`. Without a `down` before it, it goes on with the same pod.
-                match torn_down_by_gc(self.store, id, old.looked_ms) {
+                match self.torn_down_by_gc(id, old) {
                     Some(by_gc) => {
                         let mut events = end(&old.view, by_gc);
                         events.extend(changes(None, &new.view));
@@ -507,17 +564,37 @@ impl<'a> Watcher<'a> {
         }
     }
 
-    /// The pod as it is now; `None` if there is none.
+    /// The pod as it is now; `None` if there is none. One that cannot be read stays what it was, and its
+    /// processes are still looked at.
     fn look(&mut self, id: &str, old: Option<&Tracked>) -> Option<Tracked> {
         loop {
-            let looked_ms = now_ms();
             let stamp = Stamp::of(self.store, id);
-            let new = self.look_once(id, old, looked_ms, stamp)?;
+            let new = match self.records(id, old, stamp) {
+                Records::Gone => return None,
+                Records::Kept => {
+                    let old = old?;
+                    let phase = match old.view.phase {
+                        Phase::Busy if old.stamp == stamp => self.unfinished(id, stamp),
+                        phase => phase,
+                    };
+                    let (recorded, past) = (old.recorded.clone(), old.past.clone());
+                    self.assessed(Some(old), old.stamp, phase, recorded, past)
+                }
+                Records::Read(recorded, past) => {
+                    let phase = match recorded.meta.unfinished {
+                        None => Phase::Up,
+                        Some(_) => self.unfinished(id, stamp),
+                    };
+                    self.assessed(old, stamp, phase, *recorded, past)
+                }
+            };
             // `bp down` says that it is at work before it stops anything. What it began to stop since
-            // the files were read has not died by itself.
+            // the files were read has not died by itself. And what the history has of a pod that is
+            // still there is of earlier ones.
             let same = old.is_some_and(|old| {
-                (old.view.supervisor, &old.view.services)
-                    == (new.view.supervisor, &new.view.services)
+                old.is(&new.recorded.meta)
+                    && (old.view.supervisor, &old.view.services)
+                        == (new.view.supervisor, &new.view.services)
             });
             if same || Stamp::of(self.store, id) == stamp {
                 return Some(new);
@@ -525,50 +602,29 @@ impl<'a> Watcher<'a> {
         }
     }
 
-    /// One that cannot be read stays what it was, and its processes are still looked at.
-    fn look_once(
-        &mut self,
-        id: &str,
+    fn assessed(
+        &self,
         old: Option<&Tracked>,
-        looked_ms: u64,
         stamp: Stamp,
-    ) -> Option<Tracked> {
-        let known = || old.map(|old| old.recorded.clone());
-        let recorded = if old.is_some_and(|old| old.stamp == stamp)
-            || self.unreadable.get(id) == Some(&stamp)
-        {
-            known()?
-        } else {
-            match fsutil::retry_any(|| self.read(id)) {
-                Ok(recorded) => {
-                    self.unreadable.remove(id);
-                    recorded?
-                }
-                Err(e) => {
-                    crate::cli::notice(format_args!("cannot watch pod {id}: {e:#}"));
-                    self.unreadable.insert(id.to_owned(), stamp);
-                    known()?
-                }
-            }
-        };
-        let view = old.map(|old| &old.view);
+        phase: Phase,
+        recorded: Recorded,
+        past: Vec<Past>,
+    ) -> Tracked {
+        // Once `down` has failed, nobody stops anything any more. What was gone when that was seen first
+        // was still its work.
+        let going_down = recorded.meta.unfinished == Some(Unfinished::Down)
+            && (phase == Phase::Busy || old.is_some_and(|old| old.view.phase != Phase::Failed));
         // Every request would be a line of the run log, for as long as the watcher runs.
         let ask = |record: Option<&supervisor::Record>| {
             tracing::subscriber::with_default(tracing::subscriber::NoSubscriber::new(), || {
                 status::observe(record)
             })
         };
-        let (supervisor, services) = assess(&recorded, view, proc::is_running, ask);
-        let phase = if recorded.meta.unfinished.is_none() {
-            Phase::Up
-        } else if old.is_some_and(|old| old.stamp == stamp && old.view.phase == Phase::Failed) {
-            Phase::Failed
-        } else {
-            self.unfinished(id, stamp)
-        };
-        Some(Tracked {
+        let view = old.map(|old| &old.view);
+        let (supervisor, services) = assess(&recorded, view, going_down, &self.alive, ask);
+        Tracked {
             stamp,
-            looked_ms,
+            past,
             view: View {
                 meta: recorded.meta.clone(),
                 phase,
@@ -576,14 +632,109 @@ impl<'a> Watcher<'a> {
                 services,
             },
             recorded,
-        })
+        }
     }
 
-    fn read(&self, id: &str) -> Result<Option<Recorded>> {
-        read_consistent(
+    fn records(&mut self, id: &str, old: Option<&Tracked>, stamp: Stamp) -> Records {
+        let failed = self.unreadable.get(id).filter(|u| u.stamp == stamp);
+        let result = match failed {
+            Some(failed) if failed.tried.elapsed() < self.reread => return Records::Kept,
+            // Not several times in a row: that holds up the news of other pods.
+            Some(_) => self.read(id, old),
+            None if old.is_some_and(|old| old.stamp == stamp) => return Records::Kept,
+            None => fsutil::retry_any(|| self.read(id, old)),
+        };
+        match result {
+            Ok(records) => {
+                self.unreadable.remove(id);
+                records
+            }
+            Err(e) => {
+                if failed.is_none() {
+                    crate::cli::notice(format_args!("cannot watch pod {id}: {e:#}"));
+                }
+                let tried = Instant::now();
+                self.unreadable
+                    .insert(id.to_owned(), Unreadable { stamp, tried });
+                Records::Kept
+            }
+        }
+    }
+
+    fn read(&self, id: &str, old: Option<&Tracked>) -> Result<Records> {
+        let recorded = read_consistent(
             || gc::read_meta(self.store, id),
             || self.store.resources(id),
-        )
+        )?;
+        let Some(recorded) = recorded else {
+            // A teardown moves the ledger to the history and removes `pod.json` after that. If it is
+            // missing otherwise, the pod is not gone, only what is known of it.
+            let ledger = gc::metadata(&self.store.ledger_path(id))?;
+            ensure!(
+                ledger.is_none_or(|l| l.len() == 0),
+                "ledger without pod.json"
+            );
+            ensure!(self.is_home_there()?, "the home is not there");
+            if let Some(old) = old
+                && old.stamp.has_ledger()
+            {
+                self.teardown(id, old)?
+                    .context("its records are gone, but it was not taken down")?;
+            }
+            return Ok(Records::Gone);
+        };
+        let past = match old {
+            Some(old) if old.is(&recorded.meta) => old.past.clone(),
+            _ => {
+                let mut past = self.history(id)?;
+                // A teardown that has moved the ledger already and is about to remove the rest.
+                if recorded.meta.unfinished == Some(Unfinished::Down)
+                    && !Stamp::of(self.store, id).has_ledger()
+                {
+                    past.pop();
+                }
+                past
+            }
+        };
+        Ok(Records::Read(Box::new(recorded), past))
+    }
+
+    /// The ledgers of the pods with this id that were torn down, the oldest first.
+    fn history(&self, id: &str) -> Result<Vec<Past>> {
+        let past = |path: PathBuf| -> Option<Past> {
+            let name = path.file_name()?.to_str()?;
+            let name = name.strip_prefix(id)?.strip_prefix('-')?;
+            let name = name.strip_suffix(".jsonl")?;
+            let (time, number) = name.split_once('-').unwrap_or((name, "0"));
+            Some((time.parse().ok()?, number.parse().ok()?, path))
+        };
+        let dir = self.store.home().join("history");
+        let cannot = || format!("cannot read {}", dir.display());
+        let entries = match fs::read_dir(&dir) {
+            Ok(entries) => entries,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(e) => return Err(e).with_context(cannot),
+        };
+        let mut history = Vec::new();
+        for entry in entries {
+            history.extend(past(entry.with_context(cannot)?.path()));
+        }
+        history.sort();
+        Ok(history)
+    }
+
+    /// The ledger that the teardown of this very pod left.
+    fn teardown(&self, id: &str, pod: &Tracked) -> Result<Option<PathBuf>> {
+        let mut history = self.history(id)?.into_iter();
+        let own = history.find(|past| !pod.past.contains(past));
+        Ok(own.map(|(_, _, path)| path))
+    }
+
+    /// Whether `bp gc` tore this pod down. `None` if nobody did, or nothing was recorded for it.
+    fn torn_down_by_gc(&self, id: &str, pod: &Tracked) -> Option<bool> {
+        let path = fsutil::retry_any(|| self.teardown(id, pod)).ok()??;
+        let entries = fsutil::retry_any(|| ledger::read(&path)).unwrap_or_default();
+        Some(entries.last().is_some_and(ledger::Entry::is_by_gc))
     }
 
     /// Whether anybody still works on an unfinished pod. A held lock is not disturbed by the question.
@@ -595,24 +746,6 @@ impl<'a> Watcher<'a> {
         }
         Phase::Failed
     }
-}
-
-/// How a pod seen at `since` was torn down after that: whether by `bp gc`. `None` if it was not, or
-/// nothing had been recorded for it. The first time counts.
-fn torn_down_by_gc(store: &Store, id: &str, since: u64) -> Option<bool> {
-    let time = |name: &str| -> Option<u64> {
-        let rest = name.strip_prefix(id)?.strip_prefix('-')?;
-        let rest = rest.strip_suffix(".jsonl")?;
-        rest.split('-').next()?.parse().ok()
-    };
-    let (_, path) = fs::read_dir(store.home().join("history"))
-        .ok()?
-        .flatten()
-        .filter_map(|entry| Some((time(entry.file_name().to_str()?)?, entry.path())))
-        .filter(|(at, _)| *at >= since)
-        .min()?;
-    let entries = fsutil::retry_any(|| ledger::read(&path)).unwrap_or_default();
-    Some(entries.last().is_some_and(ledger::Entry::is_by_gc))
 }
 
 fn line(event: Event<'_>) -> Result<String> {
@@ -645,6 +778,8 @@ pub(crate) fn watch(
 
 #[cfg(test)]
 mod tests {
+    use std::cell::{Cell, RefCell};
+
     use serde_json::{Value, json};
 
     use super::*;
@@ -704,7 +839,9 @@ mod tests {
         alive: &[ProcId],
         ask: impl Fn() -> status::Supervisor,
     ) -> View {
-        let (supervisor, services) = assess(recorded, old, |p| alive.contains(&p), |_| ask());
+        let going_down = recorded.meta.unfinished == Some(Unfinished::Down);
+        let alive = |p| alive.contains(&p);
+        let (supervisor, services) = assess(recorded, old, going_down, alive, |_| ask());
         View {
             meta: recorded.meta.clone(),
             phase: match recorded.meta.unfinished {
@@ -878,7 +1015,7 @@ mod tests {
             // There when it is looked for first.
             p == S && looks.replace(looks.get() + 1) == 0
         };
-        let (supervisor, services) = assess(&recorded(None, P), Some(&up), alive, |_| {
+        let (supervisor, services) = assess(&recorded(None, P), Some(&up), false, alive, |_| {
             status::Supervisor::Gone
         });
         assert_eq!(supervisor.unwrap().state, State::Gone);
@@ -940,46 +1077,106 @@ mod tests {
         assert_eq!(gone.services[0].state, State::Gone);
     }
 
-    /// A home for one pod.
+    /// A home for one pod, with a supervisor and the service `web`. Nothing of it runs.
     struct Home {
         _tmp: tempfile::TempDir,
         store: Store,
-        meta: PodMeta,
+        worktree: PathBuf,
+        id: String,
+        ups: Cell<usize>,
+        /// Those that count as running.
+        alive: RefCell<Vec<ProcId>>,
     }
 
     impl Home {
         fn new() -> Home {
             let tmp = tempfile::tempdir().unwrap();
-            let store = Store::at(tmp.path().to_path_buf());
+            let store = Store::at(tmp.path().join("home"));
             let worktree = tmp.path().join("wt");
-            let meta = PodMeta {
-                id: crate::pod::pod_id(&worktree),
-                worktree,
-                ..meta(None)
-            };
             Home {
                 _tmp: tmp,
                 store,
-                meta,
+                id: crate::pod::pod_id(&worktree),
+                worktree,
+                ups: Cell::new(0),
+                alive: RefCell::new(vec![S, P]),
+            }
+        }
+
+        fn meta(&self) -> PodMeta {
+            // Of another length after each `up`: the files of two pods must not look the same.
+            let mark = json!({ "path": "mark", "id": "x".repeat(self.ups.get()) });
+            PodMeta {
+                id: self.id.clone(),
+                worktree: self.worktree.clone(),
+                mark: Some(serde_json::from_value(mark).unwrap()),
+                ..meta(None)
+            }
+        }
+
+        /// The first look is over.
+        fn watcher(&self) -> Watcher<'_> {
+            let mut watcher = self.new_watcher();
+            assert_eq!(events(&watcher.step().unwrap()), ["snapshot"]);
+            watcher
+        }
+
+        fn new_watcher(&self) -> Watcher<'_> {
+            Watcher {
+                alive: Box::new(|p| self.alive.borrow().contains(&p)),
+                reread: Duration::ZERO,
+                ..Watcher::new(&self.store)
             }
         }
 
         fn lock(&self) -> PodLock {
-            self.store.lock_pod(&self.meta.id, "test", |_| ()).unwrap()
+            self.store.lock_pod(&self.id, "test", |_| ()).unwrap()
         }
 
         fn write(&self, unfinished: Option<Unfinished>) {
-            self.store.write_meta(&self.meta.with(unfinished)).unwrap();
+            self.store
+                .write_meta(&self.meta().with(unfinished))
+                .unwrap();
         }
 
-        fn record(&self, by_gc: bool) {
-            let mut ledger = Ledger::open(&self.store.ledger_path(&self.meta.id)).unwrap();
+        /// What `up` leaves.
+        fn up(&self) {
+            self.ups.set(self.ups.get() + 1);
+            self.write(None);
+            let mut ledger = self.ledger();
+            for r in recorded(None, P).resources {
+                let created = ledger::Event::Created { data: r.data };
+                ledger.record(r.kind, &r.name, created).unwrap();
+            }
+        }
+
+        fn ledger(&self) -> Ledger {
+            Ledger::open(&self.store.ledger_path(&self.id)).unwrap()
+        }
+
+        /// `down` or `gc`, but for the removal of the records.
+        fn tear_down(&self, by_gc: bool) {
+            self.write(Some(Unfinished::Down));
+            let mut ledger = self.ledger();
             if by_gc {
                 ledger.by_gc();
             }
-            ledger
-                .record(Kind::Port, "web", ledger::Event::Destroyed)
-                .unwrap();
+            for (kind, name) in [(Kind::Service, "web"), (Kind::Supervisor, "supervisor")] {
+                ledger.record(kind, name, ledger::Event::Destroyed).unwrap();
+            }
+        }
+
+        fn down(&self, by_gc: bool) {
+            self.tear_down(by_gc);
+            self.store.remove_pod(&self.id).unwrap();
+        }
+
+        /// The first half of `Store::remove_pod`, which takes the time before it moves the ledger.
+        fn move_ledger(&self) {
+            let history = self.store.home().join("history");
+            fs::create_dir_all(&history).unwrap();
+            let name = format!("{}-{}.jsonl", self.id, now_ms() - 1);
+            fs::rename(self.store.ledger_path(&self.id), history.join(name)).unwrap();
         }
     }
 
@@ -988,15 +1185,42 @@ mod tests {
             .iter()
             .map(|line| {
                 let value: Value = serde_json::from_str(line).unwrap();
-                value["event"].as_str().unwrap().to_owned()
+                let event = value["event"].as_str().unwrap();
+                match value["service"]["state"].as_str() {
+                    Some(state) if event == "service.exited" => format!("{event} {state}"),
+                    _ => event.to_owned(),
+                }
             })
             .collect()
     }
 
+    /// What is told next. Not always at once: on Unix a child that another test forks while a lock is held
+    /// keeps it until its `exec`.
+    fn next(watcher: &mut Watcher) -> Vec<String> {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let events = events(&watcher.step().unwrap());
+            if !events.is_empty() {
+                return events;
+            }
+            assert!(Instant::now() < deadline, "nothing is told");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    fn assert_quiet(watcher: &mut Watcher) {
+        for _ in 0..3 {
+            assert_eq!(events(&watcher.step().unwrap()), Vec::<String>::new());
+        }
+    }
+
+    const STOPPED: &str = "service.exited stopped";
+    const UP: [&str; 2] = ["service.started", "pod.up"];
+
     #[test]
     fn the_first_look_is_a_snapshot_also_of_nothing() {
         let home = Home::new();
-        let mut watcher = Watcher::new(&home.store);
+        let mut watcher = home.new_watcher();
         let lines = watcher.step().unwrap();
         let value: Value = serde_json::from_str(&lines[0]).unwrap();
         assert_eq!(events(&lines), ["snapshot"]);
@@ -1004,65 +1228,212 @@ mod tests {
 
         home.write(None);
         assert_eq!(events(&watcher.step().unwrap()), ["pod.up"]);
-        let lines = Watcher::new(&home.store).step().unwrap();
+        let lines = home.new_watcher().step().unwrap();
         let value: Value = serde_json::from_str(&lines[0]).unwrap();
         assert_eq!(
             value["pods"],
             json!([{
-                "pod": { "id": home.meta.id, "worktree": home.meta.worktree },
+                "pod": { "id": home.id, "worktree": home.worktree },
                 "state": "up",
                 "services": []
             }])
         );
-        assert!(watcher.step().unwrap().is_empty());
+        assert_quiet(&mut watcher);
     }
 
     #[test]
     fn an_unfinished_pod_fails_when_nobody_works_on_it_any_more() {
         let home = Home::new();
-        let mut watcher = Watcher::new(&home.store);
-        watcher.step().unwrap();
+        let mut watcher = home.watcher();
         let lock = home.lock();
         home.write(Some(Unfinished::Up));
-        assert!(watcher.step().unwrap().is_empty());
+        assert_quiet(&mut watcher);
         drop(lock);
-        assert_eq!(events(&watcher.step().unwrap()), ["pod.failed"]);
-        assert!(watcher.step().unwrap().is_empty());
+        assert_eq!(next(&mut watcher), ["pod.failed"]);
+        assert_quiet(&mut watcher);
     }
 
     #[test]
     fn who_tore_a_pod_down_is_in_its_history() {
-        for (by_gc, event) in [(true, "gc.cleaned"), (false, "pod.down")] {
+        for (by_gc, end) in [(true, "gc.cleaned"), (false, "pod.down")] {
             let home = Home::new();
-            home.write(None);
-            let mut watcher = Watcher::new(&home.store);
-            watcher.step().unwrap();
-            let _lock = home.lock();
-            home.record(by_gc);
-            home.store.remove_pod(&home.meta.id).unwrap();
-            assert_eq!(events(&watcher.step().unwrap()), [event]);
-            assert!(watcher.step().unwrap().is_empty());
+            // One of the past, by the other one.
+            home.up();
+            home.down(!by_gc);
+            home.up();
+            let mut watcher = home.watcher();
+            home.down(by_gc);
+            assert_eq!(events(&watcher.step().unwrap()), [STOPPED, end]);
+            assert_quiet(&mut watcher);
         }
+    }
+
+    #[test]
+    fn a_pod_made_again_between_two_looks_is_another_one() {
+        for (by_gc, end) in [(true, "gc.cleaned"), (false, "pod.down")] {
+            let home = Home::new();
+            home.up();
+            let mut watcher = home.watcher();
+            home.down(by_gc);
+            home.up();
+            let told = events(&watcher.step().unwrap());
+            assert_eq!(told, [&[STOPPED, end], &UP[..]].concat());
+            assert_quiet(&mut watcher);
+            // The first teardown is not that of the second pod.
+            home.down(!by_gc);
+            let other = if by_gc { "pod.down" } else { "gc.cleaned" };
+            assert_eq!(events(&watcher.step().unwrap()), [STOPPED, other]);
+        }
+    }
+
+    /// The ledger is in the history, and `pod.json` is still there.
+    #[test]
+    fn a_look_into_the_end_of_a_teardown_loses_nothing() {
+        for (by_gc, end) in [(true, "gc.cleaned"), (false, "pod.down")] {
+            let home = Home::new();
+            home.up();
+            home.down(!by_gc);
+            home.up();
+            let mut first = home.watcher();
+            let lock = home.lock();
+            home.tear_down(by_gc);
+            home.move_ledger();
+            assert_eq!(events(&first.step().unwrap()), [STOPPED]);
+            // One that starts right now.
+            let mut second = home.watcher();
+            home.store.remove_pod(&home.id).unwrap();
+            drop(lock);
+            home.up();
+            for watcher in [&mut first, &mut second] {
+                let told = events(&watcher.step().unwrap());
+                assert_eq!(told, [&[end], &UP[..]].concat());
+            }
+        }
+    }
+
+    /// It says so in `pod.json` before that, but the files were read already.
+    #[test]
+    fn what_a_down_stops_during_the_look_has_not_crashed() {
+        let home = Home::new();
+        home.up();
+        let _lock = home.lock();
+        let written = Cell::new(false);
+        let mut watcher = home.watcher();
+        watcher.alive = Box::new(|p| {
+            if p == P && !written.replace(true) {
+                home.write(Some(Unfinished::Down));
+            }
+            p == S
+        });
+        assert_eq!(events(&watcher.step().unwrap()), [STOPPED]);
+    }
+
+    #[test]
+    fn after_a_failed_down_what_ends_has_crashed() {
+        let home = Home::new();
+        home.up();
+        let mut watcher = home.watcher();
+        let lock = home.lock();
+        home.write(Some(Unfinished::Down));
+        assert_quiet(&mut watcher);
+        drop(lock);
+        assert_eq!(next(&mut watcher), ["pod.failed"]);
+
+        home.alive.replace(vec![P]);
+        assert_eq!(events(&watcher.step().unwrap()), ["supervisor.exited"]);
+        home.alive.replace(vec![]);
+        assert_eq!(events(&watcher.step().unwrap()), ["service.exited gone"]);
+        assert_quiet(&mut watcher);
+        home.down(false);
+        assert_eq!(events(&watcher.step().unwrap()), ["pod.down"]);
+    }
+
+    #[test]
+    fn what_a_down_that_fails_at_once_has_ended_is_stopped() {
+        let home = Home::new();
+        home.up();
+        let mut watcher = home.watcher();
+        home.alive.replace(vec![]);
+        home.write(Some(Unfinished::Down));
+        assert_eq!(next(&mut watcher), [STOPPED, "pod.failed"]);
+        assert_quiet(&mut watcher);
     }
 
     #[test]
     fn what_cannot_be_read_stays_what_it_was() {
         let home = Home::new();
         home.write(None);
-        let mut watcher = Watcher::new(&home.store);
-        watcher.step().unwrap();
-        let path = home.store.pod_dir(&home.meta.id).join("pod.json");
+        let mut watcher = home.watcher();
+        let path = home.store.pod_dir(&home.id).join("pod.json");
         fs::write(&path, "damaged").unwrap();
-        assert!(watcher.step().unwrap().is_empty());
-        assert!(watcher.step().unwrap().is_empty());
+        assert_quiet(&mut watcher);
         assert_eq!(watcher.pods.len(), 1);
         // Never seen in a better state.
-        let lines = Watcher::new(&home.store).step().unwrap();
+        let lines = home.new_watcher().step().unwrap();
         let value: Value = serde_json::from_str(&lines[0]).unwrap();
         assert_eq!(value["pods"], json!([]));
 
         home.write(Some(Unfinished::Down));
-        assert_eq!(events(&watcher.step().unwrap()), ["pod.failed"]);
+        assert_eq!(next(&mut watcher), ["pod.failed"]);
+    }
+
+    /// Nothing about its files tells that they can be read again.
+    #[test]
+    fn a_pod_that_could_not_be_read_for_a_while_is_read_again() {
+        let home = Home::new();
+        let mut watcher = home.watcher();
+        home.up();
+        let path = home.store.ledger_path(&home.id);
+        let good = fs::read(&path).unwrap();
+        let time = fs::metadata(&path).unwrap().modified().unwrap();
+        let write = |bytes: &[u8]| {
+            fs::write(&path, bytes).unwrap();
+            let file = fs::OpenOptions::new().write(true).open(&path).unwrap();
+            file.set_modified(time).unwrap();
+        };
+        write(("x".repeat(good.len() - 1) + "\n").as_bytes());
+        let stamp = Stamp::of(&home.store, &home.id);
+        assert_quiet(&mut watcher);
+        write(&good);
+        assert_eq!(Stamp::of(&home.store, &home.id), stamp);
+        assert_eq!(events(&watcher.step().unwrap()), UP);
+        assert_quiet(&mut watcher);
+    }
+
+    #[test]
+    fn records_that_are_missing_are_no_teardown() {
+        let home = Home::new();
+        home.up();
+        let mut watcher = home.watcher();
+        let dir = home.store.pod_dir(&home.id);
+        let away = home.store.home().join("away");
+        for path in [dir.join("pod.json"), dir] {
+            fs::rename(&path, &away).unwrap();
+            assert_quiet(&mut watcher);
+            fs::rename(&away, &path).unwrap();
+            assert_quiet(&mut watcher);
+        }
+        // Who comes now does not know the pod, but does not take that for nothing either.
+        fs::rename(home.store.pod_dir(&home.id).join("pod.json"), &away).unwrap();
+        assert_eq!(home.watcher().unreadable.len(), 1);
+        fs::rename(&away, home.store.pod_dir(&home.id).join("pod.json")).unwrap();
+        // What becomes of its processes is told all the same.
+        fs::rename(home.store.pod_dir(&home.id), &away).unwrap();
+        home.alive.replace(vec![S]);
+        assert_eq!(next(&mut watcher), ["service.exited gone"]);
+    }
+
+    #[test]
+    fn a_home_that_went_away_is_an_error() {
+        let home = Home::new();
+        // Not there yet: that is no error.
+        assert_quiet(&mut home.watcher());
+        home.up();
+        let mut watcher = home.watcher();
+        let away = home.store.home().with_extension("away");
+        fs::rename(home.store.home(), &away).unwrap();
+        let error = watcher.step().unwrap_err();
+        assert!(error.to_string().contains("not there any more"), "{error}");
     }
 
     #[test]
