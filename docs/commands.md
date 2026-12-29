@@ -175,8 +175,8 @@ these cases.
 `events` looks several times a second. What came and went between two looks may not be told, or only its end. If a pod
 was taken down and made anew meanwhile, both are told, unless nothing had been created for it.
 Ports that `gc` releases without a pod give no event.
-A supervisor that hangs is not noticed: ask `status`. When one of its services ends, the events of all pods come up to 3
-seconds late.
+A supervisor that hangs is not noticed: ask `status`. When one of its services ends, the events of all pods come late:
+by up to 3 seconds for each pod where that happens at the same time.
 
 If the records of a pod cannot be read, or are missing although nobody took it down, a line on stderr says so. The pod
 stays what it was, the end of its processes is still told, and its records are tried again every 2 seconds. A pod whose

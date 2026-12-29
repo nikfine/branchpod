@@ -890,7 +890,8 @@ The lines are in [commands.md](../commands.md#events).
   it stays what it was.
 
 Limits: a supervisor that hangs is not noticed (`bp status` tells), nor is a change of ports, files or commands. If a
-service of one that hangs ends, the news of all pods waits for its answer, 3 s at most, and the exit status is lost.
+service of one that hangs ends, the news of all pods waits for its answer, and the exit status is lost. That takes up to 3 s
+for each such pod, as they are asked one after the other.
 
 ## File sync (Mutagen)
 
