@@ -30,14 +30,19 @@ const view = atom<View | null>(null)
 /** Why the last press did nothing. */
 const trouble = atom<string | null>(null)
 
-/** Which cards a person has expanded or collapsed, by pod id. Orca keeps it over a restart. */
-const chosen = atom<Record<string, boolean>>('cards', {}, { persist: 'plugin' })
+/** Which cards a person wants other than they are by themselves, by pod id. Orca keeps it over a restart. Version 1 also
+ *  had those that were only put back as they were, and nothing tells them apart. */
+const chosen = atom<Record<string, boolean>>('cards', {}, { persist: 'plugin', version: 2, migrate: () => ({}) })
 
-/** Forgets the pods that are gone. */
+/** The card of the open workspace is expanded by itself, all others are collapsed. */
+const isOpen = (now: View, id: string): boolean => id === now.current.pod?.id
+
+/** To put a card back as it is by itself is no choice: it would hold when the pod becomes that of the open workspace.
+ *  Forgets the pods that are gone. */
 function choose(now: View, id: string, expanded: boolean): void {
-  const there = [now.current.pod, ...now.others].flatMap((pod) => (pod ? [pod.id] : []))
+  const there = [now.current.pod, ...now.others].flatMap((pod) => (pod && pod.id !== id ? [pod.id] : []))
   const kept = Object.entries(read(chosen)).filter(([one]) => there.includes(one))
-  set(chosen, { ...Object.fromEntries(kept), [id]: expanded })
+  set(chosen, Object.fromEntries(expanded === isOpen(now, id) ? kept : [...kept, [id, expanded]]))
 }
 
 /** Longer than the two presses of a double click are apart. */
@@ -271,56 +276,58 @@ function PodHeader({ pod, asked, expanded, onToggle }: { pod: Pod; asked: boolea
   const working = pod.state === 'busy' || pod.operation?.state === 'running'
   const canUp = pod.state === 'degraded' && pod.unfinished === null
   return (
-    <Row justify="between" gap="xs">
-      <Row gap="xs">
-        <Box shrink={false}>
-          <Text size="xs" tone={tone}>
-            ●
-          </Text>
-        </Box>
-        <Text weight="semibold" truncate>
-          {name}
-        </Text>
-        {/* What comes and goes with the state stands after the stop button, so that it stays where it is. By the keys Orca
-            tells the controls apart: without them the focus of the keyboard goes from one to the next in the row. */}
-        <Box direction="row" gap="xs" shrink={false}>
-          {!asked && worktree !== null && pod.state !== 'unknown' && (
-            <StopButton
-              key="stop"
-              name={name}
-              disabled={working}
-              onPress={attempt(pod.id, () => plugin.request('down.ask', { pod: pod.id }))}
-            />
-          )}
-          {canUp && !asked && worktree !== null && (
-            <IconButton
-              key="up"
-              icon="play"
-              label={`Bring up ${name} again`}
-              size="xs"
-              disabled={working}
-              onPress={attempt(pod.id, () => plugin.request('pod.up', { path: worktree }))}
-            />
-          )}
-          {word !== 'healthy' && (
+    <Stack gap="none">
+      <Row justify="between" gap="xs">
+        <Row gap="xs">
+          <Box shrink={false}>
             <Text size="xs" tone={tone}>
-              {word}
+              ●
             </Text>
-          )}
+          </Box>
+          <Text weight="semibold" truncate>
+            {name}
+          </Text>
+          {/* What comes and goes with the state stands after the stop button, so that it stays where it is. By the keys Orca
+              tells the controls apart: without them the focus of the keyboard goes from one to the next in the row. */}
+          <Box direction="row" gap="xs" shrink={false}>
+            {!asked && worktree !== null && pod.state !== 'unknown' && (
+              <StopButton
+                key="stop"
+                name={name}
+                disabled={working}
+                onPress={attempt(pod.id, () => plugin.request('down.ask', { pod: pod.id }))}
+              />
+            )}
+            {canUp && !asked && worktree !== null && (
+              <IconButton
+                key="up"
+                icon="play"
+                label={`Bring up ${name} again`}
+                size="xs"
+                disabled={working}
+                onPress={attempt(pod.id, () => plugin.request('pod.up', { path: worktree }))}
+              />
+            )}
+          </Box>
+        </Row>
+        <Box shrink={false}>
+          <Toolbar label={`${name}: ${word}`}>
+            <IconButton
+              key="toggle"
+              icon={expanded ? 'expand' : 'next'}
+              label={`${expanded ? 'Collapse' : 'Expand'} ${name}`}
+              size="xs"
+              onPress={onToggle}
+            />
+          </Toolbar>
         </Box>
       </Row>
-      <Box shrink={false}>
-        <Toolbar label={`${name}: ${word}`}>
-          <IconButton
-            key="toggle"
-            icon={expanded ? 'expand' : 'next'}
-            label={`${expanded ? 'Collapse' : 'Expand'} ${name}`}
-            size="xs"
-            onPress={onToggle}
-          />
-        </Toolbar>
-      </Box>
-    </Row>
+      {word !== 'healthy' && (
+        <Text size="xs" tone={tone}>
+          {word}
+        </Text>
+      )}
+    </Stack>
   )
 }
 
@@ -381,7 +388,7 @@ function PodDetails({ pod, open }: { pod: Pod; open: boolean }) {
 /** Collapsed, it still shows what is asked about the pod, what is being done to it and how that ended. */
 function PodCard({ pod, now }: { pod: Pod; now: View }) {
   const { confirm, live } = now
-  const open = pod.id === now.current.pod?.id
+  const open = isOpen(now, pod.id)
   const expanded = read(chosen)[pod.id] ?? open
   return (
     <Card>

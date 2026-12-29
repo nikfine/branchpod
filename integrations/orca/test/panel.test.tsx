@@ -1,5 +1,5 @@
 // Needs Orca: `orca plugin test integrations/orca`.
-import { assert, hostError, mockHost, mount, mountWorker, test, type TestElement, type TestPanel } from 'orca/testing'
+import { assert, hostError, mockHost, mount, mountWorker, stored, test, type TestElement, type TestPanel } from 'orca/testing'
 import * as panel from '../src/panel.tsx'
 import type { View } from '../src/protocol.ts'
 import * as worker from '../src/worker.ts'
@@ -9,7 +9,7 @@ import { views } from './views.ts'
 /** The requests of the panel, except for the first one. */
 type Asked = { name: string; input: unknown }[]
 
-async function open(view: View, requests: Record<string, unknown> = {}, cards = {}): Promise<{ drawn: TestPanel; asked: Asked }> {
+async function open(view: View, requests: Record<string, unknown> = {}, cards = {}, version = 2): Promise<{ drawn: TestPanel; asked: Asked }> {
   const asked: Asked = []
   const note = (name: string) => (input: unknown) => {
     asked.push({ name, input })
@@ -20,7 +20,7 @@ async function open(view: View, requests: Record<string, unknown> = {}, cards = 
     requests: { ...Object.fromEntries(names.map((name) => [name, note(name)])), 'view.get': view, ...requests },
     results: { 'shell.openExternal': { opened: true } }
   })
-  return { drawn: await mount(panel, { host, persisted: { plugin: { cards } } }), asked }
+  return { drawn: await mount(panel, { host, persisted: { plugin: { cards: stored(cards, version) } } }), asked }
 }
 
 const text = (drawn: TestPanel): string => JSON.stringify(drawn.tree())
@@ -222,6 +222,37 @@ test('a chosen card stays so in another workspace and over a restart, until its 
   assert.ok(again.drawn.find({ label: 'Expand feature' }))
 })
 
+/** The other pod becomes that of the open workspace. */
+function switched(): View {
+  const { current, others } = views.other_degraded
+  return { ...views.other_degraded, current: { ...current, pod: others[0]! }, others: [current.pod!] }
+}
+
+test('the card of the open workspace is expanded also if the workspace is known only later, and after a switch', async () => {
+  const { drawn } = await open(views.starting)
+  await drawn.post('view.changed', views.other_degraded)
+  assert.ok(drawn.find({ label: 'Collapse feature' }))
+  await drawn.post('view.changed', switched())
+  assert.ok(drawn.find({ label: `Collapse ${LONG}` }))
+  assert.ok(drawn.find({ label: 'Expand feature' }))
+})
+
+test('a card that was only looked into and put back is expanded when its workspace is opened', async () => {
+  const { drawn } = await open(views.other_degraded)
+  await drawn.press({ label: `Expand ${LONG}` })
+  await drawn.press({ label: `Collapse ${LONG}` })
+  assert.deepEqual(drawn.persisted.plugin.cards, {})
+  await drawn.post('view.changed', switched())
+  assert.ok(drawn.find({ label: `Collapse ${LONG}` }))
+})
+
+test('what version 1 has kept does not count, as it had such cards, too', async () => {
+  const id = views.other_degraded.current.pod!.id
+  const { drawn } = await open(views.other_degraded, {}, { [id]: false, [other.id]: false }, 1)
+  assert.ok(drawn.find({ label: 'Collapse feature' }))
+  assert.ok(drawn.find({ label: `Expand ${LONG}` }))
+})
+
 test('a collapsed card shows a question, a command at work and a failure', async () => {
   const asked = await open(views.other_confirming)
   assert.ok(asked.drawn.find({ label: 'Expand feature' }))
@@ -275,7 +306,7 @@ test('the stop button is filled, looks like an icon and has a name', async () =>
 })
 
 test('the stop button stands right after the name, before all that comes and goes with the state', async () => {
-  for (const [name, after] of [['healthy', []], ['degraded', ['play', 'degraded']], ['busy', ['busy']]] as const) {
+  for (const [name, after] of [['healthy', []], ['degraded', ['play']], ['busy', []]] as const) {
     const { drawn } = await open(views[name])
     const drawnInOrder = (node: Node): string[] => {
       if (node === null || typeof node === 'string') return node === null ? [] : [node]
@@ -286,6 +317,32 @@ test('the stop button stands right after the name, before all that comes and goe
     assert.deepEqual(all.slice(from, from + 4 + after.length), ['●', 'feature', STOP, ...after, 'expand'], name)
     await drawn.unmount()
   }
+})
+
+test('the word for the state has a line of its own right below the name, in a collapsed card, too', async () => {
+  const has = (node: Node, words: string): boolean => JSON.stringify(node).includes(`"${words}"`)
+  /** Of the innermost element with the name of the pod in its first child, what follows that child. */
+  const below = (node: Node, name: string): Node[] | null => {
+    if (node === null || typeof node === 'string') return null
+    const children = node.children ?? []
+    const [inner] = children.flatMap((one) => below(one, name) ?? [])
+    if (inner !== undefined) return [inner]
+    return node.type === 'Stack' && children[0] !== undefined && has(children[0], name) && has(children[0], '●') ? children.slice(1, 2) : null
+  }
+  const wordBelow = (drawn: TestPanel, name: string): unknown => {
+    const [next] = below(drawn.tree(), name) ?? []
+    return next && typeof next !== 'string' && next.type === 'Text' ? next.children : null
+  }
+  for (const name of ['degraded', 'busy', 'unfinished'] as const) {
+    const { drawn } = await open(views[name])
+    assert.deepEqual(wordBelow(drawn, 'feature'), [name])
+    await drawn.press({ label: 'Collapse feature' })
+    assert.deepEqual(wordBelow(drawn, 'feature'), [name])
+    await drawn.unmount()
+  }
+  const { drawn } = await open(views.other_degraded)
+  assert.deepEqual(wordBelow(drawn, LONG), ['degraded'])
+  assert.equal(wordBelow(drawn, 'feature'), null)
 })
 
 test('the chevron points right while a card is collapsed, and down when it is expanded', async () => {

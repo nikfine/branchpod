@@ -3,12 +3,12 @@
 Shows the pods of your [Orca](https://github.com/stablyai/orca) workspaces, and brings them up and down.
 
 - **Panel** in the right sidebar: the pod of the current workspace first, then all others in this branchpod home, with
-  their state, services and ports. The dot before the name is green for a healthy pod; any other state has a word next
-  to it, and the expanded card of a degraded pod says what is wrong. The icons after the name take a pod
-  down and bring a degraded one up again; the one at the right expands or collapses the card. At first only the card of
-  the current workspace is expanded; Orca keeps what you choose. A press on the path of another pod opens its workspace.
-  A button opens a port in the browser, another one the log of a service in a new terminal tab. For a workspace without
-  a pod the panel says why, or offers to bring one up.
+  their state, services and ports. The dot before the name is green for a healthy pod; any other state has a word below
+  the name, and the expanded card of a degraded pod says what is wrong. The icons after the name take a pod down and
+  bring a degraded one up again; the one at the right expands or collapses the card. The card of the current workspace
+  is expanded and all others are collapsed, unless you choose otherwise; Orca keeps your choice. A press on the path of
+  another pod opens its workspace. A button opens a port in the browser, another one the log of a service in a new
+  terminal tab. For a workspace without a pod the panel says why, or offers to bring one up.
 - **Status bar**: how many pods there are and how many may be (`pods 2/4`), as a warning when another one does not fit.
 - **Command palette**: bring up, take down, follow the log, look again, each for the current workspace.
 - **Notifications**: a service ended by itself, or `up` was refused at the limit.
