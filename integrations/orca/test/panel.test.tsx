@@ -1,5 +1,5 @@
 // Needs Orca: `orca plugin test integrations/orca`.
-import { assert, hostError, mockHost, mount, mountWorker, test, type TestPanel } from 'orca/testing'
+import { assert, hostError, mockHost, mount, mountWorker, test, type TestElement, type TestPanel } from 'orca/testing'
 import * as panel from '../src/panel.tsx'
 import type { View } from '../src/protocol.ts'
 import * as worker from '../src/worker.ts'
@@ -24,7 +24,16 @@ async function open(view: View, requests: Record<string, unknown> = {}, cards = 
 }
 
 const text = (drawn: TestPanel): string => JSON.stringify(drawn.tree())
-const buttons = (drawn: TestPanel): string[] => drawn.findAll({ type: 'Button' }).map((one) => one.text)
+/** The one that takes a pod down has only a character as its text. */
+const STOP = '■'
+const buttons = (drawn: TestPanel): string[] =>
+  drawn.findAll({ type: 'Button' }).map((one) => (one.text === STOP ? String(one.props.tooltip) : one.text))
+function stopOf(drawn: TestPanel, name: string): TestElement {
+  const found = drawn.findAll({ type: 'Button', text: STOP }).find((one) => one.props.tooltip === `Take down ${name}…`)
+  assert.ok(found, name)
+  return found
+}
+type Node = ReturnType<TestPanel['tree']>
 const icons = (drawn: TestPanel): string[] => drawn.findAll({ type: 'IconButton' }).map((one) => one.label ?? '')
 const other = views.other_degraded.others[0]!
 const LONG = other.name
@@ -113,14 +122,14 @@ test('offers only what fits the state, and nothing that hides a down', async () 
 
 test('nothing can be pressed for a pod while branchpod is at work on it', async () => {
   const { drawn } = await open(views.busy)
-  assert.equal(drawn.find({ label: 'Take down feature…' })?.disabled, true)
+  assert.equal(stopOf(drawn, 'feature').disabled, true)
   const other = await open(views.bringing_up)
   assert.equal(other.drawn.find({ text: 'Bring up a pod' })?.disabled, true)
 })
 
 test('down is confirmed at the pod, with the worktree and what is deleted', async () => {
   const { drawn, asked } = await open(views.healthy)
-  await drawn.press({ label: 'Take down feature…' })
+  await drawn.press(stopOf(drawn, 'feature'))
   const pod = views.confirming.confirm!.pod
   assert.deepEqual(asked, [{ name: 'down.ask', input: { pod } }])
 
@@ -175,6 +184,7 @@ test('a pod without a known worktree or state offers nothing but its details', a
     view.current.pod = null
     const { drawn } = await open(view)
     assert.deepEqual(icons(drawn), ['Refresh', `Expand ${LONG}`])
+    assert.deepEqual(buttons(drawn), [])
     await drawn.unmount()
   }
 })
@@ -227,7 +237,7 @@ test('a collapsed card shows a question, a command at work and a failure', async
   const working = await open(view)
   assert.ok(working.drawn.find({ label: `Expand ${LONG}` }))
   assert.match(text(working.drawn), /starting web/)
-  assert.equal(working.drawn.find({ label: `Take down ${LONG}…` })?.disabled, true)
+  assert.equal(stopOf(working.drawn, LONG).disabled, true)
 })
 
 test('the path of another pod opens its workspace, and the worker is told only the pod', async () => {
@@ -255,16 +265,99 @@ test('a workspace that cannot be opened says why', async () => {
   assert.match(text(drawn), /did not work.*no such workspace/)
 })
 
+test('the stop button is filled, looks like an icon and has a name', async () => {
+  const { drawn } = await open(views.healthy)
+  const { size, variant, tone } = stopOf(drawn, 'feature').props
+  assert.deepEqual([size, variant, tone], ['xs', 'ghost', undefined])
+  // Without the variant selector that makes an emoji of it.
+  assert.equal(stopOf(drawn, 'feature').text, '\u25a0')
+  assert.ok(drawn.find({ type: 'Toolbar', label: 'Take down feature…' }))
+})
+
+test('the stop button stands right after the name, before all that comes and goes with the state', async () => {
+  for (const [name, after] of [['healthy', []], ['degraded', ['play', 'degraded']], ['busy', ['busy']]] as const) {
+    const { drawn } = await open(views[name])
+    const drawnInOrder = (node: Node): string[] => {
+      if (node === null || typeof node === 'string') return node === null ? [] : [node]
+      return node.type === 'IconButton' ? [String(node.props?.icon)] : (node.children ?? []).flatMap(drawnInOrder)
+    }
+    const all = drawnInOrder(drawn.tree())
+    const from = all.indexOf('●')
+    assert.deepEqual(all.slice(from, from + 4 + after.length), ['●', 'feature', STOP, ...after, 'expand'], name)
+    await drawn.unmount()
+  }
+})
+
+test('the chevron points right while a card is collapsed, and down when it is expanded', async () => {
+  const { drawn } = await open(views.other_degraded)
+  const icon = (label: string) => drawn.find({ type: 'IconButton', label })?.props.icon
+  assert.equal(icon(`Expand ${LONG}`), 'next')
+  await drawn.press({ label: `Expand ${LONG}` })
+  assert.equal(icon(`Collapse ${LONG}`), 'expand')
+  assert.equal(icon('Collapse feature'), 'expand')
+})
+
+test('the controls of a card keep their keys, whatever comes and goes around them', async () => {
+  const keys = (drawn: TestPanel) => {
+    const stop = drawn.findAll({ type: 'Toolbar', label: 'Take down feature…' })
+    return [...stop, ...drawn.findAll({ type: 'IconButton', label: / feature( again)?$/ })].map((one) => one.key)
+  }
+  const { drawn } = await open(views.healthy)
+  assert.deepEqual(keys(drawn), ['stop', 'toggle'])
+  await drawn.post('view.changed', views.degraded)
+  assert.deepEqual(keys(drawn), ['stop', 'up', 'toggle'])
+})
+
+test('while a question is open, its pod has no buttons besides those of the question', async () => {
+  const view = structuredClone(views.confirming)
+  view.current.pod!.state = 'degraded'
+  const { drawn } = await open(view)
+  assert.ok(!buttons(drawn).includes('Take down feature…'))
+  assert.ok(!icons(drawn).includes('Bring up feature again'))
+  assert.ok(buttons(drawn).includes('Take down feature'))
+})
+
+test('the second press of a double click does nothing on another card', async () => {
+  let refuse = true
+  const asked: unknown[] = []
+  const { drawn } = await open(views.other_degraded, {
+    'down.ask': (input: unknown) => {
+      asked.push(input)
+      if (refuse) throw hostError('conflict', 'branchpod is at work on feature.')
+      return null
+    },
+    'pod.up': (input: unknown) => {
+      asked.push(input)
+      return null
+    }
+  })
+  const feature = { pod: views.other_degraded.current.pod!.id }
+  await drawn.press(stopOf(drawn, 'feature'))
+  assert.match(text(drawn), /did not work/)
+  refuse = false
+  // The box goes, and the cards move.
+  await drawn.press(stopOf(drawn, 'feature'))
+  assert.ok(!text(drawn).includes('did not work'))
+  await drawn.press({ label: `Bring up ${LONG} again` })
+  await drawn.press(stopOf(drawn, LONG))
+  assert.deepEqual(asked, [feature, feature])
+
+  await new Promise((resolve) => setTimeout(resolve, 650))
+  await drawn.press(stopOf(drawn, LONG))
+  assert.deepEqual(asked, [feature, feature, { pod: other.id }])
+})
+
 test('a long name is cut and cannot push the buttons away', async () => {
   const { drawn } = await open(views.other_degraded)
   assert.equal(drawn.find({ type: 'Text', text: LONG })?.props.truncate, true)
-  type Node = ReturnType<TestPanel['tree']>
   const fixed = (node: Node): string[] => {
     if (node === null || typeof node === 'string') return []
     if (node.type === 'Box' && node.props?.shrink === false) return [JSON.stringify(node)]
     return (node.children ?? []).flatMap(fixed)
   }
-  assert.ok(fixed(drawn.tree()).some((box) => box.includes(`Take down ${LONG}…`)))
+  for (const label of [`Take down ${LONG}…`, `Bring up ${LONG} again`, `Expand ${LONG}`]) {
+    assert.ok(fixed(drawn.tree()).some((box) => box.includes(label)), label)
+  }
 })
 
 test('up, logs and results are passed to the worker', async () => {
@@ -298,10 +391,10 @@ test('a refused press says why, until the next one', async () => {
       return null
     }
   })
-  await drawn.press({ label: 'Take down feature…' })
+  await drawn.press(stopOf(drawn, 'feature'))
   assert.match(text(drawn), /did not work.*at work on feature/)
   refuse = false
-  await drawn.press({ label: 'Take down feature…' })
+  await drawn.press(stopOf(drawn, 'feature'))
   assert.ok(!text(drawn).includes('did not work'))
 })
 

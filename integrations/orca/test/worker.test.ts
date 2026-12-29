@@ -50,6 +50,21 @@ test('tells of another pod why it is degraded, and asks that only of the degrade
   assert.equal(asked(), before)
 })
 
+test('another pod whose status hangs holds nothing up for long', async () => {
+  const ls = structuredClone(recorded('ls-two'))
+  ;(ls.document.pods as Fields[]).find((pod) => pod.worktree === BRANCH.path)!.state = 'degraded'
+  const hanging = { ...recorded('status-degraded'), held: true }
+  const { orca } = launch({ ...TWO, ls, [`status ${BRANCH.path}`]: hanging }, { times: { reasonMs: 300 } })
+  const pod = await orca.sees('the pods', (now) => looked(now) && now.others[0])
+  assert.equal(pod.state, 'degraded')
+  assert.deepEqual(pod.problems, [])
+  assert.equal(orca.view.current.pod?.services.length, 2)
+
+  const from = performance.now()
+  assert.match(String(await orca.commands.get('branchpod.refresh')!()), /branch: degraded/)
+  assert.ok(performance.now() - from < 5000)
+})
+
 test('an event shows at once and makes it look again; a heartbeat does not', async () => {
   const { standIn, orca } = launch(TWO)
   standIn.emit(snapshot())

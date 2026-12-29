@@ -40,23 +40,33 @@ function choose(now: View, id: string, expanded: boolean): void {
   set(chosen, { ...Object.fromEntries(kept), [id]: expanded })
 }
 
-/** Does what a press asks for, and says so if it cannot be done. */
-function attempt(action: () => Promise<unknown>): () => Promise<void> {
+/** Longer than the two presses of a double click are apart. */
+const DOUBLE_MS = 600
+const lastPress = atom<{ place: string; at: number }>({ place: '', at: 0 })
+
+/** Does what a press asks for, and says so if it cannot be done. The first press of a double click may move the cards, so
+ *  that the second one lands on another card: that one does nothing. `place` is the id of the pod, or a name of our own. */
+function attempt(place: string, action: () => Promise<unknown>): () => Promise<void> {
   return async () => {
+    const last = read(lastPress)
+    const at = Date.now()
+    if (place !== last.place && Math.abs(at - last.at) < DOUBLE_MS) return
+    set(lastPress, { place, at })
     set(trouble, null)
     try {
       await action()
     } catch (error) {
-      set(trouble, error instanceof Error ? error.message : String(error))
+      set(trouble, describe(error))
     }
   }
 }
 
+const describe = (error: unknown): string => (error instanceof Error ? error.message : String(error))
 const show = async (request: Promise<View>): Promise<void> => set(view, await request)
 
 export function setup(ctx: PanelContext): void {
   ctx.subscriptions.push(plugin.on('view.changed', (now) => set(view, now)))
-  void attempt(() => show(plugin.request('view.get')))()
+  show(plugin.request('view.get')).catch((error) => set(trouble, describe(error)))
 }
 
 const POD_TONES: Record<string, Tone> = {
@@ -88,7 +98,7 @@ function explain(pod: Pod): string | null {
   return null
 }
 
-function OperationResult({ operation }: { operation: Operation }) {
+function OperationResult({ operation, place }: { operation: Operation; place: string }) {
   if (operation.state === 'running') {
     return (
       <Stack gap="xs">
@@ -113,7 +123,7 @@ function OperationResult({ operation }: { operation: Operation }) {
           <Button
             size="xs"
             variant="ghost"
-            onPress={attempt(() => plugin.request('operation.dismiss', { path: operation.path }))}
+            onPress={attempt(place, () => plugin.request('operation.dismiss', { path: operation.path }))}
           >
             Dismiss
           </Button>
@@ -187,11 +197,11 @@ function ConfirmDown({ confirm, live }: { confirm: Confirmation; live: boolean }
             size="xs"
             variant="solid"
             tone="danger"
-            onPress={attempt(() => plugin.request('down.confirm', { question: confirm.id }))}
+            onPress={attempt(confirm.pod, () => plugin.request('down.confirm', { question: confirm.id }))}
           >
             Take down {confirm.name}
           </Button>
-          <Button size="xs" variant="outline" onPress={attempt(() => plugin.request('down.cancel'))}>
+          <Button size="xs" variant="outline" onPress={attempt(confirm.pod, () => plugin.request('down.cancel'))}>
             Cancel
           </Button>
         </Row>
@@ -215,7 +225,7 @@ function ServiceRow({ pod, service }: { pod: Pod; service: Service }) {
             label={`Open the log of ${service.name} in a terminal`}
             size="xs"
             variant="ghost"
-            onPress={attempt(() => plugin.request('logs.open', { pod: pod.id, service: service.name }))}
+            onPress={attempt(pod.id, () => plugin.request('logs.open', { pod: pod.id, service: service.name }))}
           />
         )}
       </Row>
@@ -223,7 +233,7 @@ function ServiceRow({ pod, service }: { pod: Pod; service: Service }) {
   )
 }
 
-function PortButton({ port }: { port: Port }) {
+function PortButton({ pod, port }: { pod: Pod; port: Port }) {
   const url = `http://localhost:${port.port}`
   return (
     <Button
@@ -232,10 +242,23 @@ function PortButton({ port }: { port: Port }) {
       icon="open-external"
       tooltip={`Open ${url}`}
       // Orca allows this only right after the press, so the worker is not asked first.
-      onPress={attempt(() => host.call('shell.openExternal', { url }))}
+      onPress={attempt(pod.id, () => host.call('shell.openExternal', { url }))}
     >
       {port.name} {port.port}
     </Button>
+  )
+}
+
+/** Orca's icon for it is only an outline, and an icon of our own cannot be given to a button. A button with a text has
+ *  no other name than that, so the name is on the toolbar around it. */
+function StopButton({ name, disabled, onPress }: { name: string; disabled: boolean; onPress: () => Promise<void> }) {
+  const label = `Take down ${name}…`
+  return (
+    <Toolbar label={label}>
+      <Button size="xs" variant="ghost" tooltip={label} disabled={disabled} onPress={onPress}>
+        ■
+      </Button>
+    </Toolbar>
   )
 }
 
@@ -258,36 +281,39 @@ function PodHeader({ pod, asked, expanded, onToggle }: { pod: Pod; asked: boolea
         <Text weight="semibold" truncate>
           {name}
         </Text>
-        {word !== 'healthy' && (
-          <Box shrink={false}>
-            <Text size="xs" tone={tone}>
-              {word}
-            </Text>
-          </Box>
-        )}
-      </Row>
-      <Box shrink={false}>
-        <Toolbar label={`${name}: ${word}`}>
+        {/* What comes and goes with the state stands after the stop button, so that it stays where it is. By the keys Orca
+            tells the controls apart: without them the focus of the keyboard goes from one to the next in the row. */}
+        <Box direction="row" gap="xs" shrink={false}>
+          {!asked && worktree !== null && pod.state !== 'unknown' && (
+            <StopButton
+              key="stop"
+              name={name}
+              disabled={working}
+              onPress={attempt(pod.id, () => plugin.request('down.ask', { pod: pod.id }))}
+            />
+          )}
           {canUp && !asked && worktree !== null && (
             <IconButton
+              key="up"
               icon="play"
               label={`Bring up ${name} again`}
               size="xs"
               disabled={working}
-              onPress={attempt(() => plugin.request('pod.up', { path: worktree }))}
+              onPress={attempt(pod.id, () => plugin.request('pod.up', { path: worktree }))}
             />
           )}
-          {!asked && worktree !== null && pod.state !== 'unknown' && (
-            <IconButton
-              icon="stop"
-              label={`Take down ${name}…`}
-              size="xs"
-              disabled={working}
-              onPress={attempt(() => plugin.request('down.ask', { pod: pod.id }))}
-            />
+          {word !== 'healthy' && (
+            <Text size="xs" tone={tone}>
+              {word}
+            </Text>
           )}
+        </Box>
+      </Row>
+      <Box shrink={false}>
+        <Toolbar label={`${name}: ${word}`}>
           <IconButton
-            icon={expanded ? 'collapse' : 'expand'}
+            key="toggle"
+            icon={expanded ? 'expand' : 'next'}
             label={`${expanded ? 'Collapse' : 'Expand'} ${name}`}
             size="xs"
             onPress={onToggle}
@@ -315,7 +341,7 @@ function Path({ pod, open }: { pod: Pod; open: boolean }) {
         size="xs"
         variant="ghost"
         tooltip={`Open ${worktree}`}
-        onPress={attempt(() => plugin.request('workspace.open', { pod: pod.id }))}
+        onPress={attempt(pod.id, () => plugin.request('workspace.open', { pod: pod.id }))}
       >
         {shortPath(worktree)}
       </Button>
@@ -344,7 +370,7 @@ function PodDetails({ pod, open }: { pod: Pod; open: boolean }) {
       {pod.ports.length > 0 && (
         <Row gap="xs" wrap>
           {pod.ports.map((port) => (
-            <PortButton key={port.name} port={port} />
+            <PortButton key={port.name} pod={pod} port={port} />
           ))}
         </Row>
       )}
@@ -367,7 +393,7 @@ function PodCard({ pod, now }: { pod: Pod; now: View }) {
           onToggle={() => choose(now, pod.id, !expanded)}
         />
         {expanded && <PodDetails pod={pod} open={open} />}
-        {pod.operation && <OperationResult operation={pod.operation} />}
+        {pod.operation && <OperationResult operation={pod.operation} place={pod.id} />}
         {confirm?.pod === pod.id && <ConfirmDown confirm={confirm} live={live.state === 'on'} />}
       </Stack>
     </Card>
@@ -395,14 +421,14 @@ function CurrentWorkspace({ now }: { now: View }) {
               size="sm"
               icon="play"
               disabled={operation?.state === 'running'}
-              onPress={attempt(() => plugin.request('pod.up', { path }))}
+              onPress={attempt('current', () => plugin.request('pod.up', { path }))}
             >
               Bring up a pod
             </Button>
           )}
         </EmptyState>
       )}
-      {operation && <OperationResult operation={operation} />}
+      {operation && <OperationResult operation={operation} place="current" />}
     </Stack>
   )
 }
@@ -441,7 +467,7 @@ export default function Panel() {
           label="Refresh"
           size="sm"
           variant="ghost"
-          onPress={attempt(() => show(plugin.request('view.refresh')))}
+          onPress={attempt('panel', () => show(plugin.request('view.refresh')))}
         />
       </Row>
       {problem !== null && (
@@ -460,7 +486,7 @@ export default function Panel() {
           <Live live={now.live} />
           {now.usage.full !== null && <Callout tone="warning">{now.usage.full}</Callout>}
           {now.results.map((operation) => (
-            <OperationResult key={operation.path} operation={operation} />
+            <OperationResult key={operation.path} operation={operation} place="panel" />
           ))}
           <Heading level={2}>This workspace</Heading>
           <CurrentWorkspace now={now} />

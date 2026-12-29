@@ -48,6 +48,8 @@ const TIMES = {
   readMs: 1000,
   /** Orca gives a command 30 seconds, from its beginning. */
   commandMs: 20_000,
+  /** For why other pods are degraded: all that is shown waits for it. */
+  reasonMs: 2000,
   /** For commands that only look. `up` and `down` take as long as they take. */
   lookMs: 30_000
 }
@@ -147,8 +149,8 @@ export function start(orca: OrcaWorkerApi, options: Options): { stop(): void } {
 
   // Looking.
 
-  const ask = (args: string[]): Promise<Answer> =>
-    runConfigured(args, { signal: AbortSignal.any([stopping.signal, AbortSignal.timeout(times.lookMs)]) })
+  const ask = (args: string[], ms = times.lookMs): Promise<Answer> =>
+    runConfigured(args, { signal: AbortSignal.any([stopping.signal, AbortSignal.timeout(ms)]) })
 
   /** The workspace that Orca shows, and all those that branchpod on this computer can have pods for. */
   async function workspacesNow(): Promise<{ local: Workspace[]; look: Look }> {
@@ -187,7 +189,7 @@ export function start(orca: OrcaWorkerApi, options: Options): { stop(): void } {
     const found = await Promise.all(
       pods.map(async ({ id, state, worktree }): Promise<[string, Status][]> => {
         if (state !== 'degraded' || worktree === null) return []
-        const answer = await ask(['status', worktree])
+        const answer = await ask(['status', worktree], times.reasonMs)
         if (!answer.ok || readFailure(answer.document)) return []
         const status = readStatus(answer.document)
         return status.pod === id ? [[id, status]] : []
