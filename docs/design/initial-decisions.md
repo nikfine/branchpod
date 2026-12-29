@@ -1016,7 +1016,8 @@ in [plugins.md](../plugins.md).
   ours, and nobody would clean it up. It is the tree of the readiness hook: a Job Object on Windows, the process group elsewhere.
   - Ctrl+C at a terminal does not reach that group. So on macOS and Linux `bp` holds `SIGINT`, `SIGTERM` and `SIGHUP`,
     unless they are ignored, while plugins run: it kills the groups and then ends by that signal. Only then, so nothing
-    changes without plugins. Nothing helps against `SIGKILL`; a helper process that watches us was not found worth it.
+    changes without plugins. The price: a start that hangs, from a dead network drive for example, cannot be interrupted by
+    them until it returns. The lookup can, it comes before that. Nothing helps against `SIGKILL`; a helper process that watches us was not found worth it.
 - **No arguments, stdout discarded**, stderr in the run log, its end in the warning if the plugin fails. The working directory is
   the home, never the worktree, which could then not be removed on Windows. No arguments also means that there is nothing to
   quote for `cmd.exe` when the plugin is a batch file. The document says all there is to say; an argument can be added later.

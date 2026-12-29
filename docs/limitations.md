@@ -71,7 +71,8 @@
 - **They run for a project with a main checkout only**, as `branchpod.local.toml` is read from there.
 - **An `up` that fails on a pod that is there** gives a plugin no `pod.failed`. The exit code tells.
 - **macOS and Linux: a process that left the process group of a plugin** (`setsid`) survives it. So may what
-  the plugins of a nested `branchpod` have started, one that a plugin runs and that is cut off by its time limit.
+  the plugins of a nested `branchpod` have started, one that a plugin runs, if it is cut off: by the time limit of that
+  plugin, or because the outer command is interrupted (Ctrl+C, `SIGTERM`, `SIGHUP`).
 - **macOS and Linux: if `up`, `down` or `gc` is killed with `SIGKILL`** while a plugin runs, or by another signal than
   `SIGINT` (Ctrl+C), `SIGTERM` and `SIGHUP`, what the plugin has started goes on, without a time limit. On Linux the plugin
   itself is killed, on macOS it goes on, too.

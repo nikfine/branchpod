@@ -90,8 +90,8 @@ have changed again by the time you read about it: ask `branchpod status --json`.
 - **Exit code:** `0` if all is well. You may exit without reading stdin.
 - **Time limit:** 5 seconds unless the configuration says otherwise. `up`, `down` and `gc` wait for all plugins, which run at the
   same time: for as long as the slowest, at most the longest limit and 2 seconds. Not counted, and without a limit, are
-  the lookup on `PATH`, which a network drive can hold up, and the start of the processes. And if a service that `up`
-  has started is over already, its supervisor is asked how it ended, for up to 3 seconds if that hangs.
+  the lookup on `PATH`, which a network drive can hold up, and the start of the processes. On macOS and
+  Linux, Ctrl+C, `SIGTERM` and `SIGHUP` have no effect until such a start returns. And if a service that `up` has started is over already, its supervisor is asked how it ended, for up to 3 seconds if that hangs.
 - **No background work.** When the plugin exits, its time is up or the command is interrupted (Ctrl+C, `SIGTERM`, `SIGHUP`),
   the processes that it started are killed: on Windows all of them, on macOS and Linux its process group.
   [What survives](limitations.md#plugins).
