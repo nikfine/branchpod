@@ -27,6 +27,8 @@ export type Facts = {
   tool: View['tool']
   live: View['live']
   pods: readonly ListedPod[]
+  /** What `status` says of the degraded ones, by pod id. */
+  degraded: ReadonlyMap<string, Status>
   workspaces: ReadonlyMap<string, Workspace>
   /** Only while the stream runs, or it would be out of date. */
   streamed: StreamedPods | null
@@ -185,7 +187,7 @@ export function buildView(facts: Facts): View {
     live: facts.live,
     usage: buildUsage(facts),
     current,
-    others: facts.pods.filter((pod) => pod.id !== current.pod?.id).map((pod) => buildPod(facts, pod, null)),
+    others: facts.pods.filter((pod) => pod.id !== current.pod?.id).map((pod) => buildPod(facts, pod, facts.degraded.get(pod.id) ?? null)),
     results: [...facts.operations].filter(([key]) => !shown.has(key)).map(([, operation]) => operation),
     confirm: facts.confirm
   }

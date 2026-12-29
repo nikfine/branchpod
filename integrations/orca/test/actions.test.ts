@@ -3,7 +3,7 @@ import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync } from 'node:
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
-import { FEATURE, FEATURE_POD, FIX, launch, looked, snapshot, started, TWO } from './harness.ts'
+import { BRANCH, FEATURE, FEATURE_POD, FIX, launch, looked, snapshot, started, TWO } from './harness.ts'
 import { alive, pause, recorded, until, work } from './recorded.ts'
 
 test('brings a pod up when asked, and shows how it goes', async () => {
@@ -126,6 +126,28 @@ test('opens the log of a service in the workspace of its pod', async () => {
   ])
   await assert.rejects(orca.request('logs.open', { pod: FEATURE_POD, service: 'other' }), /not there/)
   assert.match(String(await orca.commands.get('branchpod.logs')!()), /web, worker.*panel/)
+})
+
+test('opens the workspace of a pod, and says why if it cannot', async () => {
+  const { orca } = launch(TWO)
+  const pod = await orca.sees('the other pod', (now) => looked(now) && now.others[0])
+  assert.equal(pod.worktree, BRANCH.path)
+  await orca.request('workspace.open', { pod: pod.id })
+  assert.deepEqual(orca.callsOf('workspace.open'), [{ workspaceId: BRANCH.id }])
+
+  orca.closed = 'the window is closing'
+  await assert.rejects(orca.request('workspace.open', { pod: pod.id }), /the window is closing/)
+})
+
+test('opens nothing for a pod that Orca has no workspace for', async () => {
+  const { orca } = launch(TWO)
+  orca.rows = [FEATURE, FIX]
+  await orca.request('view.refresh')
+  const pod = await orca.sees('the other pod', (now) => looked(now) && now.others[0])
+  assert.equal(pod.workspace, false)
+  await assert.rejects(orca.request('workspace.open', { pod: pod.id }), /no workspace for this pod/)
+  await assert.rejects(orca.request('workspace.open', { pod: 'made-up' }), /no workspace for this pod/)
+  assert.deepEqual(orca.callsOf('workspace.open'), [])
 })
 
 test('a name that a shell could read as more never gets into a terminal', async () => {

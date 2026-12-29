@@ -19,14 +19,26 @@ import {
   Spinner,
   Stack,
   Text,
+  Toolbar,
   type PanelContext,
   type Tone
 } from 'orca'
 import type { Confirmation, Operation, Pod, Port, Service, View } from './protocol.ts'
+import { shortPath } from './short-path.ts'
 
 const view = atom<View | null>(null)
 /** Why the last press did nothing. */
 const trouble = atom<string | null>(null)
+
+/** Which cards a person has expanded or collapsed, by pod id. Orca keeps it over a restart. */
+const chosen = atom<Record<string, boolean>>('cards', {}, { persist: 'plugin' })
+
+/** Forgets the pods that are gone. */
+function choose(now: View, id: string, expanded: boolean): void {
+  const there = [now.current.pod, ...now.others].flatMap((pod) => (pod ? [pod.id] : []))
+  const kept = Object.entries(read(chosen)).filter(([one]) => there.includes(one))
+  set(chosen, { ...Object.fromEntries(kept), [id]: expanded })
+}
 
 /** Does what a press asks for, and says so if it cannot be done. */
 function attempt(action: () => Promise<unknown>): () => Promise<void> {
@@ -70,7 +82,7 @@ function explain(pod: Pod): string | null {
   if (pod.state === 'busy') return 'A branchpod command is at work on this pod.'
   if (pod.state === 'orphaned') return 'The worktree is gone, but its pod is still there.'
   if (pod.unfinished !== null) {
-    return 'The last command did not finish. "Take down…" first shows what that would delete and run.'
+    return 'The last command did not finish. The stop button first shows what taking the pod down would delete and run.'
   }
   if (pod.state === 'degraded') return 'Something of this pod does not run. Bringing it up again starts what is missing.'
   return null
@@ -227,75 +239,136 @@ function PortButton({ port }: { port: Port }) {
   )
 }
 
-function PodCard({ pod, now }: { pod: Pod; now: View }) {
-  const { confirm, live } = now
-  const { worktree } = pod
+/** Orca has no name and no tooltip for what is no control, so the state is in the name of the toolbar, too. */
+function PodHeader({ pod, asked, expanded, onToggle }: { pod: Pod; asked: boolean; expanded: boolean; onToggle: () => void }) {
+  const { name, worktree } = pod
+  // Any other state says more than that a command did not finish.
+  const word = pod.unfinished !== null && ['healthy', 'degraded'].includes(pod.state) ? 'unfinished' : pod.state
+  const tone = word === 'unfinished' ? 'warning' : (POD_TONES[word] ?? 'neutral')
   const working = pod.state === 'busy' || pod.operation?.state === 'running'
   const canUp = pod.state === 'degraded' && pod.unfinished === null
+  return (
+    <Row justify="between" gap="xs">
+      <Row gap="xs">
+        <Box shrink={false}>
+          <Text size="xs" tone={tone}>
+            ●
+          </Text>
+        </Box>
+        <Text weight="semibold" truncate>
+          {name}
+        </Text>
+        {word !== 'healthy' && (
+          <Box shrink={false}>
+            <Text size="xs" tone={tone}>
+              {word}
+            </Text>
+          </Box>
+        )}
+      </Row>
+      <Box shrink={false}>
+        <Toolbar label={`${name}: ${word}`}>
+          {canUp && !asked && worktree !== null && (
+            <IconButton
+              icon="play"
+              label={`Bring up ${name} again`}
+              size="xs"
+              disabled={working}
+              onPress={attempt(() => plugin.request('pod.up', { path: worktree }))}
+            />
+          )}
+          {!asked && worktree !== null && pod.state !== 'unknown' && (
+            <IconButton
+              icon="stop"
+              label={`Take down ${name}…`}
+              size="xs"
+              disabled={working}
+              onPress={attempt(() => plugin.request('down.ask', { pod: pod.id }))}
+            />
+          )}
+          <IconButton
+            icon={expanded ? 'collapse' : 'expand'}
+            label={`${expanded ? 'Collapse' : 'Expand'} ${name}`}
+            size="xs"
+            onPress={onToggle}
+          />
+        </Toolbar>
+      </Box>
+    </Row>
+  )
+}
+
+/** One line. A press opens the workspace, unless it is the open one or Orca has none. */
+function Path({ pod, open }: { pod: Pod; open: boolean }) {
+  const { worktree } = pod
+  if (worktree === null || open || !pod.workspace) {
+    return (
+      <Text muted size="xs" truncate>
+        {worktree === null ? 'The worktree of this pod is not known.' : shortPath(worktree)}
+      </Text>
+    )
+  }
+  return (
+    // Only a button has a tooltip, and it does not cut its text: in a very narrow panel it scrolls.
+    <Box direction="row" scroll="x">
+      <Button
+        size="xs"
+        variant="ghost"
+        tooltip={`Open ${worktree}`}
+        onPress={attempt(() => plugin.request('workspace.open', { pod: pod.id }))}
+      >
+        {shortPath(worktree)}
+      </Button>
+    </Box>
+  )
+}
+
+function PodDetails({ pod, open }: { pod: Pod; open: boolean }) {
   const about = pod.hint ?? explain(pod)
+  return (
+    <Stack gap="sm">
+      <Path pod={pod} open={open} />
+      {pod.problems.map((problem, i) => (
+        <Text key={i} tone="warning" size="xs">
+          {problem}
+        </Text>
+      ))}
+      {about !== null && <Text size="xs">{about}</Text>}
+      {pod.services.length > 0 && (
+        <Stack gap="xs">
+          {pod.services.map((service) => (
+            <ServiceRow key={service.name} pod={pod} service={service} />
+          ))}
+        </Stack>
+      )}
+      {pod.ports.length > 0 && (
+        <Row gap="xs" wrap>
+          {pod.ports.map((port) => (
+            <PortButton key={port.name} port={port} />
+          ))}
+        </Row>
+      )}
+    </Stack>
+  )
+}
+
+/** Collapsed, it still shows what is asked about the pod, what is being done to it and how that ended. */
+function PodCard({ pod, now }: { pod: Pod; now: View }) {
+  const { confirm, live } = now
+  const open = pod.id === now.current.pod?.id
+  const expanded = read(chosen)[pod.id] ?? open
   return (
     <Card>
       <Stack gap="sm">
-        <Row justify="between" gap="xs">
-          <Text weight="semibold" truncate>
-            {pod.name}
-          </Text>
-          <Badge tone={POD_TONES[pod.state] ?? 'neutral'}>
-            {pod.unfinished === null ? pod.state : `${pod.state}, unfinished`}
-          </Badge>
-        </Row>
-        <Text muted size="xs">
-          {worktree ?? 'The worktree of this pod is not known.'}
-        </Text>
-        {pod.problems.map((problem, i) => (
-          <Text key={i} tone="warning" size="xs">
-            {problem}
-          </Text>
-        ))}
-        {about !== null && <Text size="xs">{about}</Text>}
-        {pod.services.length > 0 && (
-          <Stack gap="xs">
-            {pod.services.map((service) => (
-              <ServiceRow key={service.name} pod={pod} service={service} />
-            ))}
-          </Stack>
-        )}
-        {pod.ports.length > 0 && (
-          <Row gap="xs" wrap>
-            {pod.ports.map((port) => (
-              <PortButton key={port.name} port={port} />
-            ))}
-          </Row>
-        )}
+        <PodHeader
+          pod={pod}
+          asked={confirm?.pod === pod.id}
+          expanded={expanded}
+          onToggle={() => choose(now, pod.id, !expanded)}
+        />
+        {expanded && <PodDetails pod={pod} open={open} />}
         {pod.operation && <OperationResult operation={pod.operation} />}
-        {confirm?.pod === pod.id ? (
-          <ConfirmDown confirm={confirm} live={live.state === 'on'} />
-        ) : (
-          worktree !== null &&
-          pod.state !== 'unknown' && (
-            <Row gap="xs">
-              {canUp && (
-                <Button
-                  size="xs"
-                  icon="play"
-                  disabled={working}
-                  onPress={attempt(() => plugin.request('pod.up', { path: worktree }))}
-                >
-                  Bring up again
-                </Button>
-              )}
-              <Button
-                size="xs"
-                variant="outline"
-                icon="stop"
-                disabled={working}
-                onPress={attempt(() => plugin.request('down.ask', { pod: pod.id }))}
-              >
-                Take down…
-              </Button>
-            </Row>
-          )
-        )}
+        {confirm?.pod === pod.id && <ConfirmDown confirm={confirm} live={live.state === 'on'} />}
       </Stack>
     </Card>
   )

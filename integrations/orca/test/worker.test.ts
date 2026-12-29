@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import type { Fields } from '../src/contract.ts'
-import { about, exited, FEATURE, FEATURE_POD, FIX, launch, looked, PLAIN, REMOTE, snapshot, started, TWO, type Row } from './harness.ts'
+import { about, BRANCH, exited, FEATURE, FEATURE_POD, FIX, launch, looked, PLAIN, REMOTE, snapshot, started, TWO, type Row } from './harness.ts'
 import { alive, event, pause, recorded, until, work, type Answers } from './recorded.ts'
 
 test('shows the pod of the current workspace first, and does nothing but look', async () => {
@@ -21,6 +21,33 @@ test('shows the pod of the current workspace first, and does nothing but look', 
   assert.equal(standIn.callsOf('events').length, 1)
   assert.deepEqual(orca.callsOf('notifications.show'), [])
   assert.match(String(orca.callsOf('statusBar.update').at(-1)?.text), /^pods \d/)
+})
+
+test('tells of another pod why it is degraded, and asks that only of the degraded ones', async () => {
+  const ls = structuredClone(recorded('ls-two'))
+  const other = (ls.document.pods as Fields[]).find((pod) => pod.worktree === BRANCH.path)!
+  other.state = 'degraded'
+  const status = structuredClone(recorded('status-degraded'))
+  ;(status.document.pod as Fields).id = other.id
+  const { standIn, orca } = launch({ ...TWO, ls, [`status ${BRANCH.path}`]: status })
+  const pod = await orca.sees('the pods', (now) => looked(now) && now.others[0])
+  assert.match(pod.problems.join(), /service worker/)
+  assert.match(pod.hint ?? '', /branchpod up/)
+  assert.deepEqual(pod.services.map((one) => one.name), ['web', 'worker'])
+
+  // Another one was made there meanwhile.
+  ;(status.document.pod as Fields).id = 'another'
+  standIn.answer({ [`status ${BRANCH.path}`]: status })
+  await orca.request('view.refresh')
+  assert.deepEqual(orca.view.others[0]?.problems, [])
+
+  standIn.answer({ ls: recorded('ls-two') })
+  await orca.request('view.refresh')
+  await standIn.quiet()
+  const asked = (): number => standIn.callsOf('status').filter((args) => args[1] === BRANCH.path).length
+  const before = asked()
+  await orca.request('view.refresh')
+  assert.equal(asked(), before)
 })
 
 test('an event shows at once and makes it look again; a heartbeat does not', async () => {

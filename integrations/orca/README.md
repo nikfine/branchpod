@@ -3,8 +3,12 @@
 Shows the pods of your [Orca](https://github.com/stablyai/orca) workspaces, and brings them up and down.
 
 - **Panel** in the right sidebar: the pod of the current workspace first, then all others in this branchpod home, with
-  their state, services and ports. A button opens a port in the browser, another one the log of a service in a new
-  terminal tab. For a workspace without a pod it says why, or offers to bring one up.
+  their state, services and ports. The dot before the name is green for a healthy pod; any other state has a word next
+  to it, and the expanded card of a degraded pod says what is wrong. The icons at the right bring a degraded pod up
+  again, take a pod down, and expand or collapse its card. At first only the card of the current workspace is expanded;
+  Orca keeps what you choose. A press on the path of another pod opens its workspace. A button opens a port in the
+  browser, another one the log of a service in a new terminal tab. For a workspace without a pod the panel says why, or
+  offers to bring one up.
 - **Status bar**: how many pods there are and how many may be (`pods 2/4`), as a warning when another one does not fit.
 - **Command palette**: bring up, take down, follow the log, look again, each for the current workspace.
 - **Notifications**: a service ended by itself, or `up` was refused at the limit.
@@ -26,7 +30,7 @@ question that was on the screen. If the pod has changed by then, the plugin asks
 - `branchpod` on the `PATH` that Orca has. Restart Orca after installing it.
 - `branchpod` 0.5.0 or newer for a live view. With 0.4.0, which has no `events`, the panel says so and shows only what it
   finds when you open or refresh it, switch the workspace or use its buttons. It then has no notifications of services
-  that ended, and lists services only for the current workspace.
+  that ended, and lists services only for the current workspace and for degraded pods.
 
 ## Install
 
@@ -74,6 +78,7 @@ account, not a sandbox. Beyond that it asks for:
 | Capability | What for |
 |---|---|
 | `workspace:read` | Which workspace is open, and the paths of all, to find the pod of each |
+| `workspace:write` | Opening the workspace of a pod when you press its path. Orca has no smaller capability for that: this one also covers renaming workspaces, hiding projects, focusing terminals, opening files and running Orca's own commands, none of which the plugin does |
 | `terminal:send` | Opening a terminal tab with `branchpod logs -f <service>`. It types into no other terminal |
 | `notifications:show` | The two notifications above |
 | `settings:own` | Reading its own two settings |
@@ -98,7 +103,9 @@ It runs `ls`, `status`, `usage` and one `events` to look, and `up` and `down` wh
 - That another `branchpod` command is at work on a pod may show late or not at all, as its start is no event. Its end
   shows within 30 seconds. What happened while the connection to `branchpod events` was lost is shown, but not notified.
 - How many pods may be is known only while a worktree with a branchpod configuration is open.
-- A log opens in the background: Orca lets a plugin focus a terminal only with a wider capability. The palette cannot
-  open a port, as Orca allows a plugin to open the browser only right after a press in a panel.
+- A log opens in the background: the plugin does not switch to it. The palette cannot open a port, as Orca allows a
+  plugin to open the browser only right after a press in a panel.
+- Orca has tooltips only for buttons. So the full path of a pod is not shown for the open workspace, nor for a pod that
+  has no workspace in Orca, until you are asked about taking it down.
 - Ports open as `http://localhost:<port>`: `branchpod` knows no scheme or path.
 - `gc`, `prune` and a "restart" are left to the command line, because they delete more than one confirmation can name.

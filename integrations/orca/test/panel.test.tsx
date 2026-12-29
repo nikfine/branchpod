@@ -9,22 +9,27 @@ import { views } from './views.ts'
 /** The requests of the panel, except for the first one. */
 type Asked = { name: string; input: unknown }[]
 
-async function open(view: View, requests: Record<string, unknown> = {}): Promise<{ drawn: TestPanel; asked: Asked }> {
+async function open(view: View, requests: Record<string, unknown> = {}, cards = {}): Promise<{ drawn: TestPanel; asked: Asked }> {
   const asked: Asked = []
   const note = (name: string) => (input: unknown) => {
     asked.push({ name, input })
     return null
   }
-  const names = ['pod.up', 'down.ask', 'down.cancel', 'down.confirm', 'operation.dismiss', 'logs.open']
+  const names = ['pod.up', 'down.ask', 'down.cancel', 'down.confirm', 'operation.dismiss', 'logs.open', 'workspace.open']
   const host = mockHost({
     requests: { ...Object.fromEntries(names.map((name) => [name, note(name)])), 'view.get': view, ...requests },
     results: { 'shell.openExternal': { opened: true } }
   })
-  return { drawn: await mount(panel, { host }), asked }
+  return { drawn: await mount(panel, { host, persisted: { plugin: { cards } } }), asked }
 }
 
 const text = (drawn: TestPanel): string => JSON.stringify(drawn.tree())
 const buttons = (drawn: TestPanel): string[] => drawn.findAll({ type: 'Button' }).map((one) => one.text)
+const icons = (drawn: TestPanel): string[] => drawn.findAll({ type: 'IconButton' }).map((one) => one.label ?? '')
+const other = views.other_degraded.others[0]!
+const LONG = other.name
+/** As if a person had expanded the card of the other pod. */
+const EXPANDED = { [other.id]: true }
 
 test('every state is drawn without an error, a warning or a refusal', async () => {
   for (const [name, view] of Object.entries(views)) {
@@ -43,15 +48,14 @@ test('each state says what is the matter', async () => {
     too_old: /too old.*0\.5\.0/,
     schema: /too new.*Update the plugin/,
     failed: /pods are not known.*code 101/,
-    healthy: /healthy/,
     degraded: /degraded.*service worker: exited.*branchpod up.*exited, code 3/,
     busy: /busy.*at work on this pod/,
-    unfinished: /degraded.*unfinished.*would delete \.env.*teardown of app/,
+    unfinished: /unfinished.*would delete \.env.*teardown of app/,
     not_listed: /lists only a part/,
     up_incomplete: /only half up.*would delete \.env.*teardown of app/,
     confirming_again: /has changed since you were asked.*another BRANCHPOD_HOME/,
     confirming_not_live: /no live events now.*looks the same.*moment before the teardown.*another BRANCHPOD_HOME.*went well/,
-    orphaned: /orphaned.*worktree is gone/,
+    orphaned: /orphaned/,
     no_workspace: /No workspace is open/,
     not_local: /on another host/,
     not_a_worktree: /not a git worktree/,
@@ -79,23 +83,29 @@ test('offers only what fits the state, and nothing that hides a down', async () 
   const offered: Record<string, string[]> = {}
   for (const [name, view] of Object.entries(views)) {
     const { drawn } = await open(view)
-    offered[name] = buttons(drawn)
+    offered[name] = [...buttons(drawn), ...icons(drawn)]
     for (const one of offered[name]) all.add(one.replace(/ \d+$/, ''))
     await drawn.unmount()
   }
   const has = (name: keyof typeof views, button: string): boolean => offered[name]?.includes(button) ?? false
   assert.ok(has('no_pod', 'Bring up a pod'))
-  assert.ok(has('degraded', 'Bring up again'))
+  assert.ok(has('degraded', 'Bring up feature again'))
   for (const name of ['unfinished', 'left', 'healthy', 'orphaned', 'no_config', 'not_local'] as const) {
-    assert.ok(!has(name, 'Bring up a pod') && !has(name, 'Bring up again'), name)
+    assert.ok(!has(name, 'Bring up a pod') && !has(name, 'Bring up feature again'), name)
   }
-  assert.deepEqual([...all].sort(), [
+  const verbs = [...all].map((one) => one.replace(/(Bring up|Take down|Expand|Collapse) (?!a pod).*?( again|…|)$/, '$1 *$2'))
+  assert.deepEqual([...new Set(verbs)].sort(), [
+    'Bring up * again',
     'Bring up a pod',
-    'Bring up again',
     'Cancel',
+    'Collapse *',
     'Dismiss',
-    'Take down feature',
-    'Take down…',
+    'Expand *',
+    'Open the log of web in a terminal',
+    'Open the log of worker in a terminal',
+    'Refresh',
+    'Take down *',
+    'Take down *…',
     'api',
     'web'
   ])
@@ -103,14 +113,14 @@ test('offers only what fits the state, and nothing that hides a down', async () 
 
 test('nothing can be pressed for a pod while branchpod is at work on it', async () => {
   const { drawn } = await open(views.busy)
-  assert.equal(drawn.find({ text: 'Take down…' })?.disabled, true)
+  assert.equal(drawn.find({ label: 'Take down feature…' })?.disabled, true)
   const other = await open(views.bringing_up)
   assert.equal(other.drawn.find({ text: 'Bring up a pod' })?.disabled, true)
 })
 
 test('down is confirmed at the pod, with the worktree and what is deleted', async () => {
   const { drawn, asked } = await open(views.healthy)
-  await drawn.press({ text: 'Take down…' })
+  await drawn.press({ label: 'Take down feature…' })
   const pod = views.confirming.confirm!.pod
   assert.deepEqual(asked, [{ name: 'down.ask', input: { pod } }])
 
@@ -136,6 +146,127 @@ test('the question names every file, however many', async () => {
   assert.deepEqual([drawn.errors, drawn.warnings], [[], []])
 })
 
+test('a healthy pod has only a dot, any other state a word, too, and the toolbar has the state as its name', async () => {
+  const states = { healthy: 'success', degraded: 'warning', unfinished: 'warning', busy: 'accent', orphaned: 'warning' }
+  for (const [name, tone] of Object.entries(states)) {
+    const view = structuredClone(views[name as keyof typeof states])
+    if (name === 'orphaned') Object.assign(view.current, { pod: null, state: 'no_pod' })
+    view.others = view.others.filter((one) => name === 'orphaned' && one.state === name).slice(0, 1)
+    const { drawn } = await open(view)
+    assert.equal(drawn.find({ type: 'Text', text: '●' })?.props.tone, tone, name)
+    assert.equal(drawn.find({ type: 'Text', text: name }) !== null, name !== 'healthy', name)
+    const pod = view.current.pod ?? view.others[0]!
+    assert.ok(drawn.find({ type: 'Toolbar', label: `${pod.name}: ${name}` }), name)
+    await drawn.unmount()
+  }
+  const orphan = views.orphaned.others.find((one) => one.state === 'orphaned')!
+  const { drawn } = await open(views.orphaned, {}, { [orphan.id]: true })
+  assert.match(text(drawn), /worktree is gone/)
+  // What is at work comes before what is unfinished.
+  const view = structuredClone(views.busy)
+  view.current.pod!.unfinished = 'down'
+  assert.ok((await open(view)).drawn.find({ type: 'Toolbar', label: 'feature: busy' }))
+})
+
+test('a pod without a known worktree or state offers nothing but its details', async () => {
+  for (const change of [{ worktree: null }, { state: 'unknown' }]) {
+    const view = structuredClone(views.other_degraded)
+    Object.assign(view.others[0]!, change)
+    view.current.pod = null
+    const { drawn } = await open(view)
+    assert.deepEqual(icons(drawn), ['Refresh', `Expand ${LONG}`])
+    await drawn.unmount()
+  }
+})
+
+test('at first only the card of the open workspace is expanded', async () => {
+  const { drawn } = await open(views.other_degraded)
+  assert.ok(drawn.find({ label: 'Collapse feature' }))
+  assert.ok(drawn.find({ label: `Expand ${LONG}` }))
+  assert.ok(drawn.find({ text: 'web 8010' }))
+  assert.match(text(drawn), /degraded/)
+  assert.doesNotMatch(text(drawn), /service worker: exited/)
+
+  await drawn.press({ label: `Expand ${LONG}` })
+  assert.match(text(drawn), /service worker: exited.*branchpod up/)
+  await drawn.press({ label: `Collapse ${LONG}` })
+  assert.doesNotMatch(text(drawn), /service worker: exited/)
+})
+
+test('a chosen card stays so in another workspace and over a restart, until its pod is gone', async () => {
+  const { drawn } = await open(views.other_degraded, {}, { gone: true })
+  await drawn.press({ label: 'Collapse feature' })
+  const id = views.other_degraded.current.pod!.id
+  assert.deepEqual(drawn.persisted.plugin.cards, { [id]: false })
+  assert.equal(drawn.find({ text: 'web 8010' }), null)
+
+  // The other workspace is opened, then the first one again.
+  const { current, others } = views.other_degraded
+  await drawn.post('view.changed', { ...views.other_degraded, current: { ...current, pod: others[0]! }, others: [current.pod!] })
+  assert.ok(drawn.find({ label: `Collapse ${LONG}` }))
+  assert.ok(drawn.find({ label: 'Expand feature' }))
+  await drawn.post('view.changed', views.other_degraded)
+  assert.ok(drawn.find({ label: 'Expand feature' }))
+
+  const again = await open(views.other_degraded, {}, { [id]: false })
+  assert.ok(again.drawn.find({ label: 'Expand feature' }))
+})
+
+test('a collapsed card shows a question, a command at work and a failure', async () => {
+  const asked = await open(views.other_confirming)
+  assert.ok(asked.drawn.find({ label: 'Expand feature' }))
+  assert.ok(asked.drawn.find({ text: 'Take down feature' }))
+  assert.match(text(asked.drawn), /deleted from the worktree.*\.env/)
+
+  const left = await open(views.other_down_left)
+  assert.ok(left.drawn.find({ label: 'Expand feature' }))
+  assert.match(text(left.drawn), /is left.*command app/)
+
+  const view = structuredClone(views.other_degraded)
+  view.others[0]!.operation = views.bringing_up.current.operation
+  const working = await open(view)
+  assert.ok(working.drawn.find({ label: `Expand ${LONG}` }))
+  assert.match(text(working.drawn), /starting web/)
+  assert.equal(working.drawn.find({ label: `Take down ${LONG}…` })?.disabled, true)
+})
+
+test('the path of another pod opens its workspace, and the worker is told only the pod', async () => {
+  const { drawn, asked } = await open(views.other_degraded, {}, EXPANDED)
+  await drawn.press({ type: 'Button', text: /ветка-é$/ })
+  assert.deepEqual(asked, [{ name: 'workspace.open', input: { pod: other.id } }])
+  assert.equal(drawn.find({ type: 'Button', text: /ветка-é$/ })?.props.tooltip, `Open ${other.worktree}`)
+})
+
+test('the path is plain text for the open workspace and for a pod without one', async () => {
+  const { drawn } = await open(views.other_unmatched, {}, EXPANDED)
+  const paths = [/feature-x$/, /ветка-é$/]
+  for (const path of paths) {
+    assert.equal(drawn.find({ type: 'Button', text: path }), null)
+    assert.ok(drawn.findAll({ type: 'Text', text: path }).some((one) => one.props.truncate === true))
+  }
+})
+
+test('a workspace that cannot be opened says why', async () => {
+  const refuse = () => {
+    throw hostError('not_found', 'there is no such workspace')
+  }
+  const { drawn } = await open(views.other_degraded, { 'workspace.open': refuse }, EXPANDED)
+  await drawn.press({ type: 'Button', text: /ветка-é$/ })
+  assert.match(text(drawn), /did not work.*no such workspace/)
+})
+
+test('a long name is cut and cannot push the buttons away', async () => {
+  const { drawn } = await open(views.other_degraded)
+  assert.equal(drawn.find({ type: 'Text', text: LONG })?.props.truncate, true)
+  type Node = ReturnType<TestPanel['tree']>
+  const fixed = (node: Node): string[] => {
+    if (node === null || typeof node === 'string') return []
+    if (node.type === 'Box' && node.props?.shrink === false) return [JSON.stringify(node)]
+    return (node.children ?? []).flatMap(fixed)
+  }
+  assert.ok(fixed(drawn.tree()).some((box) => box.includes(`Take down ${LONG}…`)))
+})
+
 test('up, logs and results are passed to the worker', async () => {
   const { drawn, asked } = await open(views.up_refused)
   await drawn.press({ text: 'Bring up a pod' })
@@ -144,9 +275,12 @@ test('up, logs and results are passed to the worker', async () => {
     { name: 'pod.up', input: { path: work('fix') } },
     { name: 'operation.dismiss', input: { path: work('fix') } }
   ])
-  const other = await open(views.healthy)
-  await other.drawn.press({ label: 'Open the log of web in a terminal' })
-  assert.deepEqual(other.asked, [{ name: 'logs.open', input: { pod: views.healthy.current.pod!.id, service: 'web' } }])
+  const healthy = await open(views.healthy)
+  await healthy.drawn.press({ label: 'Open the log of web in a terminal' })
+  assert.deepEqual(healthy.asked, [{ name: 'logs.open', input: { pod: views.healthy.current.pod!.id, service: 'web' } }])
+  const degraded = await open(views.degraded)
+  await degraded.drawn.press({ label: 'Bring up feature again' })
+  assert.deepEqual(degraded.asked, [{ name: 'pod.up', input: { path: work('feature-x') } }])
 })
 
 test('a port opens in the browser, right after the press', async () => {
@@ -164,10 +298,10 @@ test('a refused press says why, until the next one', async () => {
       return null
     }
   })
-  await drawn.press({ text: 'Take down…' })
+  await drawn.press({ label: 'Take down feature…' })
   assert.match(text(drawn), /did not work.*at work on feature/)
   refuse = false
-  await drawn.press({ text: 'Take down…' })
+  await drawn.press({ label: 'Take down feature…' })
   assert.ok(!text(drawn).includes('did not work'))
 })
 

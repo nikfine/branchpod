@@ -7,6 +7,7 @@ import { pathKey } from '../src/paths.ts'
 import { document, events, recorded, work } from './recorded.ts'
 
 const feature: Workspace = { id: 'ws-1', name: 'feature', path: work('feature-x') }
+const branch: Workspace = { id: 'ws-2', name: 'a-branch-with-a-name-that-is-much-too-long-for-the-card', path: work('ветка-é') }
 const fix: Workspace = { id: 'ws-3', name: 'fix', path: work('fix') }
 
 function looked(workspace: Workspace, status: string, more: Partial<Extract<Look, { state: 'looked' }>> = {}): Look {
@@ -26,6 +27,7 @@ function view(changes: Partial<Facts>): View {
     tool: { state: 'ready', message: '' },
     live: { state: 'on', message: '' },
     pods,
+    degraded: new Map(),
     workspaces: new Map(pods.flatMap((pod) => (pod.worktree === feature.path ? [[pod.id, feature]] : []))),
     streamed: null,
     look: looked(feature, 'status-healthy'),
@@ -59,6 +61,22 @@ function streamed(): StreamedPods {
   return pods
 }
 
+/** The pod of another workspace, which is degraded, next to a healthy one. */
+function otherDegraded(): Partial<Facts> {
+  const pods = readList(document('ls-two')).map((pod) => (pod.worktree === branch.path ? { ...pod, state: 'degraded' } : pod))
+  const other = pods.find((pod) => pod.worktree === branch.path)
+  const own = pods.find((pod) => pod.worktree === feature.path)
+  if (!other || !own) throw new Error('ls-two has other pods')
+  return {
+    pods,
+    degraded: new Map([[other.id, readStatus(document('status-degraded'))]]),
+    workspaces: new Map([
+      [own.id, feature],
+      [other.id, branch]
+    ])
+  }
+}
+
 /** The pod of the feature worktree as `ls` has it when `status` answers with `name`. */
 function own(name: string, state: string): Partial<Facts> {
   const status = readStatus(document(name))
@@ -75,6 +93,14 @@ export const views = {
   failed: failure('failed', '`branchpod ls` ended with code 101 and no document.'),
   healthy: view({ streamed: streamed() }),
   degraded: view(own('status-degraded', 'degraded')),
+  other_degraded: view(otherDegraded()),
+  other_unmatched: view({ ...otherDegraded(), workspaces: new Map() }),
+  other_confirming: view({ ...otherDegraded(), look: { state: 'none', truncated: false }, confirm: question }),
+  other_down_left: view({
+    ...own('status-left', 'degraded'),
+    look: { state: 'none', truncated: false },
+    operations: operation(feature.path, downResult('feature', feature.path, answer('down-left')))
+  }),
   busy: view(own('status-busy', 'busy')),
   unfinished: view(own('status-unfinished', 'degraded')),
   left: view(own('status-left', 'degraded')),

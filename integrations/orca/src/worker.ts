@@ -13,6 +13,7 @@ import {
   readUsage,
   text,
   type Fields,
+  type ListedPod,
   type Status,
   type StreamedPods
 } from './contract.ts'
@@ -76,6 +77,7 @@ export function start(orca: OrcaWorkerApi, options: Options): { stop(): void } {
     tool: { state: 'starting', message: 'Looking for branchpod.' },
     live: { state: 'starting', message: '' },
     pods: [],
+    degraded: new Map(),
     workspaces: new Map(),
     streamed: null,
     look: { state: 'looking' },
@@ -180,6 +182,20 @@ export function start(orca: OrcaWorkerApi, options: Options): { stop(): void } {
     return { look: closer, answered: status.ok && usage.ok }
   }
 
+  /** `ls` has only the state. Why a pod is degraded is told by `status`, one call for each such pod. */
+  async function lookAtDegraded(pods: ListedPod[]): Promise<Map<string, Status>> {
+    const found = await Promise.all(
+      pods.map(async ({ id, state, worktree }): Promise<[string, Status][]> => {
+        if (state !== 'degraded' || worktree === null) return []
+        const answer = await ask(['status', worktree])
+        if (!answer.ok || readFailure(answer.document)) return []
+        const status = readStatus(answer.document)
+        return status.pod === id ? [[id, status]] : []
+      })
+    )
+    return new Map(found.flat())
+  }
+
   const TOOL_STATES = { missing: 'missing', usage: 'too_old', schema: 'schema', failed: 'failed' } as const
   const toolProblem = ({ state, message }: Problem): View['tool'] => ({ state: TOOL_STATES[state], message })
 
@@ -215,9 +231,12 @@ export function start(orca: OrcaWorkerApi, options: Options): { stop(): void } {
       return facts.tool.state === 'failed'
     }
     const pods = readList(listed.document)
-    const [workspaces, closer] = await Promise.all([matchPods(pods, local), lookCloser(look)])
+    // The one of the open workspace is looked at anyway.
+    const open = look.state === 'looked' ? pathKey(look.workspace.path) : null
+    const others = pods.filter((pod) => pod.worktree === null || pathKey(pod.worktree) !== open)
+    const [workspaces, closer, degraded] = await Promise.all([matchPods(pods, local), lookCloser(look), lookAtDegraded(others)])
     if (outdated()) return false
-    Object.assign(facts, { pods, workspaces, look: closer.look, tool: { state: 'ready', message: '' } })
+    Object.assign(facts, { pods, degraded, workspaces, look: closer.look, tool: { state: 'ready', message: '' } })
     // Another one with the same id may come. The question was not about that.
     if (facts.confirm && !pods.some((pod) => pod.id === facts.confirm?.pod)) setConfirmation(null)
     return !closer.answered || pods.some((pod) => pod.state === 'busy')
@@ -504,6 +523,12 @@ export function start(orca: OrcaWorkerApi, options: Options): { stop(): void } {
     })
   }
 
+  async function openWorkspace(id: string): Promise<void> {
+    const workspace = facts.workspaces.get(id)
+    if (!workspace) throw refused('Orca has no workspace for this pod any more.')
+    await orca.host.call('workspace.open', { workspaceId: workspace.id })
+  }
+
   // Requests of the panel.
 
   orca.panels.handle('view.get', () => {
@@ -534,6 +559,10 @@ export function start(orca: OrcaWorkerApi, options: Options): { stop(): void } {
     const key = pathKey(path)
     if (facts.operations.get(key)?.state !== 'running') facts.operations.delete(key)
     show()
+    return null
+  })
+  orca.panels.handle('workspace.open', async ({ pod }) => {
+    await openWorkspace(pod)
     return null
   })
   orca.panels.handle('logs.open', async ({ pod, service }) => {

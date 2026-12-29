@@ -18,6 +18,7 @@ function after(operation: Operation): View {
     tool: { state: 'ready', message: '' },
     live: { state: 'on', message: '' },
     pods,
+    degraded: new Map(),
     workspaces: new Map(pods.map((pod) => [pod.id, linked])),
     streamed: null,
     look: { state: 'looked', workspace: linked, status, usage: null, failure: null },

@@ -32,6 +32,8 @@ type Handler = (input: never) => unknown
 export class Orca {
   focused: Row | null
   broken = false
+  /** Why it does not open a workspace. */
+  closed: string | null = null
   truncated = false
   rows: Row[] = [FEATURE, BRANCH, FIX, PLAIN, REMOTE]
   settings: Record<string, unknown> = { branchpodHome: '', environment: '' }
@@ -58,6 +60,7 @@ export class Orca {
         if (this.broken) throw new Error('rate limited')
         if (method === 'workspace.readContext') return this.context()
         if (method === 'workspace.list') return { workspaces: this.rows, truncated: this.truncated }
+        if (method === 'workspace.open' && this.closed !== null) throw new Error(this.closed)
         return {}
       }
     },

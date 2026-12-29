@@ -22,7 +22,7 @@ export type Pod = {
   /** Of the workspace, or the last part of the path if Orca has none for it. */
   name: string
   worktree: string | null
-  /** Whether Orca has a workspace for it, where a terminal can be opened. */
+  /** Whether Orca has a workspace for it, which can be opened, also with a terminal in it. */
   workspace: boolean
   /** As `branchpod ls` has it: healthy, degraded, busy, orphaned, unknown, or something newer. */
   state: string
@@ -104,6 +104,8 @@ declare module 'orca' {
     'down.confirm': { input: { question: string }; output: null }
     /** Removes the result of the last `up` or `down` from the view. */
     'operation.dismiss': { input: { path: string }; output: null }
+    /** Shows the workspace of the pod in Orca. */
+    'workspace.open': { input: { pod: string }; output: null }
     'logs.open': { input: { pod: string; service: string }; output: null }
   }
   interface PluginPanelEvents {
