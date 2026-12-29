@@ -130,14 +130,14 @@ function Files({ files }: { files: string[] }) {
   )
 }
 
-function ConfirmDown({ confirm }: { confirm: Confirmation }) {
+function ConfirmDown({ confirm, live }: { confirm: Confirmation; live: boolean }) {
   const { files, commands } = confirm
   return (
     <Callout tone="danger" title={`Take down the pod of ${confirm.name}?`}>
       <Stack gap="sm">
-        {confirm.changed && (
+        {confirm.note !== null && (
           <Text size="xs" weight="semibold">
-            This pod has changed since you were asked. Nothing was deleted: look again.
+            {confirm.note}
           </Text>
         )}
         <Text size="xs">{confirm.worktree}</Text>
@@ -160,13 +160,22 @@ function ConfirmDown({ confirm }: { confirm: Confirmation }) {
             {confirm.warning}
           </Text>
         )}
+        {!live && (
+          <Text size="xs">
+            There are no live events now. If another pod that looks the same is made here before you answer, or in the
+            moment before the teardown starts, it is that one that goes, without another question.
+            {commands.length > 0 &&
+              confirm.warning === null &&
+              ' If your terminals use another BRANCHPOD_HOME or another Docker than this plugin, the teardown may delete the containers of the pod there, even if bringing this one up went well.'}
+          </Text>
+        )}
         <Text size="xs">Its services are stopped. The worktree itself and its branch stay.</Text>
         <Row gap="xs" wrap>
           <Button
             size="xs"
             variant="solid"
             tone="danger"
-            onPress={attempt(() => plugin.request('down.confirm', { pod: confirm.pod }))}
+            onPress={attempt(() => plugin.request('down.confirm', { question: confirm.id }))}
           >
             Take down {confirm.name}
           </Button>
@@ -218,7 +227,8 @@ function PortButton({ port }: { port: Port }) {
   )
 }
 
-function PodCard({ pod, confirm }: { pod: Pod; confirm: Confirmation | null }) {
+function PodCard({ pod, now }: { pod: Pod; now: View }) {
+  const { confirm, live } = now
   const { worktree } = pod
   const working = pod.state === 'busy' || pod.operation?.state === 'running'
   const canUp = pod.state === 'degraded' && pod.unfinished === null
@@ -259,7 +269,7 @@ function PodCard({ pod, confirm }: { pod: Pod; confirm: Confirmation | null }) {
         )}
         {pod.operation && <OperationResult operation={pod.operation} />}
         {confirm?.pod === pod.id ? (
-          <ConfirmDown confirm={confirm} />
+          <ConfirmDown confirm={confirm} live={live.state === 'on'} />
         ) : (
           worktree !== null &&
           pod.state !== 'unknown' && (
@@ -294,7 +304,7 @@ function PodCard({ pod, confirm }: { pod: Pod; confirm: Confirmation | null }) {
 function CurrentWorkspace({ now }: { now: View }) {
   const { current } = now
   const { path, operation } = current
-  if (current.pod) return <PodCard pod={current.pod} confirm={now.confirm} />
+  if (current.pod) return <PodCard pod={current.pod} now={now} />
   if (current.state === 'looking') return <Spinner label={current.message} />
   return (
     <Stack gap="sm">
@@ -383,7 +393,7 @@ export default function Panel() {
           <CurrentWorkspace now={now} />
           {now.others.length > 0 && <Heading level={2}>Other pods</Heading>}
           {now.others.map((pod) => (
-            <PodCard key={pod.id} pod={pod} confirm={now.confirm} />
+            <PodCard key={pod.id} pod={pod} now={now} />
           ))}
         </Stack>
       )}

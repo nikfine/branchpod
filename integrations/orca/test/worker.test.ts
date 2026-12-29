@@ -190,7 +190,7 @@ test('every command gets the home and the variables of the settings', async () =
   await orca.request('pod.up', { path: FEATURE.path })
   await until('the up', () => orca.view.current.pod?.operation === null && standIn.callsOf('up').length === 1)
   await orca.request('down.ask', { pod: FEATURE_POD })
-  await orca.request('down.confirm', { pod: FEATURE_POD })
+  await orca.answer()
   await until('the down', () => standIn.callsOf('down').length === 1)
   const calls = standIn.calls()
   for (const command of ['events', 'ls', 'status', 'usage', 'up', 'down']) assert.ok(standIn.callsOf(command).length > 0, command)
@@ -213,6 +213,23 @@ test('runs nothing while a setting is wrong or not known', async () => {
   assert.deepEqual(other.standIn.calls(), [])
   other.orca.broken = false
   await other.orca.sees('the pods', looked)
+})
+
+test('what was looked up in the old home is not shown after another one was set', async () => {
+  const { standIn, orca } = launch(TWO)
+  await orca.sees('the pods', looked)
+  await standIn.quiet()
+  const looks = standIn.callsOf('ls').length
+  standIn.answer({ ls: { ...recorded('ls-two'), held: true } })
+  const old = orca.request('view.refresh')
+  await until('the old look', () => standIn.callsOf('ls').length > looks)
+  standIn.answer({ ls: recorded('ls-empty'), [`status ${FEATURE.path}`]: recorded('status-no-pod') })
+  const posts = orca.posts.length
+  orca.set({ branchpodHome: work('pods') })
+  standIn.release()
+  await old
+  await orca.sees('the new home', (now) => looked(now) && now.current.state === 'no_pod')
+  assert.ok(orca.posts.slice(posts).every((one) => one.current.pod === null && one.others.length === 0))
 })
 
 test('another home ends the stream and the question of the old one', async () => {

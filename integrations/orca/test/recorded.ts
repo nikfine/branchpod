@@ -44,7 +44,17 @@ export function event(kind: string, service?: string): Fields {
 
 export type Answers = Record<string, { code: number; document?: Fields; stdout?: string; stderr?: string; held?: boolean }>
 
+/** Processes that this one has started, also those that did not get to note their call yet. */
+const children = (): number => process.getActiveResourcesInfo().filter((one) => one === 'ProcessWrap').length
+
 export class StandIn {
+  static readonly #all = new Set<StandIn>()
+  /** The `events` that run, of all stand-ins of this process. */
+  static #streams(): number {
+    const calls = [...StandIn.#all].flatMap((one) => one.calls())
+    return calls.filter(({ pid, args }) => args[0] === 'events' && alive(pid)).length
+  }
+
   readonly directory = mkdtempSync(join(tmpdir(), 'branchpod-orca-'))
   readonly program: Program = [
     process.execPath,
@@ -54,6 +64,7 @@ export class StandIn {
   #answers: Answers = {}
 
   constructor(answers: Answers) {
+    StandIn.#all.add(this)
     this.answer(answers)
   }
 
@@ -77,12 +88,14 @@ export class StandIn {
 
   /** Waits until nothing but `events` runs, and nothing else is started for a while. */
   async quiet(): Promise<void> {
+    let since = performance.now()
     let calls = -1
-    while (calls !== this.calls().length) {
-      calls = this.calls().length
-      await pause(300)
-      await until('the commands to end', () => this.calls().every(({ pid, args }) => args[0] === 'events' || !alive(pid)))
-    }
+    await until('the commands to end', () => {
+      const now = this.calls().length
+      if (now !== calls || children() !== StandIn.#streams()) since = performance.now()
+      calls = now
+      return performance.now() - since > 300
+    })
   }
 
   calls(): { pid: number; args: string[]; home?: string; docker?: string }[] {
@@ -99,17 +112,19 @@ export class StandIn {
   }
 
   remove(): void {
+    StandIn.#all.delete(this)
     // On Windows a process that was just ended may still hold a file of it.
     rmSync(this.directory, { recursive: true, force: true, maxRetries: 20, retryDelay: 50 })
   }
 }
 
-export async function until<T>(what: string, look: () => T | false | null | undefined, ms = 10_000): Promise<T> {
-  const end = Date.now() + ms
+/** Not by `Date`, which a test may have stopped. */
+export async function until<T>(what: string, look: () => T | false | null | undefined, ms = 20_000): Promise<T> {
+  const end = performance.now() + ms
   for (;;) {
     const found = look()
     if (found) return found
-    if (Date.now() > end) throw new Error(`waited in vain: ${what}`)
+    if (performance.now() > end) throw new Error(`waited in vain: ${what}`)
     await new Promise((resolve) => setTimeout(resolve, 10))
   }
 }

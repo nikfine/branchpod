@@ -13,8 +13,9 @@ The plugin brings nothing up or down by itself.
 
 **`down` deletes** copied files with every edit made to them, and runs the teardown of the commands in your
 configuration, which may delete containers and their data. So the plugin asks first and names the worktree, the files and
-the commands. The palette command only opens that question; the answer is given in the panel. If the pod has changed by
-then, it asks again.
+the commands. The palette command only opens that question; the answer is given in the panel, and counts only for the
+question that was on the screen. If the pod has changed by then, the plugin asks again. It
+[cannot tell in every case](#limits), so do not make the pod anew elsewhere while the question is open.
 
 > **Do you set `BRANCHPOD_HOME`, `XDG_DATA_HOME` (Linux), `DOCKER_HOST` or `DOCKER_CONTEXT` for your terminals?** Do
 > not use the plugin before you have [set them for it as well](#settings): it can delete containers of your pods.
@@ -45,7 +46,8 @@ Orca does not hand your variables on to a plugin, only a fixed few such as `PATH
 `branchpod` or the commands of your configuration need besides has to be set in Orca's Settings, under this plugin:
 
 - **Branchpod home**: what `BRANCHPOD_HOME` is in your terminals, as a full path. If they set `XDG_DATA_HOME` on Linux
-  instead, the directory `branchpod` in it.
+  instead, the directory `branchpod` in it. Nothing is filled in for `~`, `%NAME%` or `$NAME`. A path with a mistake
+  looks like a home without pods, so check that the panel shows the same pods as `branchpod ls`.
 - **Environment**: any others, one `NAME=value` per line, for example `DOCKER_HOST`, `DOCKER_CONTEXT`, `BP_MAX_PODS` or
   `BP_MIN_FREE_MEMORY`. Orca stores it as plain text, so keep secrets out of it.
 
@@ -54,6 +56,10 @@ another home it shows no pod for a worktree that has one and offers to bring one
 taken. The `down` that comes next then runs its teardown for those same names, as the pods of a worktree have the same
 id in every home: the containers of the pod from your terminal are gone, and the answer is still "Nothing is left". With
 another Docker, `down` can say the same while the containers go on running in the one it did not ask.
+
+The `up` may just as well go through: a `create` that accepts a container which is there already, as
+`docker compose up -d` does, gives the other home a healthy pod with the containers of the first. Nothing tells the plugin
+that they are not its own, and `down` deletes them with their data.
 
 After a change the plugin starts over with the new settings. It runs nothing while one of them is wrong. The terminal of
 a log is one of your own, so it uses the variables of your shell.
@@ -85,6 +91,10 @@ It runs `ls`, `status`, `usage` and one `events` to look, and `up` and `down` wh
   that, and nobody has recorded its id. A `destroy` that uses the output of `create` then fails each time, `up` refuses the
   worktree, and the container has to be removed by hand. Give containers a name with the pod in it, such as
   `bp-{{pod.id}}`, and use that name in `destroy`. Then `down` finds them.
+- **`down` may take a pod that was made anew after the question.** With live events the plugin drops the question then.
+  Without them, as with 0.4.0 or while the connection is lost, it has only what `status` says when you answer. A new pod
+  with the same names, without services and with commands that print nothing looks like the old one, and goes with its
+  data. Even with events a moment is left between that last look and the start of `down`.
 - That another `branchpod` command is at work on a pod may show late or not at all, as its start is no event. Its end
   shows within 30 seconds. What happened while the connection to `branchpod events` was lost is shown, but not notified.
 - How many pods may be is known only while a worktree with a branchpod configuration is open.

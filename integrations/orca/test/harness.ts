@@ -33,6 +33,7 @@ export class Orca {
   focused: Row | null
   broken = false
   truncated = false
+  rows: Row[] = [FEATURE, BRANCH, FIX, PLAIN, REMOTE]
   settings: Record<string, unknown> = { branchpodHome: '', environment: '' }
   posts: View[] = []
   calls: { method: string; params: Fields }[] = []
@@ -56,7 +57,7 @@ export class Orca {
         this.calls.push({ method, params })
         if (this.broken) throw new Error('rate limited')
         if (method === 'workspace.readContext') return this.context()
-        if (method === 'workspace.list') return { workspaces: [FEATURE, BRANCH, FIX, PLAIN, REMOTE], truncated: this.truncated }
+        if (method === 'workspace.list') return { workspaces: this.rows, truncated: this.truncated }
         return {}
       }
     },
@@ -95,6 +96,11 @@ export class Orca {
     return handler(input as never)
   }
 
+  /** The answer to a question of `down`: the one that is open, if no other is given. */
+  answer(question = this.view.confirm?.id ?? 'none'): Promise<unknown> {
+    return this.request('down.confirm', { question })
+  }
+
   get view(): View {
     const last = this.posts.at(-1)
     assert.ok(last)
@@ -108,7 +114,7 @@ export class Orca {
 }
 
 const DELAYS = { firstMs: 50, maxMs: 200, steadyMs: 60_000 }
-const TIMES = { settleMs: 20, exitedMs: 250, againMs: 100, againMaxMs: 400 }
+const TIMES = { settleMs: 20, exitedMs: 250, againMs: 100, againMaxMs: 400, readMs: 0 }
 
 const running: { worker: { stop(): void }; standIn: StandIn }[] = []
 afterEach(async () => {
@@ -126,6 +132,7 @@ export function launch(
   const standIn = new StandIn(answers)
   const orca = new Orca(focused)
   Object.assign(orca.settings, settings)
+  if (focused && !orca.rows.some((row) => row.path === focused.path)) orca.rows.push(focused)
   const worker = start(orca.api, { program: program ?? standIn.program, delays: DELAYS, times: { ...TIMES, ...times } })
   running.push({ worker, standIn })
   return { standIn, orca, worker }

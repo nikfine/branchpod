@@ -57,13 +57,15 @@ export type Current = {
 
 /** A `down` that waits for a person to confirm it. */
 export type Confirmation = {
+  /** Of the question. The answer names it, as another question may have come since it was drawn. */
+  id: string
   pod: string
   name: string
   worktree: string
   files: string[]
   commands: string[]
-  /** That the pod is another one than when the person was asked before, so that they look again. */
-  changed: boolean
+  /** That it takes the place of another question, and why, so that the person looks again. */
+  note: string | null
   /** What else there is to think of. */
   warning: string | null
 }
@@ -97,9 +99,9 @@ declare module 'orca' {
     /** Asks for the confirmation of a `down`. Deletes nothing. */
     'down.ask': { input: { pod: string }; output: null }
     'down.cancel': { output: null }
-    /** Starts the `down` that was asked for. Refused for any other pod. If the pod has changed since, it is
-     *  asked for once more instead. */
-    'down.confirm': { input: { pod: string }; output: null }
+    /** Starts the `down` that was asked for. Refused if that is not the open question any more, or if nobody can
+     *  have read it yet. If the pod has changed since, it is asked for once more instead. */
+    'down.confirm': { input: { question: string }; output: null }
     /** Removes the result of the last `up` or `down` from the view. */
     'operation.dismiss': { input: { path: string }; output: null }
     'logs.open': { input: { pod: string; service: string }; output: null }

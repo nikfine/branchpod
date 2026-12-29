@@ -1,6 +1,9 @@
 import assert from 'node:assert/strict'
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { test } from 'node:test'
-import { FEATURE_POD, FIX, launch, looked, snapshot, started, TWO } from './harness.ts'
+import { FEATURE, FEATURE_POD, FIX, launch, looked, snapshot, started, TWO } from './harness.ts'
 import { alive, pause, recorded, until, work } from './recorded.ts'
 
 test('brings a pod up when asked, and shows how it goes', async () => {
@@ -38,10 +41,13 @@ test('an up that is refused at the limit is notified, any other failure is shown
   assert.equal(orca.callsOf('notifications.show').length, 1)
 })
 
-test('the command says when an up takes long, and notifies if that fails later', async () => {
+// Where the time that Orca gives a command matters, the clock stands still: starting processes takes any time.
+
+test('the command says when an up takes long, and notifies if that fails later', async (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() })
   const { standIn, orca } = launch(
     { ...TWO, up: { ...recorded('up-incomplete'), held: true } },
-    { focused: FIX, times: { commandMs: 1500 } }
+    { focused: FIX, times: { commandMs: 300 } }
   )
   assert.match(String(await orca.commands.get('branchpod.up')!()), /takes longer/)
   assert.deepEqual(orca.callsOf('notifications.show'), [])
@@ -50,18 +56,65 @@ test('the command says when an up takes long, and notifies if that fails later',
   assert.match(String(shown?.title), /only half up/)
 })
 
-test('the up command starts nothing after Orca has given up on it', async () => {
-  const { standIn, orca } = launch({ ...TWO, up: recorded('up-created') }, { focused: FIX, times: { commandMs: 300 } })
+test('the up command starts nothing after Orca has given up on it', async (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() })
+  const { standIn, orca } = launch({ ...TWO, up: recorded('up-created') }, { focused: FIX })
   await orca.sees('fix', looked)
   await standIn.quiet()
+  const looks = standIn.callsOf('ls').length
   standIn.answer({ ls: { ...recorded('ls-two'), held: true } })
   const said = orca.commands.get('branchpod.up')!()
   said.catch(() => {})
-  await pause(400)
+  await until('the look', () => standIn.callsOf('ls').length > looks)
+  t.mock.timers.tick(20_000)
   standIn.release()
   await assert.rejects(said, /too long.*nothing was started/)
   await standIn.quiet()
   assert.deepEqual(standIn.callsOf('up'), [])
+})
+
+test('a worktree is worked on once, however its path is spelled', async (t) => {
+  const directory = realpathSync.native(mkdtempSync(join(tmpdir(), 'branchpod-orca-link-')))
+  t.after(() => rmSync(directory, { recursive: true, force: true }))
+  const [worktree, link] = [join(directory, 'worktree'), join(directory, 'link')]
+  mkdirSync(worktree)
+  symlinkSync(worktree, link, 'junction')
+  const { standIn, orca } = launch(
+    { ...TWO, ls: recorded('ls-empty'), [`status ${link}`]: recorded('status-no-pod'), up: { ...recorded('up-created'), held: true } },
+    { focused: { ...FEATURE, id: 'ws-link', path: link } }
+  )
+  await orca.sees('no pod', (now) => now.current.state === 'no_pod')
+  await orca.request('pod.up', { path: link })
+  // branchpod has the pod under the real path.
+  const ls = { pods: [{ id: FEATURE_POD, worktree, state: 'healthy', ports: {} }], schema: 1 }
+  standIn.answer({ ls: { code: 0, document: ls }, [`status ${link}`]: recorded('status-healthy') })
+  await orca.request('view.refresh')
+  assert.equal(orca.view.current.pod?.worktree, worktree)
+  await assert.rejects(orca.request('pod.up', { path: worktree }), /still bringing feature up/)
+  await assert.rejects(orca.request('down.ask', { pod: FEATURE_POD }), /still bringing feature up/)
+  standIn.release()
+  await until('the end', () => orca.view.current.pod?.operation === null)
+  assert.equal(standIn.callsOf('up').length, 1)
+})
+
+test('what ran with other settings than those of now says so', async () => {
+  const { standIn, orca } = launch({ ...TWO, up: { ...recorded('up-created'), held: true } }, { focused: FIX })
+  await orca.sees('no pod', (now) => now.current.state === 'no_pod')
+  await orca.request('pod.up', { path: FIX.path })
+  await until('the up', () => standIn.callsOf('up').length === 1)
+  orca.set({ branchpodHome: work('pods') })
+  standIn.release()
+  const done = await orca.sees('the end', ({ current }) => current.operation?.state === 'done' && current.operation)
+  assert.match(done.details.join('\n'), /before the settings.*another home/)
+
+  // So does what was over by then, and only once.
+  standIn.answer({ up: recorded('up-incomplete') })
+  await orca.request('pod.up', { path: FIX.path })
+  const failed = await orca.sees('the failure', ({ current }) => current.operation?.state === 'failed' && current.operation)
+  assert.doesNotMatch(failed.details.join('\n'), /before the settings/)
+  for (const home of [work('a'), work('b')]) orca.set({ branchpodHome: home })
+  const marked = await orca.sees('fix', ({ current }) => current.state === 'no_pod' && current.operation)
+  assert.equal(marked.details.length, failed.details.length + 1)
 })
 
 test('opens the log of a service in the workspace of its pod', async () => {

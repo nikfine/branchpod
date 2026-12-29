@@ -2,7 +2,7 @@
 import { applyEvent, readList, readStatus, readUsage, type StreamedPods } from '../src/contract.ts'
 import type { Workspace } from '../src/paths.ts'
 import type { View } from '../src/protocol.ts'
-import { buildView, downResult, upResult, warnOfOthers, type Facts, type Look } from '../src/view.ts'
+import { buildView, downResult, noteOfReplacing, upResult, warnOfOthers, type Facts, type Look } from '../src/view.ts'
 import { pathKey } from '../src/paths.ts'
 import { document, events, recorded, work } from './recorded.ts'
 
@@ -43,12 +43,13 @@ const answer = (name: string) => ({ ok: true as const, ...recorded(name) })
 const operation = (path: string, one: View['results'][number]) => new Map([[pathKey(path), one]])
 
 const question = {
+  id: 'question-1',
   pod: readStatus(document('status-healthy')).pod ?? '',
   name: feature.name,
   worktree: feature.path,
   files: ['.env'],
   commands: ['app'],
-  changed: false,
+  note: null,
   warning: null
 }
 
@@ -93,8 +94,14 @@ export const views = {
   retrying: view({ live: { state: 'retrying', message: '`branchpod events` ended (code 1).' } }),
   confirming: view({ confirm: question }),
   confirming_again: view({
-    confirm: { ...question, changed: true, warning: warnOfOthers(question), files: Array.from({ length: 120 }, (_, i) => `data/${i}`) }
+    confirm: {
+      ...question,
+      note: noteOfReplacing(question, question.pod, true),
+      warning: warnOfOthers(question),
+      files: Array.from({ length: 120 }, (_, i) => `data/${i}`)
+    }
   }),
+  confirming_not_live: view({ confirm: question, live: { state: 'unsupported', message: 'Install branchpod 0.5.0 or newer.' } }),
   up_incomplete: view({
     look: noPod,
     operations: operation(fix.path, upResult('fix', fix.path, answer('up-incomplete')).operation)

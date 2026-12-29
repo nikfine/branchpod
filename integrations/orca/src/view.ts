@@ -65,6 +65,22 @@ export function warnOfOthers({ commands }: { commands: string[] }): string | nul
     : 'If your terminals use another BRANCHPOD_HOME or another Docker than this plugin, that teardown may delete the containers of the pod there. Set both in the settings of the plugin first.'
 }
 
+/** What to say of a question that takes the place of `before`, which somebody may be about to answer. */
+export function noteOfReplacing(before: Confirmation | null, pod: string, changed: boolean): string | null {
+  if (!before) return null
+  if (before.pod !== pod) return `This question takes the place of the one about ${before.name}. Nothing was deleted.`
+  return changed
+    ? 'This pod has changed since you were asked. Nothing was deleted: look again.'
+    : 'This question takes the place of an earlier one about this pod. Nothing was deleted: look again.'
+}
+
+const OLD_SETTINGS =
+  'This ran before the settings of the plugin were changed, so it may be about another home or another Docker than what is shown now.'
+export function ofOldSettings(operation: Operation): Operation {
+  const { details } = operation
+  return details.includes(OLD_SETTINGS) ? operation : { ...operation, details: [...details, OLD_SETTINGS] }
+}
+
 /** By the path that branchpod has for the worktree, or the one that Orca has. */
 function operationOf(facts: Facts, pod: ListedPod): Operation | null {
   const found = [pod.worktree, facts.workspaces.get(pod.id)?.path]

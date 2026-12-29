@@ -50,6 +50,7 @@ test('each state says what is the matter', async () => {
     not_listed: /lists only a part/,
     up_incomplete: /only half up.*would delete \.env.*teardown of app/,
     confirming_again: /has changed since you were asked.*another BRANCHPOD_HOME/,
+    confirming_not_live: /no live events now.*looks the same.*moment before the teardown.*another BRANCHPOD_HOME.*went well/,
     orphaned: /orphaned.*worktree is gone/,
     no_workspace: /No workspace is open/,
     not_local: /on another host/,
@@ -118,11 +119,12 @@ test('down is confirmed at the pod, with the worktree and what is deleted', asyn
   assert.match(callout?.text ?? '', /\.env/)
   assert.ok(callout?.text.includes(work('feature-x')))
   assert.match(callout?.text ?? '', /with every edit.*containers and their data: app/)
+  assert.doesNotMatch(callout?.text ?? '', /live events/)
   await drawn.press({ text: 'Cancel' })
   await drawn.press({ text: 'Take down feature' })
   assert.deepEqual(asked.slice(1), [
     { name: 'down.cancel', input: undefined },
-    { name: 'down.confirm', input: { pod } }
+    { name: 'down.confirm', input: { question: views.confirming.confirm!.id } }
   ])
 })
 

@@ -1,5 +1,6 @@
 // The worker: runs branchpod, follows its events and tells the panel and the status bar what there is to see.
 // It brings nothing up or down by itself, only when a person asks for it.
+import { randomUUID } from 'node:crypto'
 import type { OrcaWorkerApi } from 'orca/worker'
 import { follow, run, type Answer, type Delays, type Problem, type Program, type Stream, type Variables } from './branchpod.ts'
 import {
@@ -18,7 +19,17 @@ import {
 import { isLocal, matchPods, pathKey, type Workspace } from './paths.ts'
 import type { Operation, Pod, View } from './protocol.ts'
 import { readSettings } from './settings.ts'
-import { buildStatusBar, buildView, downResult, upResult, warnOfOthers, type Facts, type Look } from './view.ts'
+import {
+  buildStatusBar,
+  buildView,
+  downResult,
+  noteOfReplacing,
+  ofOldSettings,
+  upResult,
+  warnOfOthers,
+  type Facts,
+  type Look
+} from './view.ts'
 
 export type Options = { program: Program; delays?: Delays; times?: Partial<typeof TIMES> }
 
@@ -32,6 +43,8 @@ const TIMES = {
   /** Whether a service that ended is replaced at once is told by the next events. */
   exitedMs: 1500,
   confirmMs: 120_000,
+  /** Nobody has read a question sooner. A second press may land on one that has just taken the place of another. */
+  readMs: 1000,
   /** Orca gives a command 30 seconds, from its beginning. */
   commandMs: 20_000,
   /** For commands that only look. `up` and `down` take as long as they take. */
@@ -362,6 +375,7 @@ export function start(orca: OrcaWorkerApi, options: Options): { stop(): void } {
     const key = pathKey(path)
     const title = kind === 'up' ? `Bringing up the pod of ${name}…` : `Taking down the pod of ${name}…`
     const running: Operation = { kind, path, state: 'running', title, details: [] }
+    const settings = configured
     facts.operations.set(key, running)
     show()
     const answer = await runConfigured([kind, path], {
@@ -378,6 +392,7 @@ export function start(orca: OrcaWorkerApi, options: Options): { stop(): void } {
     } else {
       operation = downResult(name, path, answer)
     }
+    if (configured !== settings) operation = ofOldSettings(operation)
     // What went well shows in the pod itself, unless there is something to read.
     if (kind === 'up' && operation.state === 'done' && operation.details.length === 0) facts.operations.delete(key)
     else facts.operations.set(key, operation)
@@ -398,10 +413,12 @@ export function start(orca: OrcaWorkerApi, options: Options): { stop(): void } {
   let confirmTimer: ReturnType<typeof setTimeout> | undefined
   /** `Status.identity` of what was asked about. */
   let askedAbout = ''
+  let askedAt = 0
   function setConfirmation(confirm: Facts['confirm'], identity = ''): void {
     clearTimeout(confirmTimer)
     facts.confirm = confirm
     askedAbout = identity
+    askedAt = performance.now()
     if (confirm) confirmTimer = after(times.confirmMs, () => setConfirmation(null))
     show()
   }
@@ -419,41 +436,51 @@ export function start(orca: OrcaWorkerApi, options: Options): { stop(): void } {
     }
     return status
   }
-  function showQuestion(id: string, name: string, worktree: string, status: Status, changed: boolean): void {
+  /** Every question is a new one, also about the same pod: an answer counts only for what was on the screen. */
+  function showQuestion(pod: string, name: string, worktree: string, status: Status): void {
     const { files, commands, identity } = status
+    const note = noteOfReplacing(facts.confirm, pod, identity !== askedAbout)
     const warning = status.unfinished === null ? null : warnOfOthers(status)
-    setConfirmation({ pod: id, name, worktree, files, commands, changed, warning }, identity)
+    setConfirmation({ id: randomUUID(), pod, name, worktree, files, commands, note, warning }, identity)
   }
   const busy = (name: string): Error => refused(`branchpod is at work on ${name}. Wait until it is done.`)
 
   async function askForDown(id: string): Promise<void> {
     const { name, worktree } = podToActOn(id)
     refuseAtWork(name, worktree)
+    const settings = configured
     const status = await statusForDown(id, name, worktree)
+    if (configured !== settings) throw refused('The settings of the plugin were changed meanwhile. Ask again.')
     if (status.health === 'busy') throw busy(name)
-    showQuestion(id, name, worktree, status, false)
+    showQuestion(id, name, worktree, status)
   }
 
   let checking: Facts['confirm'] = null
   /** Runs `down` if the pod is still the one that was asked about, and asks anew if not. */
-  async function confirmDown(id: string): Promise<void> {
+  async function confirmDown(question: string): Promise<void> {
     const { confirm } = facts
-    if (confirm?.pod !== id) throw refused('This was not asked for, or too long ago. Ask again.')
+    if (!confirm) throw refused('This was not asked for, or too long ago. Ask again.')
+    if (confirm.id !== question) {
+      throw refused('Another question has taken the place of the one you answered. Nothing was deleted: read the new one.')
+    }
     // Pressed twice.
     if (checking === confirm) return
+    if (performance.now() - askedAt < times.readMs) {
+      throw refused('This question has only just come. Nothing was deleted: read it, then press again.')
+    }
     checking = confirm
     try {
-      const { name, worktree } = confirm
+      const { pod: id, name, worktree } = confirm
       refuseAtWork(name, worktree)
       const identity = askedAbout
       const status = await statusForDown(id, name, worktree)
       if (facts.confirm !== confirm) throw refused('The pod has changed, or the question was closed. Ask again.')
       if (status.health === 'busy') {
-        showQuestion(id, name, worktree, status, true)
+        showQuestion(id, name, worktree, status)
         throw busy(name)
       }
       if (status.identity !== identity) {
-        showQuestion(id, name, worktree, status, true)
+        showQuestion(id, name, worktree, status)
         return
       }
       void operate('down', name, worktree)
@@ -499,8 +526,8 @@ export function start(orca: OrcaWorkerApi, options: Options): { stop(): void } {
     setConfirmation(null)
     return null
   })
-  orca.panels.handle('down.confirm', async ({ pod }) => {
-    await confirmDown(pod)
+  orca.panels.handle('down.confirm', async ({ question }) => {
+    await confirmDown(question)
     return null
   })
   orca.panels.handle('operation.dismiss', ({ path }) => {
@@ -586,6 +613,9 @@ export function start(orca: OrcaWorkerApi, options: Options): { stop(): void } {
     stream = null
     configured = configure()
     Object.assign(facts, { tool: { state: 'starting', message: 'Looking for branchpod.' }, pods: [], streamed: null, look: { state: 'looking' } })
+    for (const [key, one] of facts.operations) {
+      if (one.state !== 'running') facts.operations.set(key, ofOldSettings(one))
+    }
     setConfirmation(null)
     void refresh()
   })

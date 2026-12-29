@@ -7,6 +7,10 @@ export const HOME = 'branchpodHome'
 export const ENVIRONMENT = 'environment'
 
 const HOME_VARIABLE = 'BRANCHPOD_HOME'
+/** Where the branchpod home is on Linux if that is not set. A path that is not a full one counts as none. */
+const DATA_VARIABLE = 'XDG_DATA_HOME'
+/** Only a shell puts a value there. branchpod would make a directory of this name and find no pods in it. */
+const PLACEHOLDER = /%[^%\\/]+%|\$[A-Za-z_{]/
 
 function isFullPath(path: string, platform: string): boolean {
   return platform === 'win32' ? /^([a-z]:[\\/]|[\\/]{2})/i.test(path) : path.startsWith('/')
@@ -22,8 +26,11 @@ export function readSettings(settings: Record<string, unknown>, platform: string
     )
     if (known) throw new Error(`${where}: ${name} is set twice.`)
     if (/^(["']).*\1$/.test(value)) throw new Error(`${where}: write the value of ${name} without quotes.`)
-    if (name.toUpperCase() === HOME_VARIABLE && value !== '' && !isFullPath(value, platform)) {
-      throw new Error(`${where}: the branchpod home must be a full path.`)
+    const key = name.toUpperCase()
+    if (value !== '' && (key === HOME_VARIABLE || (key === DATA_VARIABLE && platform === 'linux'))) {
+      const what = key === HOME_VARIABLE ? 'the branchpod home' : name
+      if (!isFullPath(value, platform)) throw new Error(`${where}: ${what} must be a full path.`)
+      if (PLACEHOLDER.test(value)) throw new Error(`${where}: write ${what} without variables such as %NAME% or $NAME.`)
     }
     variables.set(name, value)
   }

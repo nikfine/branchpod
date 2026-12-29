@@ -10,7 +10,7 @@ use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc::{Receiver, channel};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
@@ -18,6 +18,9 @@ const DOCUMENTS: &str = include_str!("../integrations/orca/fixtures/documents.js
 const EVENTS: &str = include_str!("../integrations/orca/fixtures/events.jsonl");
 /// Its snapshot has pods.
 const EVENTS_LATER: &str = include_str!("../integrations/orca/fixtures/events-while-busy.jsonl");
+
+/// For all that comes until an event does. A heartbeat every few seconds is no reason to go on waiting.
+const LONGEST: Duration = Duration::from_secs(30);
 
 /// Their value decides what a reader does, so it is part of the contract, too.
 const WORDS: [&str; 10] = [
@@ -246,9 +249,15 @@ impl Watcher {
         Watcher { child, lines }
     }
 
-    fn next(&self) -> Value {
-        let line = self.lines.recv_timeout(Duration::from_secs(30)).unwrap();
-        serde_json::from_str(&line).unwrap()
+    /// `None` if nothing comes until then, or never will.
+    fn next(&self, end: Instant) -> Option<Value> {
+        let left = end.saturating_duration_since(Instant::now());
+        let line = self.lines.recv_timeout(left).ok()?;
+        Some(serde_json::from_str(&line).unwrap())
+    }
+
+    fn snapshot(&self) -> Value {
+        self.next(Instant::now() + LONGEST).expect("no snapshot")
     }
 }
 
@@ -263,7 +272,7 @@ fn this_build_answers_as_the_recorded_one() {
     let s = Setup::new();
 
     let watcher = Watcher::new(&s);
-    let mut told = vec![watcher.next()];
+    let mut told = vec![watcher.snapshot()];
 
     same("ls-empty", &s.answer(&["ls"], None));
     same("status-no-pod", &s.json("status", "feature-x"));
@@ -292,17 +301,26 @@ fn this_build_answers_as_the_recorded_one() {
 
     // Until all have been told: what comes and goes between two looks is not.
     let mut wait_for = |event: &str, state: Option<&str>| {
+        let end = Instant::now() + LONGEST;
         while !told.iter().any(|e| {
             e["event"] == event && state.is_none_or(|state| e["service"]["state"] == state)
         }) {
-            told.push(watcher.next());
+            let Some(next) = watcher.next(end) else {
+                let told: Vec<_> = told.iter().map(|e| e["event"].to_string()).collect();
+                panic!(
+                    "this build did not tell {event} ({}) within {LONGEST:?}, only {}",
+                    state.unwrap_or("any state"),
+                    told.join(", ")
+                );
+            };
+            told.push(next);
         }
     };
     wait_for("service.started", None);
     wait_for("pod.up", None);
     wait_for("pod.failed", None);
     let recorded_later: Value = serde_json::from_str(EVENTS_LATER.lines().next().unwrap()).unwrap();
-    let later = Watcher::new(&s).next();
+    let later = Watcher::new(&s).snapshot();
     let mut pods = later["pods"].as_array().unwrap().iter();
     let healthy = pods.find(|pod| pod["state"] == "up").unwrap();
     assert_has_fields_of(&recorded_later["pods"][0], healthy, "a pod of the snapshot");

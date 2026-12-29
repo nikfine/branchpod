@@ -1002,7 +1002,8 @@ The [Orca plugin](../../integrations/orca/README.md) (#28) set these rules, whic
 - It changes nothing by itself: `up` and `down` run only when a person asks for them. So it does not open a log tab on
   `service.started` either, as was planned: with several pods that is a flood of tabs nobody asked for.
 - `down` asks first, naming the worktree, the copied files and the commands whose teardown runs. When the answer comes
-  it looks again, and asks anew if the pod is not the one that was asked about. `gc`, `prune` and a
+  it looks again, and asks anew if the pod is not the one that was asked about. An answer names its question, so that a
+  press on one that was replaced does not count for the new one. `gc`, `prune` and a
   "restart" are not offered: the first two act beyond one pod, the last would hide a `down`.
 - A command that exits with `2` and prints no document is one that this `bp` does not know, so `bp` is too old. The
   version is not compared: `--version` is text.
