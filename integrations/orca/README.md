@@ -13,7 +13,11 @@ The plugin brings nothing up or down by itself.
 
 **`down` deletes** copied files with every edit made to them, and runs the teardown of the commands in your
 configuration, which may delete containers and their data. So the plugin asks first and names the worktree, the files and
-the commands. The palette command only opens that question; the answer is given in the panel.
+the commands. The palette command only opens that question; the answer is given in the panel. If the pod has changed by
+then, it asks again.
+
+> **Do you set `BRANCHPOD_HOME`, `XDG_DATA_HOME` (Linux), `DOCKER_HOST` or `DOCKER_CONTEXT` for your terminals?** Do
+> not use the plugin before you have [set them for it as well](#settings): it can delete containers of your pods.
 
 ## Requirements
 
@@ -35,6 +39,27 @@ Orca lists what the plugin may do and prints the command that approves it. To wo
 `orca plugin dev load ./integrations/orca` instead; for its tests see
 [CONTRIBUTING.md](../../CONTRIBUTING.md#checking-the-orca-plugin).
 
+## Settings
+
+Orca does not hand your variables on to a plugin, only a fixed few such as `PATH` and the home directory. What
+`branchpod` or the commands of your configuration need besides has to be set in Orca's Settings, under this plugin:
+
+- **Branchpod home**: what `BRANCHPOD_HOME` is in your terminals, as a full path. If they set `XDG_DATA_HOME` on Linux
+  instead, the directory `branchpod` in it.
+- **Environment**: any others, one `NAME=value` per line, for example `DOCKER_HOST`, `DOCKER_CONTEXT`, `BP_MAX_PODS` or
+  `BP_MIN_FREE_MEMORY`. Orca stores it as plain text, so keep secrets out of it.
+
+**If your terminals use another home or another Docker than the plugin, it can delete the containers of your pods.** With
+another home it shows no pod for a worktree that has one and offers to bring one up. That may fail because the names are
+taken. The `down` that comes next then runs its teardown for those same names, as the pods of a worktree have the same
+id in every home: the containers of the pod from your terminal are gone, and the answer is still "Nothing is left". With
+another Docker, `down` can say the same while the containers go on running in the one it did not ask.
+
+After a change the plugin starts over with the new settings. It runs nothing while one of them is wrong. The terminal of
+a log is one of your own, so it uses the variables of your shell.
+
+On Windows the plugin adds `ProgramFiles` if Orca leaves it out, because Docker looks there for `docker compose`.
+
 ## What it may do
 
 The plugin runs `branchpod`, and Orca lets only a *trusted worker* run programs: a process with the access of your user
@@ -45,6 +70,7 @@ account, not a sandbox. Beyond that it asks for:
 | `workspace:read` | Which workspace is open, and the paths of all, to find the pod of each |
 | `terminal:send` | Opening a terminal tab with `branchpod logs -f <service>`. It types into no other terminal |
 | `notifications:show` | The two notifications above |
+| `settings:own` | Reading its own two settings |
 
 It runs `ls`, `status`, `usage` and one `events` to look, and `up` and `down` when you ask for them. It reads their
 `--json` output only, never the files of the branchpod home, and sends nothing anywhere.
@@ -52,12 +78,13 @@ It runs `ls`, `status`, `usage` and one `events` to look, and `up` and `down` wh
 ## Limits
 
 - **Workspaces of this computer only**, not those behind SSH or in WSL.
-- **The environment of a plugin is not that of your shell.** Orca passes on only a few variables, so `BRANCHPOD_HOME`,
-  `BP_MAX_PODS`, `BP_MIN_FREE_MEMORY`, `DOCKER_HOST` and those that your own commands need do not reach `branchpod` here.
-  With another `BRANCHPOD_HOME` in your shell, the plugin shows other pods than your terminal. Put limits into the
-  configuration.
-- **On Windows, an `up` or `down` ends when Orca quits or reloads the plugin** in the middle of it. The pod is then shown
-  as unfinished, and `down` clears it up. Services that run already are not affected.
+- **The environment of a plugin is not that of your shell**: see [Settings](#settings).
+- **On Windows, an `up` or `down` ends when Orca quits, updates or reloads the plugin** in the middle of it, for example
+  while an image is downloaded for the first time. Do not quit Orca before it is done. The pod is then shown as
+  unfinished, and `down` cannot always clear it up: a `docker run` that was under way may still make its container after
+  that, and nobody has recorded its id. A `destroy` that uses the output of `create` then fails each time, `up` refuses the
+  worktree, and the container has to be removed by hand. Give containers a name with the pod in it, such as
+  `bp-{{pod.id}}`, and use that name in `destroy`. Then `down` finds them.
 - That another `branchpod` command is at work on a pod may show late or not at all, as its start is no event. Its end
   shows within 30 seconds. What happened while the connection to `branchpod events` was lost is shown, but not notified.
 - How many pods may be is known only while a worktree with a branchpod configuration is open.

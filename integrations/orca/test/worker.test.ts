@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import type { Fields } from '../src/contract.ts'
 import { about, exited, FEATURE, FEATURE_POD, FIX, launch, looked, PLAIN, REMOTE, snapshot, started, TWO, type Row } from './harness.ts'
-import { event, pause, recorded, until, type Answers } from './recorded.ts'
+import { alive, event, pause, recorded, until, work, type Answers } from './recorded.ts'
 
 test('shows the pod of the current workspace first, and does nothing but look', async () => {
   const { standIn, orca } = launch(TWO)
@@ -153,6 +153,81 @@ test('says when Orca does not tell its workspaces, and recovers', async () => {
   orca.broken = false
   await orca.request('view.refresh')
   assert.equal(orca.view.tool.state, 'ready')
+})
+
+test('looks again by itself after a look that failed', async () => {
+  const failures: Answers[] = [
+    { ls: { code: 1, stderr: 'a moment\n' } },
+    { [`status ${FEATURE.path}`]: { code: 1, stderr: 'a moment\n' } }
+  ]
+  await Promise.all(
+    failures.map(async (failure) => {
+      const { standIn, orca } = launch({ ...TWO, ...failure })
+      await orca.sees('the failure', (now) => now.tool.state === 'failed' || now.current.state === 'failed')
+      standIn.answer(TWO)
+      await orca.sees('the pod', (now) => now.tool.state === 'ready' && now.current.state === 'pod')
+      await standIn.quiet()
+    })
+  )
+  const { orca } = launch(TWO)
+  orca.broken = true
+  await orca.request('view.refresh')
+  orca.broken = false
+  await orca.sees('the pod', (now) => now.tool.state === 'ready' && now.current.state === 'pod')
+})
+
+test('says so if Orca does not list the open workspace', async () => {
+  const { orca } = launch(TWO, { focused: { ...FIX, id: 'ws-501' } })
+  orca.truncated = true
+  await orca.request('view.refresh')
+  assert.match(orca.view.current.message, /lists only a part/)
+})
+
+test('every command gets the home and the variables of the settings', async () => {
+  const settings = { branchpodHome: work('pods'), environment: 'DOCKER_HOST=ssh://box' }
+  const { standIn, orca } = launch({ ...TWO, up: recorded('up-created'), down: recorded('down-clean') }, { settings })
+  await orca.sees('the pods', looked)
+  await orca.request('pod.up', { path: FEATURE.path })
+  await until('the up', () => orca.view.current.pod?.operation === null && standIn.callsOf('up').length === 1)
+  await orca.request('down.ask', { pod: FEATURE_POD })
+  await orca.request('down.confirm', { pod: FEATURE_POD })
+  await until('the down', () => standIn.callsOf('down').length === 1)
+  const calls = standIn.calls()
+  for (const command of ['events', 'ls', 'status', 'usage', 'up', 'down']) assert.ok(standIn.callsOf(command).length > 0, command)
+  for (const { home, docker } of calls) assert.deepEqual([home, docker], [work('pods'), 'ssh://box'])
+})
+
+test('runs nothing while a setting is wrong or not known', async () => {
+  const { standIn, orca } = launch(TWO, { settings: { branchpodHome: 'pods' } })
+  const { tool } = await orca.sees('the problem', (now) => now.tool.state === 'failed' && now)
+  assert.match(tool.message, /Nothing is run until.*full path/)
+  await assert.rejects(orca.commands.get('branchpod.up')!(), /full path/)
+  await pause(300)
+  assert.deepEqual(standIn.calls(), [])
+  orca.set({})
+  await orca.sees('the pods', looked)
+
+  const other = launch(TWO)
+  other.orca.broken = true
+  await other.orca.sees('the problem', (now) => now.tool.state === 'failed')
+  assert.deepEqual(other.standIn.calls(), [])
+  other.orca.broken = false
+  await other.orca.sees('the pods', looked)
+})
+
+test('another home ends the stream and the question of the old one', async () => {
+  const { standIn, orca } = launch(TWO)
+  standIn.emit(snapshot())
+  await orca.sees('the stream', (now) => looked(now) && now.live.state === 'on')
+  await orca.request('down.ask', { pod: FEATURE_POD })
+  const old = standIn.calls().find(({ args }) => args[0] === 'events')
+  orca.set({ branchpodHome: work('pods') })
+  assert.equal(orca.view.confirm, null)
+  assert.deepEqual(orca.view.others, [])
+  await until('its end', () => !alive(old!.pid))
+  await until('another stream', () => standIn.calls().some(({ args, home }) => args[0] === 'events' && home === work('pods')))
+  await orca.sees('the pods', looked)
+  assert.equal(standIn.callsOf('events').length, 2)
 })
 
 test('a stream that dies is started again, and what it told is not shown until then', async () => {

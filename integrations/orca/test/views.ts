@@ -2,7 +2,7 @@
 import { applyEvent, readList, readStatus, readUsage, type StreamedPods } from '../src/contract.ts'
 import type { Workspace } from '../src/paths.ts'
 import type { View } from '../src/protocol.ts'
-import { buildView, downResult, upResult, type Facts, type Look } from '../src/view.ts'
+import { buildView, downResult, upResult, warnOfOthers, type Facts, type Look } from '../src/view.ts'
 import { pathKey } from '../src/paths.ts'
 import { document, events, recorded, work } from './recorded.ts'
 
@@ -36,11 +36,21 @@ function view(changes: Partial<Facts>): View {
 }
 
 const failure = (state: View['tool']['state'], message: string): View =>
-  view({ tool: { state, message }, pods: [], look: { state: 'none' } })
+  view({ tool: { state, message }, pods: [], look: { state: 'none', truncated: false } })
 
 const noPod = looked(fix, 'status-no-pod')
 const answer = (name: string) => ({ ok: true as const, ...recorded(name) })
 const operation = (path: string, one: View['results'][number]) => new Map([[pathKey(path), one]])
+
+const question = {
+  pod: readStatus(document('status-healthy')).pod ?? '',
+  name: feature.name,
+  worktree: feature.path,
+  files: ['.env'],
+  commands: ['app'],
+  changed: false,
+  warning: null
+}
 
 function streamed(): StreamedPods {
   let pods: StreamedPods = new Map()
@@ -68,7 +78,8 @@ export const views = {
   unfinished: view(own('status-unfinished', 'degraded')),
   left: view(own('status-left', 'degraded')),
   orphaned: view({ pods: readList(document('ls-orphaned')) }),
-  no_workspace: view({ look: { state: 'none' } }),
+  no_workspace: view({ look: { state: 'none', truncated: false } }),
+  not_listed: view({ look: { state: 'none', truncated: true } }),
   not_local: view({ look: { state: 'not_local', workspace: feature } }),
   not_a_worktree: view({ look: { state: 'not_a_worktree', workspace: feature } }),
   no_pod: view({ look: noPod }),
@@ -80,14 +91,13 @@ export const views = {
   full: view({ look: looked(fix, 'status-no-pod', { usage: readUsage(document('usage-full')) }) }),
   not_live: view({ live: { state: 'unsupported', message: 'Install branchpod 0.5.0 or newer.' } }),
   retrying: view({ live: { state: 'retrying', message: '`branchpod events` ended (code 1).' } }),
-  confirming: view({
-    confirm: {
-      pod: readStatus(document('status-healthy')).pod ?? '',
-      name: feature.name,
-      worktree: feature.path,
-      files: ['.env'],
-      commands: ['app']
-    }
+  confirming: view({ confirm: question }),
+  confirming_again: view({
+    confirm: { ...question, changed: true, warning: warnOfOthers(question), files: Array.from({ length: 120 }, (_, i) => `data/${i}`) }
+  }),
+  up_incomplete: view({
+    look: noPod,
+    operations: operation(fix.path, upResult('fix', fix.path, answer('up-incomplete')).operation)
   }),
   bringing_up: view({
     look: noPod,

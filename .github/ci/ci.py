@@ -9,6 +9,9 @@ import sys
 ROOT_DOCS = {'README.md', 'CONTRIBUTING.md', 'AGENTS.md', 'CLAUDE.md'}
 SKILL = 'integrations/agent-skill/'
 ORCA = 'integrations/orca/'
+# A Rust test compares them with the answers of this build.
+RECORDED = ORCA + 'fixtures/'
+WORKFLOW = '.github/workflows/ci.yml'
 
 
 def is_doc(path):
@@ -28,8 +31,9 @@ def select(pr):
     paths = os.fsdecode(diff).removesuffix('\0').split('\0')
     skill = any(p.startswith(SKILL) for p in paths)
     code = [p for p in paths if not is_doc(p)]
-    orca = [p for p in code if p.startswith(ORCA)]
-    return dict(rust=len(code) > len(orca), docs=skill or len(paths) > len(code), skill=skill, orca=bool(orca))
+    return dict(rust=any(p.startswith(RECORDED) or not p.startswith(ORCA) for p in code),
+                docs=skill or len(paths) > len(code), skill=skill,
+                orca=any(p.startswith(ORCA) or p == WORKFLOW for p in code))
 
 
 def gate(pr, needs):

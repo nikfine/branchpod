@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict'
-import { spawn } from 'node:child_process'
+import childProcess, { spawn } from 'node:child_process'
+import { syncBuiltinESMExports } from 'node:module'
 import { afterEach, test } from 'node:test'
-import { follow, run, type Problem, type Stream } from '../src/branchpod.ts'
+import { environment, follow, run, type Problem, type Stream } from '../src/branchpod.ts'
 import type { Fields } from '../src/contract.ts'
 import { alive, document, event, events, pause, recorded, StandIn, until, type Answers } from './recorded.ts'
 
@@ -30,7 +31,7 @@ function followed(one: StandIn) {
       onEvent: (value) => got.events.push(value),
       onEnd: (problem, retryMs) => got.ends.push({ problem, retryMs })
     },
-    DELAYS
+    { delays: DELAYS }
   )
   streams.push(stream)
   return { ...got, stream }
@@ -97,6 +98,45 @@ test('what runs the worker in Orca does not reach branchpod', async () => {
   }
 })
 
+test('Windows gets the directory where Docker looks for compose, unless Orca hands it on', () => {
+  const orca = { Path: 'C:\\bin', SYSTEMDRIVE: 'D:' }
+  assert.equal(environment({}, orca, 'win32').ProgramFiles, 'D:\\Program Files')
+  assert.equal(environment({}, {}, 'win32').ProgramFiles, 'C:\\Program Files')
+  const own = environment({}, { ...orca, PROGRAMFILES: 'E:\\Programs' }, 'win32')
+  assert.deepEqual(own, { ...orca, PROGRAMFILES: 'E:\\Programs' })
+  assert.deepEqual(environment({}, { PATH: '/bin' }, 'linux'), { PATH: '/bin' })
+})
+
+test('what a person has set replaces what Orca hands on, by the rules of the system', () => {
+  const set = { PATH: '/mine', DOCKER_HOST: 'ssh://box' }
+  assert.deepEqual(environment(set, { Path: '/orca', ProgramFiles: 'C:\\P' }, 'win32'), {
+    Path: '/mine',
+    ProgramFiles: 'C:\\P',
+    DOCKER_HOST: 'ssh://box'
+  })
+  assert.deepEqual(environment(set, { Path: '/orca' }, 'linux'), { Path: '/orca', ...set })
+})
+
+test('no process opens a window, uses a shell or is left behind on purpose', async (t) => {
+  const spawned = t.mock.method(childProcess, 'spawn')
+  syncBuiltinESMExports()
+  try {
+    const one = standIn({ ls: recorded('ls-two') })
+    await run(one.program, ['ls'])
+    one.emit(event('heartbeat'))
+    const got = followed(one)
+    await until('the stream', () => got.events.length > 0)
+    const options = spawned.mock.calls.map((call) => call.arguments[2] as childProcess.SpawnOptions)
+    assert.equal(options.length, 2)
+    for (const { windowsHide, shell, detached } of options) {
+      assert.deepEqual([windowsHide, shell, detached], [true, undefined, undefined])
+    }
+  } finally {
+    spawned.mock.restore()
+    syncBuiltinESMExports()
+  }
+})
+
 test('follows the stream', async () => {
   const one = standIn()
   const some = events().filter((value) => !value.error)
@@ -144,7 +184,7 @@ test('does not try again without events, without branchpod or with another schem
     assert.equal(one.callsOf('events').length, 1)
   }
   const ends: (number | null)[] = []
-  streams.push(follow(['branchpod-that-is-not-there'], { onEvent() {}, onEnd: (_, retryMs) => ends.push(retryMs) }, DELAYS))
+  streams.push(follow(['branchpod-that-is-not-there'], { onEvent() {}, onEnd: (_, retryMs) => ends.push(retryMs) }, { delays: DELAYS }))
   await until('the end', () => ends.length > 0)
   await pause(100)
   assert.deepEqual(ends, [null])

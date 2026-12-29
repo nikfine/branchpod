@@ -153,6 +153,11 @@ orca plugin check integrations/orca
 CI runs only the first, on all three systems. `orca plugin test` includes it. `orca plugin types integrations/orca`
 writes the typings for your editor; Git ignores them.
 
+`tests/recorded.rs` compares the recorded documents with those of the build. If it fails, you have changed what
+`--json` or `events` gives: correct `integrations/orca/fixtures/` and what reads it in `src/contract.ts` of the
+plugin, and think of the plugins that are installed already. For a new document, copy what the command prints in a
+throwaway repository and put `/work/` for its directory.
+
 ## Checking documentation and the agent skill
 
 From the worktree root, run both checks offline with Python 3.9 or newer:
@@ -169,7 +174,8 @@ instructions below the front matter.
 
 CI checks links for changes to `README.md`, `CONTRIBUTING.md`, `AGENTS.md`, `CLAUDE.md` and Markdown
 under `docs/`, `integrations/agent-skill/` or `integrations/orca/`. Changes under
-`integrations/agent-skill/` also trigger skill validation, and changes to anything but Markdown under
-`integrations/orca/` the tests of the plugin. Any other path adds Rust checks: Linux and `msrv` on drafts,
-plus macOS and Windows once ready. After review, mark the pull request ready and wait for `CI passed`
+`integrations/agent-skill/` also trigger skill validation, and changes to `ci.yml` or to anything but
+Markdown under `integrations/orca/` the tests of the plugin. Any other path, and the recorded documents in
+`integrations/orca/fixtures/`, add Rust checks: Linux and `msrv` on drafts, plus macOS and Windows once ready.
+After review, mark the pull request ready and wait for `CI passed`
 before merging. `CI draft` does not count, even on the same commit.

@@ -62,6 +62,10 @@ export type Confirmation = {
   worktree: string
   files: string[]
   commands: string[]
+  /** That the pod is another one than when the person was asked before, so that they look again. */
+  changed: boolean
+  /** What else there is to think of. */
+  warning: string | null
 }
 
 export type Usage = {
@@ -93,7 +97,8 @@ declare module 'orca' {
     /** Asks for the confirmation of a `down`. Deletes nothing. */
     'down.ask': { input: { pod: string }; output: null }
     'down.cancel': { output: null }
-    /** Starts the `down` that was asked for. Refused for any other pod. */
+    /** Starts the `down` that was asked for. Refused for any other pod. If the pod has changed since, it is
+     *  asked for once more instead. */
     'down.confirm': { input: { pod: string }; output: null }
     /** Removes the result of the last `up` or `down` from the view. */
     'operation.dismiss': { input: { path: string }; output: null }

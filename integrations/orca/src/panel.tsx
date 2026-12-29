@@ -3,6 +3,7 @@
 import {
   atom,
   Badge,
+  Box,
   Button,
   Callout,
   Card,
@@ -68,8 +69,9 @@ const TOOL_TITLES: Record<View['tool']['state'], string> = {
 function explain(pod: Pod): string | null {
   if (pod.state === 'busy') return 'A branchpod command is at work on this pod.'
   if (pod.state === 'orphaned') return 'The worktree is gone, but its pod is still there.'
-  if (pod.unfinished === 'down') return 'The last `down` did not finish. Take the pod down again.'
-  if (pod.unfinished !== null) return 'The last command did not finish. Take the pod down, then bring it up again.'
+  if (pod.unfinished !== null) {
+    return 'The last command did not finish. "Take down…" first shows what that would delete and run.'
+  }
   if (pod.state === 'degraded') return 'Something of this pod does not run. Bringing it up again starts what is missing.'
   return null
 }
@@ -109,26 +111,53 @@ function OperationResult({ operation }: { operation: Operation }) {
   )
 }
 
-const MOST_FILES = 20
+/** A text may have 16 KiB, a path hardly more than 300 bytes. */
+const FILES_PER_TEXT = 50
+
+/** All of them, however many: nobody is asked to agree to what is not shown. */
+function Files({ files }: { files: string[] }) {
+  const blocks = Array.from({ length: Math.ceil(files.length / FILES_PER_TEXT) }, (_, i) =>
+    files.slice(i * FILES_PER_TEXT, (i + 1) * FILES_PER_TEXT).join('\n')
+  )
+  return (
+    <Box maxHeight={240} scroll="y" gap="xs">
+      {blocks.map((block, i) => (
+        <Code key={i} block>
+          {block}
+        </Code>
+      ))}
+    </Box>
+  )
+}
 
 function ConfirmDown({ confirm }: { confirm: Confirmation }) {
   const { files, commands } = confirm
   return (
     <Callout tone="danger" title={`Take down the pod of ${confirm.name}?`}>
       <Stack gap="sm">
+        {confirm.changed && (
+          <Text size="xs" weight="semibold">
+            This pod has changed since you were asked. Nothing was deleted: look again.
+          </Text>
+        )}
         <Text size="xs">{confirm.worktree}</Text>
         {files.length > 0 && (
           <Stack gap="xs">
-            <Text size="xs">These copied files are deleted from the worktree, with every edit made to them:</Text>
-            {files.slice(0, MOST_FILES).map((file) => (
-              <Code key={file}>{file}</Code>
-            ))}
-            {files.length > MOST_FILES && <Text size="xs">and {files.length - MOST_FILES} more</Text>}
+            <Text size="xs">
+              {files.length === 1 ? 'This copied file or directory is' : `These ${files.length} copied files and directories are`}{' '}
+              deleted from the worktree, with every edit made there:
+            </Text>
+            <Files files={files} />
           </Stack>
         )}
         {commands.length > 0 && (
           <Text size="xs">
             The teardown of these commands runs. It may delete containers and their data: {commands.join(', ')}.
+          </Text>
+        )}
+        {confirm.warning !== null && (
+          <Text size="xs" tone="danger">
+            {confirm.warning}
           </Text>
         )}
         <Text size="xs">Its services are stopped. The worktree itself and its branch stay.</Text>

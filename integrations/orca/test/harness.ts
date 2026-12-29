@@ -6,7 +6,7 @@ import type { Program } from '../src/branchpod.ts'
 import type { Fields } from '../src/contract.ts'
 import type { View } from '../src/protocol.ts'
 import { start } from '../src/worker.ts'
-import { alive, events, recorded, StandIn, until, work, type Answers } from './recorded.ts'
+import { alive, events, recorded, StandIn, until, work, type Answers, type Recorded } from './recorded.ts'
 
 export type Row = { id: string; kind: string; name: string; path: string; hostId: string | null }
 
@@ -32,12 +32,15 @@ type Handler = (input: never) => unknown
 export class Orca {
   focused: Row | null
   broken = false
+  truncated = false
+  settings: Record<string, unknown> = { branchpodHome: '', environment: '' }
   posts: View[] = []
   calls: { method: string; params: Fields }[] = []
   logs: string[] = []
   handlers = new Map<string, Handler>()
   commands = new Map<string, () => Promise<unknown>>()
   #changed: ((payload: unknown) => void)[] = []
+  #set: (() => void)[] = []
 
   constructor(focused: Row | null) {
     this.focused = focused
@@ -53,7 +56,7 @@ export class Orca {
         this.calls.push({ method, params })
         if (this.broken) throw new Error('rate limited')
         if (method === 'workspace.readContext') return this.context()
-        if (method === 'workspace.list') return { workspaces: [FEATURE, BRANCH, FIX, PLAIN, REMOTE] }
+        if (method === 'workspace.list') return { workspaces: [FEATURE, BRANCH, FIX, PLAIN, REMOTE], truncated: this.truncated }
         return {}
       }
     },
@@ -63,11 +66,23 @@ export class Orca {
     },
     commands: { register: (id: string, run: () => Promise<unknown>) => void this.commands.set(id, run) },
     events: { on: (_event: string, then: (payload: unknown) => void) => void this.#changed.push(then) },
+    settings: {
+      get: async () => {
+        if (this.broken) throw new Error('rate limited')
+        return this.settings
+      },
+      onDidChange: (then: () => void) => void this.#set.push(then)
+    },
     log: (line: string) => void this.logs.push(line)
   } as unknown as OrcaWorkerApi
 
   changed(): void {
     for (const then of this.#changed) then({ context: this.context() })
+  }
+
+  set(settings: Record<string, unknown>): void {
+    this.settings = settings
+    for (const then of this.#set) then()
   }
 
   callsOf(method: string): Fields[] {
@@ -93,7 +108,7 @@ export class Orca {
 }
 
 const DELAYS = { firstMs: 50, maxMs: 200, steadyMs: 60_000 }
-const TIMES = { settleMs: 20, exitedMs: 250, busyMs: 100, busyMaxMs: 400 }
+const TIMES = { settleMs: 20, exitedMs: 250, againMs: 100, againMaxMs: 400 }
 
 const running: { worker: { stop(): void }; standIn: StandIn }[] = []
 afterEach(async () => {
@@ -106,10 +121,11 @@ afterEach(async () => {
 
 export function launch(
   answers: Answers,
-  { focused = FEATURE as Row | null, times = {} as Partial<typeof TIMES> & Record<string, number>, program = null as Program | null } = {}
+  { focused = FEATURE as Row | null, settings = {} as Record<string, unknown>, times = {} as Partial<typeof TIMES> & Record<string, number>, program = null as Program | null } = {}
 ) {
   const standIn = new StandIn(answers)
   const orca = new Orca(focused)
+  Object.assign(orca.settings, settings)
   const worker = start(orca.api, { program: program ?? standIn.program, delays: DELAYS, times: { ...TIMES, ...times } })
   running.push({ worker, standIn })
   return { standIn, orca, worker }
@@ -121,6 +137,21 @@ export const looked = (view: View): boolean => view.tool.state === 'ready' && vi
 /** An event about the pod of feature-x. */
 export function about(kind: string, more: Fields = {}): Fields {
   return { schema: 1, event: kind, pod: { id: FEATURE_POD, worktree: FEATURE.path }, ...more }
+}
+/** What `status` says after another pod was made in the same worktree, which has more to lose. */
+export function madeAgain(): Recorded {
+  const status = structuredClone(recorded('status-healthy'))
+  ;(status.document.resources as Fields[]).push(
+    { kind: 'file', name: 'data', status: 'live', data: { type: 'dir' } },
+    { kind: 'command', name: 'database', status: 'live', data: {} }
+  )
+  return status
+}
+export function busyPod(): Recorded {
+  const status = structuredClone(recorded('status-busy'))
+  // The recorded one is of another pod.
+  ;(status.document.pod as Fields).id = FEATURE_POD
+  return status
 }
 export const exited = (name: string, state = 'exited'): Fields =>
   about('service.exited', { service: { name, state, exit: { code: 3 } } })

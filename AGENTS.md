@@ -19,8 +19,9 @@ Guidance for AI coding agents (and humans) working on branchpod.
   wait for `CI passed` before merging. `CI draft` does not count, even on the same commit.
 - CI checks local links for changes to `README.md`, `CONTRIBUTING.md`, `AGENTS.md`, `CLAUDE.md` and
   Markdown under `docs/`, `integrations/agent-skill/` or `integrations/orca/`. Skill changes also check the
-  skill structure, other changes under `integrations/orca/` run the tests of the plugin. Any other path adds
-  Rust checks: Linux and `msrv` on drafts, plus macOS and Windows once ready. A manual run checks everything.
+  skill structure, other changes under `integrations/orca/` or to `ci.yml` run the tests of the plugin. Any other
+  path, and the recorded documents in `integrations/orca/fixtures/`, add Rust checks: Linux and `msrv` on drafts,
+  plus macOS and Windows once ready. A manual run checks everything.
 - MSRV: raise `rust-version` freely when a newer language or library feature is needed, in the same PR
   as the toolchain of the `msrv` CI job. Older Rust versions are not supported; the field and the job
   only guarantee that the declared version is true.

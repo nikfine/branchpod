@@ -4,6 +4,7 @@ import {
   fields,
   list,
   readFailure,
+  readStatus,
   text,
   type ListedPod,
   type Status,
@@ -16,7 +17,8 @@ import type { Confirmation, Current, Operation, Pod, Usage, View } from './proto
 /** What a look at the workspace that Orca shows has found. */
 export type Look =
   | { state: 'looking' }
-  | { state: 'none' }
+  /** `truncated`: Orca did not list all workspaces, so there may be one that is not known. */
+  | { state: 'none'; truncated: boolean }
   | { state: 'not_local'; workspace: Workspace }
   | { state: 'not_a_worktree'; workspace: Workspace }
   | { state: 'looked'; workspace: Workspace; status: Status | null; usage: UsageDocument | null; failure: { code: string; message: string } | null }
@@ -46,6 +48,32 @@ function mebibytes(bytes: unknown): string {
   return typeof bytes === 'number' ? `${Math.floor(bytes / 1024 ** 2)} MiB` : '?'
 }
 
+/** What a `down` would do to a pod, for those who are told that they need one. */
+function describeDown({ files, commands }: { files: string[]; commands: string[] }): string {
+  const parts = [
+    files.length > 0 ? `delete ${files.join(', ')} from the worktree with every edit made there` : [],
+    commands.length > 0 ? `run the teardown of ${commands.join(', ')}, which may delete containers and their data` : []
+  ].flat()
+  return parts.length > 0 ? `Taking the pod down would ${parts.join(', and ')}.` : 'Taking the pod down would stop its services.'
+}
+
+/** An `up` that did not finish may have met what a pod of another home has made: the pods of a worktree have the
+ *  same id in every home. */
+export function warnOfOthers({ commands }: { commands: string[] }): string | null {
+  return commands.length === 0
+    ? null
+    : 'If your terminals use another BRANCHPOD_HOME or another Docker than this plugin, that teardown may delete the containers of the pod there. Set both in the settings of the plugin first.'
+}
+
+/** By the path that branchpod has for the worktree, or the one that Orca has. */
+function operationOf(facts: Facts, pod: ListedPod): Operation | null {
+  const found = [pod.worktree, facts.workspaces.get(pod.id)?.path]
+    .flatMap((path) => (path ? (facts.operations.get(pathKey(path)) ?? []) : []))
+    .at(0)
+  // Somebody has brought it up again since.
+  return !found || (found.kind === 'down' && found.state === 'done') ? null : found
+}
+
 const baseName = (path: string): string => path.split(/[\\/]/).filter(Boolean).at(-1) ?? path
 
 function buildPod(facts: Facts, pod: ListedPod, status: Status | null): Pod {
@@ -64,16 +92,29 @@ function buildPod(facts: Facts, pod: ListedPod, status: Status | null): Pod {
     services: streamed?.services ?? status?.services ?? [],
     ports: pod.ports,
     problems: busy ? [] : problems.map(clip),
-    hint: !busy && status?.hint ? clip(status.hint) : null,
-    operation: pod.worktree === null ? null : (facts.operations.get(pathKey(pod.worktree)) ?? null)
+    hint: busy || !status ? null : hintOf(status),
+    operation: operationOf(facts, pod)
   }
+}
+
+/** branchpod's own hint for an unfinished pod is to run `down`, without what that deletes. */
+function hintOf(status: Status): string | null {
+  if (status.unfinished === null) return status.hint === null ? null : clip(status.hint)
+  const command = status.unfinished === 'other' ? 'command' : `\`${status.unfinished}\``
+  const warning = warnOfOthers(status)
+  return clip(`The last ${command} did not finish. ${describeDown(status)}${warning === null ? '' : ` ${warning}`}`)
 }
 
 function buildCurrent(facts: Facts): Current {
   const { look } = facts
   const nothing = { name: null, path: null, pod: null, operation: null }
   if (look.state === 'looking' || look.state === 'none') {
-    const message = look.state === 'none' ? 'No workspace is open.' : 'Looking for the workspace.'
+    const message =
+      look.state === 'looking'
+        ? 'Looking for the workspace.'
+        : look.truncated
+          ? 'Orca did not tell which workspace is open: it lists only a part of them to plugins.'
+          : 'No workspace is open.'
     return { ...nothing, state: look.state, message }
   }
 
@@ -101,7 +142,7 @@ function buildCurrent(facts: Facts): Current {
         return { ...at, operation, state: 'failed', message: clip(message) }
     }
   }
-  return { ...at, operation, state: 'no_pod', message: 'This worktree has no pod.' }
+  return { ...at, operation, state: 'no_pod', message: 'This worktree has no pod in this branchpod home.' }
 }
 
 function buildUsage(facts: Facts): Usage {
@@ -121,8 +162,8 @@ function buildUsage(facts: Facts): Usage {
 export function buildView(facts: Facts): View {
   const current = buildCurrent(facts)
   // The result of a `down` stays readable after its pod is gone.
-  const shown = new Set(facts.pods.flatMap((pod) => (pod.worktree === null ? [] : pathKey(pod.worktree))))
-  if (current.path !== null) shown.add(pathKey(current.path))
+  const paths = [current.path, ...facts.pods.flatMap((pod) => [pod.worktree, facts.workspaces.get(pod.id)?.path])]
+  const shown = new Set(paths.flatMap((path) => (path ? pathKey(path) : [])))
   return {
     tool: facts.tool,
     live: facts.live,
@@ -175,8 +216,15 @@ export function upResult(name: string, path: string, answer: Answer): { operatio
     const next = 'Take a pod down that is not needed any more. Look first at what that deletes.'
     return result('failed', `No pod for ${name}: the limit is reached.`, [why, next], why)
   }
-  const title = failure.code === 'incomplete' ? `The pod of ${name} is only half up.` : `The pod of ${name} was not brought up.`
-  return result('failed', title, [failure.message, failure.hint])
+  if (failure.code === 'incomplete' || failure.code === 'down_first') {
+    const title =
+      failure.code === 'incomplete'
+        ? `The pod of ${name} is only half up.`
+        : `The pod of ${name} must be taken down before it can be brought up again.`
+    const left = readStatus(answer.document)
+    return result('failed', title, [failure.message, describeDown(left), warnOfOthers(left)])
+  }
+  return result('failed', `The pod of ${name} was not brought up.`, [failure.message, failure.hint])
 }
 
 export function downResult(name: string, path: string, answer: Answer): Operation {

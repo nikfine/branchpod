@@ -85,7 +85,7 @@ export class StandIn {
     }
   }
 
-  calls(): { pid: number; args: string[] }[] {
+  calls(): { pid: number; args: string[]; home?: string; docker?: string }[] {
     try {
       const text = readFileSync(join(this.directory, 'calls.jsonl'), 'utf8')
       return text.split('\n').flatMap((line) => (line === '' ? [] : [JSON.parse(line)]))

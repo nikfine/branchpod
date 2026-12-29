@@ -24,13 +24,16 @@ class Selection(unittest.TestCase):
     def test_orca_plugin(self):
         self.assertEqual(self.plan('integrations/orca/src/worker.ts', 'integrations/orca/orca-plugin.json'),
                          dict(rust=False, docs=False, skill=False, orca=True))
+        # The recorded documents are compared with those of the build, and the job may break with the workflow.
+        for path in ('integrations/orca/fixtures/documents.json', '.github/workflows/ci.yml'):
+            self.assertEqual(self.plan(path), dict(rust=True, docs=False, skill=False, orca=True))
         self.assertEqual(self.plan('integrations/orca/README.md'),
                          dict(rust=False, docs=True, skill=False, orca=False))
         self.assertEqual(self.plan('integrations/orca/src/worker.ts', 'src/lib.rs', 'README.md'),
                          dict(rust=True, docs=True, skill=False, orca=True))
 
     def test_conservative_default(self):
-        for path in ('Cargo.toml', 'tests/a.rs', '.github/workflows/ci.yml', 'docs/a.py',
+        for path in ('Cargo.toml', 'tests/a.rs', '.github/workflows/other.yml', 'docs/a.py',
                      'unknown.md', 'README.md\nsrc/lib.rs', 'integrations/orca-other/a.ts'):
             self.assertEqual(self.plan(path), dict(rust=True, docs=False, skill=False, orca=False))
         self.assertTrue(self.plan()['rust'])

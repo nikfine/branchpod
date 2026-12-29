@@ -57,6 +57,23 @@
       {
         "on": "workspace.changed"
       }
+    ],
+    "settings": [
+      {
+        "key": "branchpodHome",
+        "title": "Branchpod home",
+        "description": "Full path. Needed if your terminals or hooks set BRANCHPOD_HOME, or XDG_DATA_HOME on Linux: Orca does not pass them on. With another home, taking a pod down here can delete the containers of a pod there.",
+        "type": "string",
+        "placeholder": "As without BRANCHPOD_HOME"
+      },
+      {
+        "key": "environment",
+        "title": "Environment",
+        "description": "More variables for branchpod and the commands of your configuration, one NAME=value per line without quotes. Needed for DOCKER_HOST, DOCKER_CONTEXT, BP_MAX_PODS and others that your terminals set. Not for secrets: it is stored as plain text.",
+        "type": "string",
+        "multiline": true,
+        "placeholder": "DOCKER_CONTEXT=name"
+      }
     ]
   },
   "capabilities": [
@@ -68,6 +85,9 @@
     },
     {
       "kind": "notifications:show"
+    },
+    {
+      "kind": "settings:own"
     }
   ]
 }

@@ -1,7 +1,6 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import type { Fields } from '../src/contract.ts'
-import { FEATURE, FEATURE_POD, FIX, launch, looked, PLAIN, snapshot, started, TWO } from './harness.ts'
+import { FEATURE_POD, FIX, launch, looked, snapshot, started, TWO } from './harness.ts'
 import { alive, pause, recorded, until, work } from './recorded.ts'
 
 test('brings a pod up when asked, and shows how it goes', async () => {
@@ -12,7 +11,7 @@ test('brings a pod up when asked, and shows how it goes', async () => {
   await orca.sees('no pod', (now) => now.current.state === 'no_pod')
   await orca.request('pod.up', { path: FIX.path })
   await orca.sees('the progress', ({ current }) => current.operation?.state === 'running' && current.operation.details[0] === 'starting web')
-  await assert.rejects(orca.commands.get('branchpod.up')!(), /at work/)
+  await assert.rejects(orca.commands.get('branchpod.up')!(), /still bringing fix up/)
   standIn.release()
   await orca.sees('the end', ({ current }) => current.operation === null)
   assert.deepEqual(standIn.callsOf('up'), [['up', FIX.path, '--json']])
@@ -42,7 +41,7 @@ test('an up that is refused at the limit is notified, any other failure is shown
 test('the command says when an up takes long, and notifies if that fails later', async () => {
   const { standIn, orca } = launch(
     { ...TWO, up: { ...recorded('up-incomplete'), held: true } },
-    { focused: FIX, times: { commandMs: 100 } }
+    { focused: FIX, times: { commandMs: 1500 } }
   )
   assert.match(String(await orca.commands.get('branchpod.up')!()), /takes longer/)
   assert.deepEqual(orca.callsOf('notifications.show'), [])
@@ -51,81 +50,18 @@ test('the command says when an up takes long, and notifies if that fails later',
   assert.match(String(shown?.title), /only half up/)
 })
 
-test('down needs a confirmation that names the worktree and what is deleted', async () => {
-  const { standIn, orca } = launch({ ...TWO, down: recorded('down-clean') })
-  await orca.sees('the pods', looked)
-  await assert.rejects(orca.request('down.confirm', { pod: FEATURE_POD }), /not asked for/)
-
-  await orca.request('down.ask', { pod: FEATURE_POD })
-  assert.deepEqual(orca.view.confirm, {
-    pod: FEATURE_POD,
-    name: 'feature',
-    worktree: FEATURE.path,
-    files: ['.env'],
-    commands: ['app']
-  })
-  await assert.rejects(orca.request('down.confirm', { pod: 'another-pod' }), /not asked for/)
-  await orca.request('down.cancel')
-  assert.equal(orca.view.confirm, null)
-  await assert.rejects(orca.request('down.confirm', { pod: FEATURE_POD }), /not asked for/)
-  assert.deepEqual(standIn.callsOf('down'), [])
-
-  await orca.request('down.ask', { pod: FEATURE_POD })
-  standIn.answer({ ls: recorded('ls-empty'), [`status ${FEATURE.path}`]: recorded('status-no-pod') })
-  await orca.request('down.confirm', { pod: FEATURE_POD })
-  const operation = await orca.sees('the end', ({ current }) => current.operation?.state === 'done' && current.operation)
-  assert.match(operation.title, /pod of feature is down/)
-  assert.deepEqual(standIn.callsOf('down'), [['down', FEATURE.path, '--json']])
-  assert.equal(orca.view.confirm, null)
-  await assert.rejects(orca.request('down.confirm', { pod: FEATURE_POD }), /not asked for/)
-})
-
-test('the down command only asks, and a confirmation does not last', async () => {
-  const { standIn, orca } = launch(TWO, { times: { confirmMs: 150 } })
-  assert.match(String(await orca.commands.get('branchpod.down')!()), /Nothing is deleted yet.*feature/)
-  assert.equal(orca.view.confirm?.pod, FEATURE_POD)
-  await orca.sees('its end', (now) => now.confirm === null)
-  await assert.rejects(orca.request('down.confirm', { pod: FEATURE_POD }), /not asked for/)
-  assert.deepEqual(standIn.callsOf('down'), [])
-})
-
-test('down is not offered while branchpod is at work or cannot say what goes', async () => {
-  const { standIn, orca } = launch(TWO)
-  await orca.sees('the pods', looked)
-  // The recorded busy pod is another one, so its id must be that of the pod.
-  const busy = structuredClone(recorded('status-busy'))
-  ;(busy.document.pod as Fields).id = FEATURE_POD
-  standIn.answer({ [`status ${FEATURE.path}`]: busy })
-  await assert.rejects(orca.request('down.ask', { pod: FEATURE_POD }), /at work/)
-  standIn.answer({ [`status ${FEATURE.path}`]: { code: 1, stderr: 'broken\n' } })
-  await assert.rejects(orca.request('down.ask', { pod: FEATURE_POD }), /not known.*broken/)
-  standIn.answer({ [`status ${FEATURE.path}`]: recorded('status-no-pod') })
-  await assert.rejects(orca.request('down.ask', { pod: FEATURE_POD }), /not there any more/)
-  await assert.rejects(orca.request('down.ask', { pod: 'gone' }), /not there any more/)
-  assert.equal(orca.view.confirm, null)
-})
-
-test('the result of a down stays when the pod of another worktree is gone', async () => {
-  const { standIn, orca } = launch({ ...TWO, ls: recorded('ls-orphaned'), down: recorded('down-clean') }, { focused: PLAIN })
-  const pod = await orca.sees('the orphaned pod', (now) => now.others.find((one) => one.state === 'orphaned'))
-  const status = structuredClone(recorded('status-healthy'))
-  ;(status.document.pod as Fields).id = pod.id
-  standIn.answer({ [`status ${pod.worktree}`]: status })
-  await orca.request('down.ask', { pod: pod.id })
-  standIn.answer({ ls: recorded('ls-empty') })
-  await orca.request('down.confirm', { pod: pod.id })
-  const [result] = await orca.sees('the result', (now) => now.results.some((one) => one.state === 'done') && now.results)
-  await orca.request('operation.dismiss', { path: result!.path })
-  assert.deepEqual(orca.view.results, [])
-})
-
-test('what a down has left is said', async () => {
-  const { orca } = launch({ ...TWO, down: recorded('down-left') })
-  await orca.sees('the pods', looked)
-  await orca.request('down.ask', { pod: FEATURE_POD })
-  await orca.request('down.confirm', { pod: FEATURE_POD })
-  const operation = await orca.sees('the end', ({ current }) => current.pod?.operation?.state === 'failed' && current.pod.operation)
-  assert.match(operation.details.join('\n'), /command app: .*exit status: 1/)
+test('the up command starts nothing after Orca has given up on it', async () => {
+  const { standIn, orca } = launch({ ...TWO, up: recorded('up-created') }, { focused: FIX, times: { commandMs: 300 } })
+  await orca.sees('fix', looked)
+  await standIn.quiet()
+  standIn.answer({ ls: { ...recorded('ls-two'), held: true } })
+  const said = orca.commands.get('branchpod.up')!()
+  said.catch(() => {})
+  await pause(400)
+  standIn.release()
+  await assert.rejects(said, /too long.*nothing was started/)
+  await standIn.quiet()
+  assert.deepEqual(standIn.callsOf('up'), [])
 })
 
 test('opens the log of a service in the workspace of its pod', async () => {

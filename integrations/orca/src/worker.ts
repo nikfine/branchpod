@@ -1,7 +1,7 @@
 // The worker: runs branchpod, follows its events and tells the panel and the status bar what there is to see.
 // It brings nothing up or down by itself, only when a person asks for it.
 import type { OrcaWorkerApi } from 'orca/worker'
-import { follow, run, type Answer, type Delays, type Problem, type Program, type Stream } from './branchpod.ts'
+import { follow, run, type Answer, type Delays, type Problem, type Program, type Stream, type Variables } from './branchpod.ts'
 import {
   applyEvent,
   fields,
@@ -12,24 +12,27 @@ import {
   readUsage,
   text,
   type Fields,
+  type Status,
   type StreamedPods
 } from './contract.ts'
 import { isLocal, matchPods, pathKey, type Workspace } from './paths.ts'
 import type { Operation, Pod, View } from './protocol.ts'
-import { buildStatusBar, buildView, downResult, upResult, type Facts, type Look } from './view.ts'
+import { readSettings } from './settings.ts'
+import { buildStatusBar, buildView, downResult, upResult, warnOfOthers, type Facts, type Look } from './view.ts'
 
 export type Options = { program: Program; delays?: Delays; times?: Partial<typeof TIMES> }
 
 const TIMES = {
   /** Events come in bursts: look once for all of them. */
   settleMs: 200,
-  /** The end of an `exec` is no event, so a busy pod is looked at again, less and less often. */
-  busyMs: 2000,
-  busyMaxMs: 30_000,
+  /** The end of an `exec` is no event, so a busy pod is looked at again, less and less often. So is
+   *  whatever could not be looked at. */
+  againMs: 2000,
+  againMaxMs: 30_000,
   /** Whether a service that ended is replaced at once is told by the next events. */
   exitedMs: 1500,
   confirmMs: 120_000,
-  /** Orca gives a command 30 seconds. */
+  /** Orca gives a command 30 seconds, from its beginning. */
   commandMs: 20_000,
   /** For commands that only look. `up` and `down` take as long as they take. */
   lookMs: 30_000
@@ -100,70 +103,119 @@ export function start(orca: OrcaWorkerApi, options: Options): { stop(): void } {
     orca.host.call('notifications.show', { title, body }).catch((error) => orca.log(`notification: ${describe(error)}`))
   }
 
+  // Settings.
+
+  /** `unread`: Orca did not tell them, so there may be some. */
+  type Configured = { variables: Variables } | { problem: string; unread: boolean }
+
+  async function configure(): Promise<Configured> {
+    let settings: Record<string, unknown>
+    try {
+      settings = await orca.settings.get()
+    } catch (error) {
+      return { problem: `Orca did not tell the settings of the plugin: ${describe(error)}`, unread: true }
+    }
+    try {
+      return { variables: readSettings(settings) }
+    } catch (error) {
+      return { problem: `Nothing is run until the settings of the plugin are corrected. ${describe(error)}`, unread: false }
+    }
+  }
+  let configured = configure()
+
+  /** Without its settings branchpod is not run at all: it could act on the pods of another home. */
+  async function runConfigured(args: string[], options: { signal?: AbortSignal; onProgress?(line: string): void }): Promise<Answer> {
+    const now = await configured
+    if ('problem' in now) return { ok: false, problem: { state: 'failed', message: now.problem } }
+    return run(program, [...args, '--json'], { ...options, variables: now.variables })
+  }
+
   // Looking.
 
   const ask = (args: string[]): Promise<Answer> =>
-    run(program, [...args, '--json'], { signal: AbortSignal.any([stopping.signal, AbortSignal.timeout(times.lookMs)]) })
+    runConfigured(args, { signal: AbortSignal.any([stopping.signal, AbortSignal.timeout(times.lookMs)]) })
 
   /** The workspace that Orca shows, and all those that branchpod on this computer can have pods for. */
   async function workspacesNow(): Promise<{ local: Workspace[]; look: Look }> {
-    const [context, { workspaces }] = await Promise.all([
+    const [context, { workspaces, truncated }] = await Promise.all([
       orca.host.call('workspace.readContext'),
       orca.host.call('workspace.list')
     ])
     // branchpod takes a folder inside a worktree for that worktree, which is not what is shown.
     const local = workspaces.filter((one) => one.kind === 'worktree' && isLocal(one))
     const focused = workspaces.find((one) => one.id === context?.workspaceId)
-    if (!focused) return { local, look: { state: 'none' } }
+    if (!focused) return { local, look: { state: 'none', truncated: truncated && context !== null } }
     const workspace = { id: focused.id, name: focused.name, path: focused.path }
     if (!isLocal(focused)) return { local, look: { state: 'not_local', workspace } }
     if (focused.kind !== 'worktree') return { local, look: { state: 'not_a_worktree', workspace } }
     return { local, look: { state: 'looked', workspace, status: null, usage: null, failure: null } }
   }
 
-  async function lookCloser(look: Look): Promise<Look> {
-    if (look.state !== 'looked') return look
+  async function lookCloser(look: Look): Promise<{ look: Look; answered: boolean }> {
+    if (look.state !== 'looked') return { look, answered: true }
     const { path } = look.workspace
     const [status, usage] = await Promise.all([ask(['status', path]), ask(['usage', path])])
     const failed = (answer: Answer) =>
       answer.ok ? readFailure(answer.document) : { code: 'failed', message: answer.problem.message }
-    return {
+    const closer: Look = {
       ...look,
       status: status.ok && !failed(status) ? readStatus(status.document) : null,
       usage: usage.ok ? readUsage(usage.document) : null,
       // `usage` reads the configuration, `status` does not.
       failure: failed(usage) ?? failed(status)
     }
+    return { look: closer, answered: status.ok && usage.ok }
   }
 
   const TOOL_STATES = { missing: 'missing', usage: 'too_old', schema: 'schema', failed: 'failed' } as const
   const toolProblem = ({ state, message }: Problem): View['tool'] => ({ state: TOOL_STATES[state], message })
 
-  let busyTimer: ReturnType<typeof setTimeout> | undefined
-  let busyDelay = times.busyMs
+  /** What the stream was started with; `null` to start it with the next look. */
+  let connected: Promise<Configured> | null = null
 
-  async function lookAround(): Promise<void> {
+  /** Whether to look again soon. */
+  async function lookAround(): Promise<boolean> {
+    let now = await configured
+    if ('problem' in now && now.unread) {
+      configured = configure()
+      now = await configured
+    }
+    const mine = configured
+    const outdated = (): boolean => stopping.signal.aborted || configured !== mine
+    if (outdated()) return false
+    if ('problem' in now) {
+      facts.tool = { state: 'failed', message: now.problem }
+      return now.unread
+    }
+    if (connected !== mine) {
+      connected = mine
+      connect(now.variables)
+    }
+
     const [{ local, look }, listed] = await Promise.all([workspacesNow(), ask(['ls'])])
-    if (stopping.signal.aborted) return
+    if (outdated()) return false
     const failure = listed.ok ? readFailure(listed.document) : null
     if (!listed.ok || failure) {
       facts.tool = listed.ok ? { state: 'failed', message: failure?.message ?? '' } : toolProblem(listed.problem)
       facts.pods = []
       facts.look = look
-      return
+      return facts.tool.state === 'failed'
     }
     const pods = readList(listed.document)
     const [workspaces, closer] = await Promise.all([matchPods(pods, local), lookCloser(look)])
-    if (stopping.signal.aborted) return
-    Object.assign(facts, { pods, workspaces, look: closer, tool: { state: 'ready', message: '' } })
+    if (outdated()) return false
+    Object.assign(facts, { pods, workspaces, look: closer.look, tool: { state: 'ready', message: '' } })
+    // Another one with the same id may come. The question was not about that.
+    if (facts.confirm && !pods.some((pod) => pod.id === facts.confirm?.pod)) setConfirmation(null)
+    return !closer.answered || pods.some((pod) => pod.state === 'busy')
+  }
 
-    clearTimeout(busyTimer)
-    if (pods.some((pod) => pod.state === 'busy')) {
-      busyTimer = after(busyDelay, () => void refresh())
-      busyDelay = Math.min(busyDelay * 2, times.busyMaxMs)
-    } else {
-      busyDelay = times.busyMs
-    }
+  let againTimer: ReturnType<typeof setTimeout> | undefined
+  let againDelay = times.againMs
+  function lookLater(again: boolean): void {
+    clearTimeout(againTimer)
+    if (again && !stopping.signal.aborted) againTimer = after(againDelay, () => void refresh())
+    againDelay = again ? Math.min(againDelay * 2, times.againMaxMs) : times.againMs
   }
 
   let looking: Promise<void> | null = null
@@ -182,9 +234,11 @@ export function start(orca: OrcaWorkerApi, options: Options): { stop(): void } {
       .catch((error) => {
         orca.log(`could not look: ${describe(error)}`)
         facts.tool = { state: 'failed', message: `Orca did not tell its workspaces: ${describe(error)}` }
+        return true
       })
-      .then(() => {
+      .then((again) => {
         looking = null
+        lookLater(again)
         show()
       })
     return looking
@@ -236,7 +290,7 @@ export function start(orca: OrcaWorkerApi, options: Options): { stop(): void } {
   }
 
   let stream: Stream | null = null
-  function connect(): void {
+  function connect(variables: Variables): void {
     stream?.stop()
     facts.live = { state: 'starting', message: '' }
     facts.streamed = null
@@ -250,6 +304,10 @@ export function start(orca: OrcaWorkerApi, options: Options): { stop(): void } {
           facts.streamed = pods
           facts.live = { state: 'on', message: '' }
           noteExit(event)
+          // What was asked about is gone, or may have changed.
+          if (['pod.down', 'gc.cleaned', 'pod.up'].includes(String(event.event)) && fields(event.pod).id === facts.confirm?.pod) {
+            setConfirmation(null)
+          }
           show()
           refreshSoon()
         },
@@ -268,29 +326,45 @@ export function start(orca: OrcaWorkerApi, options: Options): { stop(): void } {
           show()
         }
       },
-      options.delays
+      { delays: options.delays, variables }
     )
   }
   /** A person asks to look again: one more try with a branchpod that may have been installed since. */
   async function lookAgain(): Promise<View> {
-    if (!stream || facts.live.state === 'retrying') connect()
+    if (!stream || facts.live.state === 'retrying') connected = null
     await refresh()
     return view
   }
 
   // Up and down.
 
-  /** Runs one command at a time for a worktree. Resolves with its result; rejects if another one runs. */
-  async function operate(kind: Operation['kind'], name: string, path: string): Promise<Operation> {
+  /** The keys of a worktree among the operations: Orca and branchpod may spell its path differently. */
+  function keysOf(path: string): string[] {
     const key = pathKey(path)
-    if (facts.operations.get(key)?.state === 'running') {
-      throw refused(`branchpod is at work on ${name} already.`)
+    const spellings = facts.pods.map((pod) =>
+      [pod.worktree, facts.workspaces.get(pod.id)?.path].flatMap((one) => (one ? pathKey(one) : []))
+    )
+    return [key, ...(spellings.find((some) => some.includes(key)) ?? [])]
+  }
+  function refuseAtWork(name: string, path: string): void {
+    if (keysOf(path).some((key) => facts.operations.get(key)?.state === 'running')) {
+      throw refused(`This plugin is still bringing ${name} up or taking it down. Wait until it is done.`)
     }
+  }
+
+  /** Runs one command at a time for a worktree. Throws if another one runs; the promise never rejects. */
+  function operate(kind: Operation['kind'], name: string, path: string): Promise<Operation> {
+    refuseAtWork(name, path)
+    for (const key of keysOf(path)) facts.operations.delete(key)
+    return carryOut(kind, name, path)
+  }
+  async function carryOut(kind: Operation['kind'], name: string, path: string): Promise<Operation> {
+    const key = pathKey(path)
     const title = kind === 'up' ? `Bringing up the pod of ${name}…` : `Taking down the pod of ${name}…`
     const running: Operation = { kind, path, state: 'running', title, details: [] }
     facts.operations.set(key, running)
     show()
-    const answer = await run(program, [kind, path, '--json'], {
+    const answer = await runConfigured([kind, path], {
       onProgress(line) {
         running.details = [line.slice(0, 200)]
         showSoon()
@@ -311,12 +385,6 @@ export function start(orca: OrcaWorkerApi, options: Options): { stop(): void } {
     return operation
   }
 
-  /** For a panel: it does not wait, as the view tells how it goes. */
-  function begin(kind: Operation['kind'], name: string, path: string): null {
-    operate(kind, name, path).catch((error) => orca.log(describe(error)))
-    return null
-  }
-
   const allPods = (): Pod[] => [...(view.current.pod ? [view.current.pod] : []), ...view.others]
 
   function podToActOn(id: string): Pod & { worktree: string } {
@@ -328,26 +396,71 @@ export function start(orca: OrcaWorkerApi, options: Options): { stop(): void } {
   }
 
   let confirmTimer: ReturnType<typeof setTimeout> | undefined
-  function setConfirmation(confirm: Facts['confirm']): void {
+  /** `Status.identity` of what was asked about. */
+  let askedAbout = ''
+  function setConfirmation(confirm: Facts['confirm'], identity = ''): void {
     clearTimeout(confirmTimer)
     facts.confirm = confirm
+    askedAbout = identity
     if (confirm) confirmTimer = after(times.confirmMs, () => setConfirmation(null))
     show()
   }
 
-  async function askForDown(id: string): Promise<void> {
-    const { name, worktree } = podToActOn(id)
+  async function statusForDown(id: string, name: string, worktree: string): Promise<Status> {
     const answer = await ask(['status', worktree])
     // Without the list of what goes, nobody can agree to it.
     const failure = answer.ok ? readFailure(answer.document) : answer.problem
     if (!answer.ok || failure) throw refused(`What ${name} has is not known. ${failure?.message}`)
     const status = readStatus(answer.document)
     if (status.pod !== id) {
+      setConfirmation(null)
       void refresh()
       throw refused('This pod is not there any more.')
     }
-    if (status.health === 'busy') throw refused(`branchpod is at work on ${name}. Wait until it is done.`)
-    setConfirmation({ pod: id, name, worktree, files: status.files, commands: status.commands })
+    return status
+  }
+  function showQuestion(id: string, name: string, worktree: string, status: Status, changed: boolean): void {
+    const { files, commands, identity } = status
+    const warning = status.unfinished === null ? null : warnOfOthers(status)
+    setConfirmation({ pod: id, name, worktree, files, commands, changed, warning }, identity)
+  }
+  const busy = (name: string): Error => refused(`branchpod is at work on ${name}. Wait until it is done.`)
+
+  async function askForDown(id: string): Promise<void> {
+    const { name, worktree } = podToActOn(id)
+    refuseAtWork(name, worktree)
+    const status = await statusForDown(id, name, worktree)
+    if (status.health === 'busy') throw busy(name)
+    showQuestion(id, name, worktree, status, false)
+  }
+
+  let checking: Facts['confirm'] = null
+  /** Runs `down` if the pod is still the one that was asked about, and asks anew if not. */
+  async function confirmDown(id: string): Promise<void> {
+    const { confirm } = facts
+    if (confirm?.pod !== id) throw refused('This was not asked for, or too long ago. Ask again.')
+    // Pressed twice.
+    if (checking === confirm) return
+    checking = confirm
+    try {
+      const { name, worktree } = confirm
+      refuseAtWork(name, worktree)
+      const identity = askedAbout
+      const status = await statusForDown(id, name, worktree)
+      if (facts.confirm !== confirm) throw refused('The pod has changed, or the question was closed. Ask again.')
+      if (status.health === 'busy') {
+        showQuestion(id, name, worktree, status, true)
+        throw busy(name)
+      }
+      if (status.identity !== identity) {
+        showQuestion(id, name, worktree, status, true)
+        return
+      }
+      void operate('down', name, worktree)
+      setConfirmation(null)
+    } finally {
+      checking = null
+    }
   }
 
   async function openLog(id: string, service: string): Promise<void> {
@@ -375,7 +488,8 @@ export function start(orca: OrcaWorkerApi, options: Options): { stop(): void } {
     const pod = allPods().find((one) => one.worktree === path)
     const { current } = view
     if (!pod && (current.path !== path || current.state !== 'no_pod')) throw refused('This worktree is not shown any more.')
-    return begin('up', pod?.name ?? current.name ?? path, path)
+    void operate('up', pod?.name ?? current.name ?? path, path)
+    return null
   })
   orca.panels.handle('down.ask', async ({ pod }) => {
     await askForDown(pod)
@@ -385,11 +499,9 @@ export function start(orca: OrcaWorkerApi, options: Options): { stop(): void } {
     setConfirmation(null)
     return null
   })
-  orca.panels.handle('down.confirm', ({ pod }) => {
-    const { confirm } = facts
-    if (confirm?.pod !== pod) throw refused('This was not asked for, or too long ago. Ask again.')
-    setConfirmation(null)
-    return begin('down', confirm.name, confirm.worktree)
+  orca.panels.handle('down.confirm', async ({ pod }) => {
+    await confirmDown(pod)
+    return null
   })
   orca.panels.handle('operation.dismiss', ({ path }) => {
     const key = pathKey(path)
@@ -410,22 +522,26 @@ export function start(orca: OrcaWorkerApi, options: Options): { stop(): void } {
     const count = `${usage.pods} ${usage.pods === 1 ? 'pod' : 'pods'}${usage.max === null ? '' : ` of at most ${usage.max}`}.`
     return [count, usage.full, ...pods.map((pod) => `${pod.name}: ${pod.state}`)].filter(Boolean).join('\n')
   }
-  /** The view of a branchpod that answers. */
-  const readyView = async (): Promise<View> => {
-    const now = await lookAgain()
-    if (now.tool.state !== 'ready') throw new Error(now.tool.message)
-    return now
+  /** The view of a branchpod that answers, and how long Orca still waits for the command. After that it has told
+   *  the person that the command failed, so nothing may begin any more. */
+  const readyView = async (): Promise<{ current: View['current']; leftMs: number }> => {
+    const deadline = Date.now() + times.commandMs
+    const { tool, current } = await lookAgain()
+    const leftMs = deadline - Date.now()
+    if (leftMs <= 0) throw refused('branchpod took too long to answer, so nothing was started. Try again.')
+    if (tool.state !== 'ready') throw new Error(tool.message)
+    return { current, leftMs }
   }
 
   orca.commands.register('branchpod.refresh', async () => summary(await lookAgain()))
   orca.commands.register('branchpod.up', async () => {
-    const { current } = await readyView()
+    const { current, leftMs } = await readyView()
     if (current.path === null || current.name === null || !['pod', 'no_pod'].includes(current.state)) return current.message
     const text = ({ title, details }: Operation): string => [title, ...details].join('\n')
     const work = operate('up', current.name, current.pod?.worktree ?? current.path)
     let waiting = true
     const late = new Promise<string>((resolve) =>
-      after(times.commandMs, () => {
+      after(leftMs, () => {
         waiting = false
         resolve(`Bringing up the pod of ${current.name} takes longer. The branchpod panel shows how it goes.`)
       })
@@ -464,12 +580,22 @@ export function start(orca: OrcaWorkerApi, options: Options): { stop(): void } {
     void refresh()
   })
 
-  connect()
+  /** With another home, nothing that was known holds any more. */
+  orca.settings.onDidChange(() => {
+    stream?.stop()
+    stream = null
+    configured = configure()
+    Object.assign(facts, { tool: { state: 'starting', message: 'Looking for branchpod.' }, pods: [], streamed: null, look: { state: 'looking' } })
+    setConfirmation(null)
+    void refresh()
+  })
+
   show()
   void refresh()
 
   return {
-    /** An `up` or `down` at work is not interrupted: half a pod is worse than one nobody reported. */
+    /** An `up` or `down` at work is not ended here: half a pod is worse than one nobody reported. On Windows it
+     *  still ends with the process of the worker, which Orca ends soon after this. */
     stop() {
       stopping.abort()
       stream?.stop()

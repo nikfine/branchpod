@@ -985,7 +985,7 @@ time, driven by real use:
 
 1. **Orca** first — used daily by the author, so it validates the contract.
 2. **VS Code** second — the largest audience and an open API: pods and services in a tree view, logs in
-   the Output panel, status bar item, up / down / restart actions.
+   the Output panel, status bar item, up / down actions.
 3. **JetBrains** on demand — a single plugin covers PhpStorm, IntelliJ IDEA, WebStorm and the rest of the
    platform, but it is the most expensive to build and maintain.
 
@@ -1001,11 +1001,16 @@ The [Orca plugin](../../integrations/orca/README.md) (#28) set these rules, whic
 - It uses the `--json` documents and `events` alone: no text output, nothing from the home of `bp`.
 - It changes nothing by itself: `up` and `down` run only when a person asks for them. So it does not open a log tab on
   `service.started` either, as was planned: with several pods that is a flood of tabs nobody asked for.
-- `down` asks first, naming the worktree, the copied files and the commands whose teardown runs. `gc`, `prune` and a
+- `down` asks first, naming the worktree, the copied files and the commands whose teardown runs. When the answer comes
+  it looks again, and asks anew if the pod is not the one that was asked about. `gc`, `prune` and a
   "restart" are not offered: the first two act beyond one pod, the last would hide a `down`.
 - A command that exits with `2` and prints no document is one that this `bp` does not know, so `bp` is too old. The
   version is not compared: `--version` is text.
 - Without `events` it still works, looking at the pods when asked.
+- An editor may keep variables of the user's shell from its plugins. With another `BRANCHPOD_HOME` or another Docker a
+  `down` hits what belongs to another pod, as the pods of a worktree have the same id in every home. So both can be set
+  for the plugin, and it runs nothing while a setting is wrong.
+- `tests/recorded.rs` holds this build to the documents that the tests of the plugin play.
 
 ## Implementation
 

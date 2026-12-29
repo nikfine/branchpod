@@ -100,6 +100,9 @@ export type Status = {
   files: string[]
   /** Commands whose teardown `down` may run. */
   commands: string[]
+  /** Another one after the pod was changed or made again. With the same names it is told by its processes and by
+   *  what its commands printed; of a pod that has neither, only the events tell. */
+  identity: string
 }
 
 export function readStatus(document: Fields): Status {
@@ -124,7 +127,8 @@ export function readStatus(document: Fields): Status {
       return readService({ name: r.name, state: runtime.state, exit: runtime.exit })
     }),
     files: names(named('file').filter((r) => fields(r.data).type !== 'link')),
-    commands: names(named('command'))
+    commands: names(named('command')),
+    identity: JSON.stringify([pod.id, pod.unfinished, resources.map((r) => [r.kind, r.name, r.data])])
   }
 }
 

@@ -46,7 +46,10 @@ test('each state says what is the matter', async () => {
     healthy: /healthy/,
     degraded: /degraded.*service worker: exited.*branchpod up.*exited, code 3/,
     busy: /busy.*at work on this pod/,
-    unfinished: /degraded.*unfinished/,
+    unfinished: /degraded.*unfinished.*would delete \.env.*teardown of app/,
+    not_listed: /lists only a part/,
+    up_incomplete: /only half up.*would delete \.env.*teardown of app/,
+    confirming_again: /has changed since you were asked.*another BRANCHPOD_HOME/,
     orphaned: /orphaned.*worktree is gone/,
     no_workspace: /No workspace is open/,
     not_local: /on another host/,
@@ -121,6 +124,14 @@ test('down is confirmed at the pod, with the worktree and what is deleted', asyn
     { name: 'down.cancel', input: undefined },
     { name: 'down.confirm', input: { pod } }
   ])
+})
+
+test('the question names every file, however many', async () => {
+  const { drawn } = await open(views.confirming_again)
+  const files = drawn.findAll({ type: 'Code' }).flatMap((one) => String(one.text).split(/\s+/))
+  assert.deepEqual(files, views.confirming_again.confirm!.files)
+  assert.match(text(drawn), /These 120 copied files/)
+  assert.deepEqual([drawn.errors, drawn.warnings], [[], []])
 })
 
 test('up, logs and results are passed to the worker', async () => {

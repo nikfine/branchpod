@@ -18,12 +18,32 @@ export type Answer =
   | { ok: true; code: number | null; document: Fields }
   | { ok: false; problem: Problem }
 
+/** Variables that a person has set for branchpod, added to those that Orca hands on. */
+export type Variables = Readonly<Record<string, string>>
+
 /** What makes Orca's own program run the worker. The services of a pod must not inherit it. */
 const OF_THE_WORKER = ['ELECTRON_RUN_AS_NODE', 'BUN_BE_BUN', 'BUN_OPTIONS']
 
-function start([program, ...before]: Program, args: readonly string[]): ChildProcess {
-  const env = { ...process.env }
+export function environment(
+  variables: Variables,
+  base: NodeJS.ProcessEnv = process.env,
+  platform: string = process.platform
+): NodeJS.ProcessEnv {
+  const env = { ...base }
+  const windows = platform === 'win32'
+  const keyOf = (name: string): string | undefined =>
+    Object.keys(env).find((key) => (windows ? key.toUpperCase() === name.toUpperCase() : key === name))
   for (const name of OF_THE_WORKER) delete env[name]
+  // Orca leaves it out, and Docker looks there for `docker compose`.
+  if (windows && keyOf('ProgramFiles') === undefined) {
+    env.ProgramFiles = `${env[keyOf('SystemDrive') ?? ''] ?? 'C:'}\\Program Files`
+  }
+  for (const [name, value] of Object.entries(variables)) env[keyOf(name) ?? name] = value
+  return env
+}
+
+function start([program, ...before]: Program, args: readonly string[], variables: Variables = {}): ChildProcess {
+  const env = environment(variables)
   // Not in the worktree: Windows would look for the program there first, and could not remove a
   // directory that a process works in.
   return spawn(program, [...before, ...args], { env, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] })
@@ -61,6 +81,7 @@ function read(command: string, code: number | null, stdout: string, stderr: stri
 }
 
 export type RunOptions = {
+  variables?: Variables
   /** Kills the command. Only for those that just look. */
   signal?: AbortSignal
   /** The newest line of its progress. */
@@ -74,7 +95,7 @@ const OUTPUT_GRACE_MS = 1000
 /** Runs a command that prints one document. Never rejects. */
 export function run(program: Program, args: readonly string[], options: RunOptions = {}): Promise<Answer> {
   return new Promise((resolve) => {
-    const child = start(program, args)
+    const child = start(program, args, options.variables)
     let stdout = ''
     let stderr = ''
     const kill = (): void => void child.kill()
@@ -116,7 +137,11 @@ const DELAYS: Delays = { firstMs: 1000, maxMs: 60_000, steadyMs: 60_000 }
 
 /** Keeps one `branchpod events --json` running until `stop`. If the worker is killed and cannot stop it,
  *  branchpod ends by itself: nobody reads its next heartbeat. */
-export function follow(program: Program, handlers: StreamHandlers, delays: Delays = DELAYS): Stream {
+export function follow(
+  program: Program,
+  handlers: StreamHandlers,
+  { delays = DELAYS, variables }: { delays?: Delays | undefined; variables?: Variables } = {}
+): Stream {
   let child: ChildProcess | null = null
   let timer: ReturnType<typeof setTimeout> | undefined
   let delay = delays.firstMs
@@ -131,7 +156,7 @@ export function follow(program: Program, handlers: StreamHandlers, delays: Delay
   process.once('exit', stop)
 
   const connect = (): void => {
-    const current = start(program, ['events', '--json'])
+    const current = start(program, ['events', '--json'], variables)
     child = current
     const since = Date.now()
     let stderr = ''

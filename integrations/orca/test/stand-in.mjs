@@ -4,13 +4,13 @@
 // release         lets those answers go that are `held` until then
 // events.jsonl    what `events` writes; lines that are added later are written, too
 // events.end      ends `events` with the code in it
-// calls.jsonl     the calls it got, with their process ids
+// calls.jsonl     the calls it got, with their process ids and the variables that the tests set
 import { appendFileSync, existsSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
 
 const [directory, ...args] = process.argv.slice(2)
 const file = (name) => join(directory, name)
-appendFileSync(file('calls.jsonl'), `${JSON.stringify({ pid: process.pid, args })}\n`)
+appendFileSync(file('calls.jsonl'), `${JSON.stringify({ pid: process.pid, args, home: process.env.BRANCHPOD_HOME, docker: process.env.DOCKER_HOST })}\n`)
 
 // A test that failed must not leave it running.
 setTimeout(() => process.exit(99), 60_000).unref()
