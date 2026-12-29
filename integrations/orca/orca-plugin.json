@@ -1,0 +1,73 @@
+{
+  "manifestVersion": 2,
+  "id": "branchpod",
+  "name": "branchpod",
+  "version": "0.1.0",
+  "description": "Pods of your git worktrees: services, ports and state, up and down. Needs the branchpod command.",
+  "repository": "https://github.com/nikfine/branchpod",
+  "license": "MIT OR Apache-2.0",
+  "engines": {
+    "orca": ">=1.4.326"
+  },
+  "execution": "trusted-worker",
+  "pluginApi": 1,
+  "main": "src/worker.ts",
+  "contributes": {
+    "panels": [
+      {
+        "id": "pods",
+        "title": "branchpod",
+        "icon": "layers",
+        "entry": "src/panel.tsx",
+        "ui": "components"
+      }
+    ],
+    "statusBarItems": [
+      {
+        "id": "pods",
+        "text": "pods",
+        "icon": "layers",
+        "tooltip": "branchpod",
+        "command": "branchpod.refresh"
+      }
+    ],
+    "commands": [
+      {
+        "id": "branchpod.up",
+        "title": "branchpod: Bring up the pod of this workspace",
+        "when": "workspace"
+      },
+      {
+        "id": "branchpod.down",
+        "title": "branchpod: Take down the pod of this workspace…",
+        "when": "workspace"
+      },
+      {
+        "id": "branchpod.logs",
+        "title": "branchpod: Follow the log of the service of this workspace",
+        "when": "workspace"
+      },
+      {
+        "id": "branchpod.refresh",
+        "title": "branchpod: Look again and show how many pods there are",
+        "when": "global"
+      }
+    ],
+    "events": [
+      {
+        "on": "workspace.changed"
+      }
+    ]
+  },
+  "capabilities": [
+    {
+      "kind": "workspace:read"
+    },
+    {
+      "kind": "terminal:send"
+    },
+    {
+      "kind": "notifications:show"
+    }
+  ]
+}

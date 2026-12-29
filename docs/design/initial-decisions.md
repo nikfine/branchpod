@@ -941,7 +941,7 @@ Docker Desktop's built-in synchronized file shares require a paid subscription; 
 
   `4` and `5` differ because whoever sees `4` acts on the pod, possibly taking it down, which would be wrong in the
   middle of somebody else's `up`.
-- Example: an Orca plugin opens a log tab (`bp logs -f <service>`) on `service.started`; closing the tab
+- Example: an Orca plugin opens a log tab (`bp logs -f <service>`) when a person asks for it; closing the tab
   does not stop the service. Orca also attributes listening ports to a worktree by process cwd, so services
   started with cwd inside the worktree show up without any plugin; container-published ports do not.
 
@@ -995,6 +995,17 @@ What the contract must provide for them: `bp status --json`, a change stream
 Plugins live in this repository under `integrations/<name>` (one pull request can change the contract and
 every client), each with its own toolchain and release channel (VS Code Marketplace, JetBrains Marketplace,
 the Orca plugin catalog).
+
+The [Orca plugin](../../integrations/orca/README.md) (#28) set these rules, which hold for the next ones as well:
+
+- It uses the `--json` documents and `events` alone: no text output, nothing from the home of `bp`.
+- It changes nothing by itself: `up` and `down` run only when a person asks for them. So it does not open a log tab on
+  `service.started` either, as was planned: with several pods that is a flood of tabs nobody asked for.
+- `down` asks first, naming the worktree, the copied files and the commands whose teardown runs. `gc`, `prune` and a
+  "restart" are not offered: the first two act beyond one pod, the last would hide a `down`.
+- A command that exits with `2` and prints no document is one that this `bp` does not know, so `bp` is too old. The
+  version is not compared: `--version` is text.
+- Without `events` it still works, looking at the pods when asked.
 
 ## Implementation
 

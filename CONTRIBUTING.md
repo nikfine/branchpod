@@ -138,6 +138,21 @@ Not `cargo run -- up`: on Windows Cargo runs programs in a Job Object that kills
 killed, and `up` refuses to start services there. After a clean `down`, delete the trial directory and close
 the terminal.
 
+## Checking the Orca plugin
+
+The tests of [the plugin](integrations/orca/README.md) need no build and no `branchpod`: a stand-in answers with
+recorded documents. With Node 24, and with Orca for those of the panel:
+
+```
+node --test "integrations/orca/test/*.test.ts"
+orca plugin validate integrations/orca
+orca plugin test integrations/orca
+orca plugin check integrations/orca
+```
+
+CI runs only the first, on all three systems. `orca plugin test` includes it. `orca plugin types integrations/orca`
+writes the typings for your editor; Git ignores them.
+
 ## Checking documentation and the agent skill
 
 From the worktree root, run both checks offline with Python 3.9 or newer:
@@ -153,7 +168,8 @@ own line, keep `name: branchpod` and a nonempty `description:` on separate singl
 instructions below the front matter.
 
 CI checks links for changes to `README.md`, `CONTRIBUTING.md`, `AGENTS.md`, `CLAUDE.md` and Markdown
-under `docs/` or `integrations/agent-skill/`. Changes under `integrations/agent-skill/` also trigger
-skill validation. Any path outside the Markdown list adds Rust checks: Linux and `msrv` on drafts,
+under `docs/`, `integrations/agent-skill/` or `integrations/orca/`. Changes under
+`integrations/agent-skill/` also trigger skill validation, and changes to anything but Markdown under
+`integrations/orca/` the tests of the plugin. Any other path adds Rust checks: Linux and `msrv` on drafts,
 plus macOS and Windows once ready. After review, mark the pull request ready and wait for `CI passed`
 before merging. `CI draft` does not count, even on the same commit.

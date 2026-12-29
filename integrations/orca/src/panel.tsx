@@ -1,0 +1,363 @@
+// The panel draws what the worker tells and passes on what a person presses. Whatever comes from branchpod is
+// drawn as text by Orca's components; there is no HTML.
+import {
+  atom,
+  Badge,
+  Button,
+  Callout,
+  Card,
+  Code,
+  EmptyState,
+  Heading,
+  host,
+  IconButton,
+  plugin,
+  read,
+  Row,
+  set,
+  Spinner,
+  Stack,
+  Text,
+  type PanelContext,
+  type Tone
+} from 'orca'
+import type { Confirmation, Operation, Pod, Port, Service, View } from './protocol.ts'
+
+const view = atom<View | null>(null)
+/** Why the last press did nothing. */
+const trouble = atom<string | null>(null)
+
+/** Does what a press asks for, and says so if it cannot be done. */
+function attempt(action: () => Promise<unknown>): () => Promise<void> {
+  return async () => {
+    set(trouble, null)
+    try {
+      await action()
+    } catch (error) {
+      set(trouble, error instanceof Error ? error.message : String(error))
+    }
+  }
+}
+
+const show = async (request: Promise<View>): Promise<void> => set(view, await request)
+
+export function setup(ctx: PanelContext): void {
+  ctx.subscriptions.push(plugin.on('view.changed', (now) => set(view, now)))
+  void attempt(() => show(plugin.request('view.get')))()
+}
+
+const POD_TONES: Record<string, Tone> = {
+  healthy: 'success',
+  degraded: 'warning',
+  busy: 'accent',
+  orphaned: 'warning',
+  unknown: 'danger'
+}
+const SERVICE_TONES: Record<string, Tone> = { running: 'success', exited: 'danger', gone: 'danger' }
+
+const TOOL_TITLES: Record<View['tool']['state'], string> = {
+  starting: '',
+  ready: '',
+  missing: 'branchpod is not installed',
+  too_old: 'This branchpod is too old',
+  schema: 'This branchpod is too new for the plugin',
+  failed: 'The pods are not known'
+}
+
+/** What a state means and what to do about it, when branchpod gives no hint. */
+function explain(pod: Pod): string | null {
+  if (pod.state === 'busy') return 'A branchpod command is at work on this pod.'
+  if (pod.state === 'orphaned') return 'The worktree is gone, but its pod is still there.'
+  if (pod.unfinished === 'down') return 'The last `down` did not finish. Take the pod down again.'
+  if (pod.unfinished !== null) return 'The last command did not finish. Take the pod down, then bring it up again.'
+  if (pod.state === 'degraded') return 'Something of this pod does not run. Bringing it up again starts what is missing.'
+  return null
+}
+
+function OperationResult({ operation }: { operation: Operation }) {
+  if (operation.state === 'running') {
+    return (
+      <Stack gap="xs">
+        <Spinner label={operation.title} />
+        {operation.details.map((line, i) => (
+          <Text key={i} muted size="xs">
+            {line}
+          </Text>
+        ))}
+      </Stack>
+    )
+  }
+  return (
+    <Callout tone={operation.state === 'failed' ? 'danger' : 'success'} title={operation.title}>
+      <Stack gap="xs">
+        {operation.details.map((line, i) => (
+          <Text key={i} size="xs">
+            {line}
+          </Text>
+        ))}
+        <Row>
+          <Button
+            size="xs"
+            variant="ghost"
+            onPress={attempt(() => plugin.request('operation.dismiss', { path: operation.path }))}
+          >
+            Dismiss
+          </Button>
+        </Row>
+      </Stack>
+    </Callout>
+  )
+}
+
+const MOST_FILES = 20
+
+function ConfirmDown({ confirm }: { confirm: Confirmation }) {
+  const { files, commands } = confirm
+  return (
+    <Callout tone="danger" title={`Take down the pod of ${confirm.name}?`}>
+      <Stack gap="sm">
+        <Text size="xs">{confirm.worktree}</Text>
+        {files.length > 0 && (
+          <Stack gap="xs">
+            <Text size="xs">These copied files are deleted from the worktree, with every edit made to them:</Text>
+            {files.slice(0, MOST_FILES).map((file) => (
+              <Code key={file}>{file}</Code>
+            ))}
+            {files.length > MOST_FILES && <Text size="xs">and {files.length - MOST_FILES} more</Text>}
+          </Stack>
+        )}
+        {commands.length > 0 && (
+          <Text size="xs">
+            The teardown of these commands runs. It may delete containers and their data: {commands.join(', ')}.
+          </Text>
+        )}
+        <Text size="xs">Its services are stopped. The worktree itself and its branch stay.</Text>
+        <Row gap="xs" wrap>
+          <Button
+            size="xs"
+            variant="solid"
+            tone="danger"
+            onPress={attempt(() => plugin.request('down.confirm', { pod: confirm.pod }))}
+          >
+            Take down {confirm.name}
+          </Button>
+          <Button size="xs" variant="outline" onPress={attempt(() => plugin.request('down.cancel'))}>
+            Cancel
+          </Button>
+        </Row>
+      </Stack>
+    </Callout>
+  )
+}
+
+function ServiceRow({ pod, service }: { pod: Pod; service: Service }) {
+  const state = service.exit === null ? service.state : `${service.state}, ${service.exit}`
+  return (
+    <Row justify="between" gap="xs">
+      <Text size="sm" truncate>
+        {service.name}
+      </Text>
+      <Row gap="xs">
+        <Badge tone={SERVICE_TONES[service.state] ?? 'neutral'}>{state}</Badge>
+        {pod.workspace && (
+          <IconButton
+            icon="file-text"
+            label={`Open the log of ${service.name} in a terminal`}
+            size="xs"
+            variant="ghost"
+            onPress={attempt(() => plugin.request('logs.open', { pod: pod.id, service: service.name }))}
+          />
+        )}
+      </Row>
+    </Row>
+  )
+}
+
+function PortButton({ port }: { port: Port }) {
+  const url = `http://localhost:${port.port}`
+  return (
+    <Button
+      size="xs"
+      variant="outline"
+      icon="open-external"
+      tooltip={`Open ${url}`}
+      // Orca allows this only right after the press, so the worker is not asked first.
+      onPress={attempt(() => host.call('shell.openExternal', { url }))}
+    >
+      {port.name} {port.port}
+    </Button>
+  )
+}
+
+function PodCard({ pod, confirm }: { pod: Pod; confirm: Confirmation | null }) {
+  const { worktree } = pod
+  const working = pod.state === 'busy' || pod.operation?.state === 'running'
+  const canUp = pod.state === 'degraded' && pod.unfinished === null
+  const about = pod.hint ?? explain(pod)
+  return (
+    <Card>
+      <Stack gap="sm">
+        <Row justify="between" gap="xs">
+          <Text weight="semibold" truncate>
+            {pod.name}
+          </Text>
+          <Badge tone={POD_TONES[pod.state] ?? 'neutral'}>
+            {pod.unfinished === null ? pod.state : `${pod.state}, unfinished`}
+          </Badge>
+        </Row>
+        <Text muted size="xs">
+          {worktree ?? 'The worktree of this pod is not known.'}
+        </Text>
+        {pod.problems.map((problem, i) => (
+          <Text key={i} tone="warning" size="xs">
+            {problem}
+          </Text>
+        ))}
+        {about !== null && <Text size="xs">{about}</Text>}
+        {pod.services.length > 0 && (
+          <Stack gap="xs">
+            {pod.services.map((service) => (
+              <ServiceRow key={service.name} pod={pod} service={service} />
+            ))}
+          </Stack>
+        )}
+        {pod.ports.length > 0 && (
+          <Row gap="xs" wrap>
+            {pod.ports.map((port) => (
+              <PortButton key={port.name} port={port} />
+            ))}
+          </Row>
+        )}
+        {pod.operation && <OperationResult operation={pod.operation} />}
+        {confirm?.pod === pod.id ? (
+          <ConfirmDown confirm={confirm} />
+        ) : (
+          worktree !== null &&
+          pod.state !== 'unknown' && (
+            <Row gap="xs">
+              {canUp && (
+                <Button
+                  size="xs"
+                  icon="play"
+                  disabled={working}
+                  onPress={attempt(() => plugin.request('pod.up', { path: worktree }))}
+                >
+                  Bring up again
+                </Button>
+              )}
+              <Button
+                size="xs"
+                variant="outline"
+                icon="stop"
+                disabled={working}
+                onPress={attempt(() => plugin.request('down.ask', { pod: pod.id }))}
+              >
+                Take down…
+              </Button>
+            </Row>
+          )
+        )}
+      </Stack>
+    </Card>
+  )
+}
+
+function CurrentWorkspace({ now }: { now: View }) {
+  const { current } = now
+  const { path, operation } = current
+  if (current.pod) return <PodCard pod={current.pod} confirm={now.confirm} />
+  if (current.state === 'looking') return <Spinner label={current.message} />
+  return (
+    <Stack gap="sm">
+      {current.state === 'failed' || current.state === 'config_invalid' ? (
+        <Callout
+          tone="danger"
+          title={current.state === 'failed' ? 'The state is not known' : 'The branchpod configuration is not valid'}
+        >
+          {current.message}
+        </Callout>
+      ) : (
+        <EmptyState title={current.name ?? 'No workspace'} description={current.message} icon="layers">
+          {current.state === 'no_pod' && path !== null && (
+            <Button
+              size="sm"
+              icon="play"
+              disabled={operation?.state === 'running'}
+              onPress={attempt(() => plugin.request('pod.up', { path }))}
+            >
+              Bring up a pod
+            </Button>
+          )}
+        </EmptyState>
+      )}
+      {operation && <OperationResult operation={operation} />}
+    </Stack>
+  )
+}
+
+function Live({ live }: { live: View['live'] }) {
+  if (live.state === 'on' || live.state === 'starting') return null
+  if (live.state === 'retrying') {
+    return (
+      <Callout tone="warning" title="Not live">
+        Changes made elsewhere may be missing until the connection is back. {live.message}
+      </Callout>
+    )
+  }
+  return (
+    <Callout tone="warning" title="Not live">
+      {live.message} Until then, changes made elsewhere show only after a refresh.
+    </Callout>
+  )
+}
+
+export default function Panel() {
+  const now = read(view)
+  const problem = read(trouble)
+  const count = now && `${now.usage.pods}${now.usage.max === null ? '' : ` / ${now.usage.max}`}`
+  return (
+    <Stack gap="md">
+      <Row justify="between">
+        <Row gap="xs">
+          <Heading>Pods</Heading>
+          {now?.tool.state === 'ready' && (
+            <Badge tone={now.usage.full === null ? 'neutral' : 'warning'}>{count}</Badge>
+          )}
+        </Row>
+        <IconButton
+          icon="refresh"
+          label="Refresh"
+          size="sm"
+          variant="ghost"
+          onPress={attempt(() => show(plugin.request('view.refresh')))}
+        />
+      </Row>
+      {problem !== null && (
+        <Callout tone="danger" title="That did not work">
+          {problem}
+        </Callout>
+      )}
+      {now === null || now.tool.state === 'starting' ? (
+        problem === null && <Spinner label="Looking for branchpod" />
+      ) : now.tool.state !== 'ready' ? (
+        <Callout tone="danger" title={TOOL_TITLES[now.tool.state]}>
+          {now.tool.message}
+        </Callout>
+      ) : (
+        <Stack gap="md">
+          <Live live={now.live} />
+          {now.usage.full !== null && <Callout tone="warning">{now.usage.full}</Callout>}
+          {now.results.map((operation) => (
+            <OperationResult key={operation.path} operation={operation} />
+          ))}
+          <Heading level={2}>This workspace</Heading>
+          <CurrentWorkspace now={now} />
+          {now.others.length > 0 && <Heading level={2}>Other pods</Heading>}
+          {now.others.map((pod) => (
+            <PodCard key={pod.id} pod={pod} confirm={now.confirm} />
+          ))}
+        </Stack>
+      )}
+    </Stack>
+  )
+}
