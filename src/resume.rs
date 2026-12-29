@@ -141,6 +141,15 @@ pub(crate) fn resume(
         resources: None,
         warnings: Vec::new(),
     };
+    // For `down`. They may have changed without making the config another one.
+    let plugins = config.plugins();
+    if report.pod.plugins != plugins {
+        report.pod.plugins = plugins;
+        if let Err(e) = store.write_meta(&report.pod) {
+            let warning = format!("`branchpod down` will not use the changed plugins: {e:#}");
+            report.warnings.push(warning);
+        }
+    }
     if let Err(e) = start(store, wt, launcher, plan, resources, &mut report, on_item) {
         let id = &report.pod.id;
         let text = if e.is::<Hangs>() || e.is::<supervisor::Denied>() {
@@ -601,7 +610,11 @@ mod tests {
         use crate::gc::{self, ServiceSweep};
         let deadline = Instant::now() + Duration::from_secs(5);
         loop {
-            match gc::collect(&r.store, &id(r), |_| panic!("teardown")).unwrap() {
+            match gc::collect(&r.store, &id(r), &mut Default::default(), |_| {
+                panic!("teardown")
+            })
+            .unwrap()
+            {
                 Some(gc::Outcome::Services(Ok(ServiceSweep::Busy)))
                     if Instant::now() < deadline =>
                 {
@@ -658,7 +671,7 @@ mod tests {
             .write_meta(&meta.with(Some(Unfinished::Down)))
             .unwrap();
         assert!(
-            crate::gc::collect(&r.store, &id(&r), |_| panic!())
+            crate::gc::collect(&r.store, &id(&r), &mut Default::default(), |_| panic!())
                 .unwrap()
                 .is_none()
         );

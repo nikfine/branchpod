@@ -680,6 +680,7 @@ mod tests {
             unfinished,
             mark: None,
             config_hash: None,
+            plugins: Default::default(),
         }
     }
 

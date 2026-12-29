@@ -704,7 +704,7 @@ that deletes copied directories with what was changed in them, and the data of c
   config as it is now. Otherwise `up` refuses with `already has resources recorded` and the reason, and asks for
   `down`. A changed config has a message of its own, without the list of resources: it happens to a pod that is in use,
   so the cause comes first, and what `down` deletes is said. Files are not looked at: edited ones are the normal case, and deleted ones are not brought back.
-- **The config** is told by a hash that `up` records in `pod.json`: of the TOML, both files together except admission limits, before it is
+- **The config** is told by a hash that `up` records in `pod.json`: of the TOML, both files together except admission limits and plugins, before it is
   turned into our own types, so that comments do not count and a field added by a later version does not refuse
   every pod. The price: any change, adding `start` included, takes `down` and `up`. Rejected: comparing names, ranges
   and rendered commands with the ledger. That was much more code and took an edited `env` or template rule for no
@@ -919,8 +919,8 @@ Docker Desktop's built-in synchronized file shares require a paid subscription; 
 - The core never calls IDEs or orchestrators and works without any of them.
 - Inbound: any tool calls `bp up <path>` / `bp down <path>` (e.g. from worktree hooks).
 - Outbound: lifecycle events (`pod.up`, `service.started`, `service.exited`, `pod.down`, `gc.cleaned`) as a
-  stream, see [`bp events`](#bp-events), and (#27, not built yet) delivered as JSON on stdin to external plugins
-  `bp-<name>` on `PATH`, with a timeout; a failing plugin never breaks `up` / `down`.
+  stream, see [`bp events`](#bp-events), and delivered as JSON on stdin to external plugins `bp-<name>` on `PATH`, with a
+  timeout; a failing plugin never breaks `up` / `down`. See [External plugins](#external-plugins).
 - The `--json` output and event schema are a versioned public API.
 - Agents are its first consumers, and IDE hooks that act for them. Their interface is the CLI with `--json`, plus an
   agent skill (#55). An MCP server would be an optional adapter under `integrations/`, built only for a real client
@@ -977,6 +977,52 @@ The documents are in [commands.md](../commands.md#json). The rules behind them:
 - Rejected: classifying every error. There are about a hundred places, and a caller would treat most alike.
 - Messages name the command `branchpod`, not `bp`, which need not be installed. Not the name in `argv[0]`: whoever
   reads the message may not be who typed the command.
+
+### External plugins
+
+`bp-<name>` on `PATH` (#27) is for whoever wants to be run when something happens, without keeping a process: a
+notification, a line in a chat. An integration that lives as long as its editor reads the stream instead. The contract is
+in [plugins.md](../plugins.md).
+
+- **`up`, `down` and `gc` run the plugins themselves**, each for what it did. They look at the pod before and after their
+  work, under its lock, and compare the looks with the code of `bp events`: the same documents, and no second format.
+  - The price: a crash, the end of a killed supervisor or of a killed `up` is not told, as nobody of ours is there. That
+    takes a watcher, and there is one: `bp events --json` can be piped into the same program.
+  - Rejected: the supervisor. A pod without services has none, a killed one tells nothing, and it serves one request at a
+    time. A watcher that runs plugins in the background: the global daemon again. A detached process that delivers after
+    `bp` has ended: no delay, but nobody to report a failure to, one more process to clean up, and the Job Object of an
+    IDE hook may kill it anyway.
+- **Only plugins that the user enables are run**, by `[plugin.<name>]`. Running whatever is called `bp-*` was rejected:
+  another tool named `bp` exists (see "Name"), package managers put programs of dependencies on `PATH`, and installing
+  something must not make every later `up` run it. It would also take a look into each directory of `PATH`, which can be
+  a network drive. Without a plugin nothing is looked at, neither `PATH` nor the pod.
+  - Only in the main checkout's local file, like admission limits: which programs are installed is personal, and a project
+    that enabled one would give everybody without it a warning each time. Allowing the project file can be added
+    later, but not taken away. It is not a matter of trust: a project can run anything by `create`.
+  - They are no part of the config hash: they make nothing in the pod.
+  - `up` records names and limits in `pod.json`, as `down` and `gc` do not read the config. The field is optional, and older
+    versions ignore it. The path of the program is not recorded: it is looked up each time.
+- **After everything else.** The lock is released and the result printed, the `--json` document included, before the first
+  plugin starts. So a plugin may call `bp` for the same pod, and nothing it does can change the result or the exit code. Another
+  command may get in between: then a plugin is told of a pod that is not there any more, as a reader of the stream can be.
+- **One process per plugin and command, with all events**, a document per line and then the end of input. One process per event
+  would multiply starts, which an antivirus makes slow, and time limits: `gc` can have dozens of events.
+- **All at the same time, each with a limit**: 5 s, or up to 60 s in the config. `bp` waits for them, otherwise it could neither
+  stop nor report them. The longest delay is the longest limit plus 2 s for the end of their processes, for any number of
+  them. The start of a process itself has no limit.
+- **The process tree** of a plugin is killed when its time is up, and also when it has exited: what it leaves running would be
+  ours, and nobody would clean it up. It is the tree of the readiness hook: a Job Object on Windows, the process group elsewhere.
+- **No arguments, stdout discarded**, stderr in the run log, its end in the warning if the plugin fails. The working directory is
+  the home, never the worktree, which could then not be removed on Windows. No arguments also means that there is nothing to
+  quote for `cmd.exe` when the plugin is a batch file. The document says all there is to say; an argument can be added later.
+- **Failures are a warning on stderr and in the run log.** Not in the `--json` document: it is printed already, and an agent
+  that saw an error there would repair a healthy pod.
+- **Lookup.** The first directory of `PATH` with an executable file, on Windows with an extension in the order of `PATHEXT` as far
+  as it can be started without a shell (`.com`, `.exe`, `.bat`, `.cmd`). `bp` looks itself and starts an absolute path: `std` would
+  also search its own directory and the system's. Entries that are not absolute are skipped, as they mean the current directory,
+  and so are those in the worktree and its main checkout: `npm run` puts `node_modules/.bin` first.
+- **No recursion.** `BRANCHPOD_PLUGIN` names the plugins that a `bp` runs under, and none of them is told what it does
+  itself. Other plugins are. So a chain of plugins that call `bp` ends, at the latest when each has had its turn.
 
 ### Editor and IDE plugins
 

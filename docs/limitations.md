@@ -64,10 +64,19 @@
 - **`up` on a pod that is there keeps its ports.** If another program has taken one meanwhile, whoever needs it fails,
   or uses another one if it may. `down` and `up` choose a free one.
 
+## Plugins
+
+- **A [plugin](plugins.md) is not told of a crash.** `up`, `down` and `gc` tell what they did themselves. What happens in between,
+  and an `up` or `down` that was killed, is told by [`branchpod events --json`](commands.md#events) only.
+- **They run for a project with a main checkout only**, as `branchpod.local.toml` is read from there.
+- **macOS and Linux: a process that left the process group of a plugin** (`setsid`) survives it. On macOS so does a plugin
+  whose `up`, `down` or `gc` is killed while it runs.
+- **Windows: a plugin cannot bring up a pod with services.** They would end with the plugin, so `up` refuses.
+
 ## Versions and systems
 
 - **Any change of the config takes `down` and `up`** for a pod that is there, also one of `branchpod.local.toml`, which
-  all worktrees share.
+  all worktrees share. Admission limits and plugins are the exceptions.
 - **A pod of version 0.1.0 is not brought up again**: run `down` and `up` once.
 - **Windows 10 has not been tested**, although it is meant to work. CI runs on a Windows Server image, macOS on
   Apple silicon and Ubuntu.

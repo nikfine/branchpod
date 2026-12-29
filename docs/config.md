@@ -6,7 +6,7 @@ The reference of `branchpod.toml` and `branchpod.local.toml`. A first example is
 - [Files and layering](#files-and-layering)
 - [Example](#example)
 - [Keys](#keys): [`version`](#version), [`[port.<name>]`](#portname), [`[[file]]`](#file),
-  [`[[command]]`](#command), [`[[service]]`](#service)
+  [`[[command]]`](#command), [`[[service]]`](#service), [`[plugin.<name>]`](#pluginname)
 - [Variables](#variables): [filters](#filters), [a literal `{{`](#a-literal-)
 - [Order](#order)
 - [Errors](#errors)
@@ -101,8 +101,9 @@ range = [9001, 9020]
 | `[[command]]` | whatever the `create` command creates | runs `destroy` |
 | `[readiness]` | nothing: checks a prerequisite before starting services or running `exec` | nothing |
 | `[[service]]` | a long-running process | stops it, see [below](#service) |
+| `[plugin.<name>]` | nothing: runs `bp-<name>` with what happened to the pod | runs it, too |
 
-Unknown keys are errors. Names of ports, commands and services match `[a-z][a-z0-9_-]*`, at most 64 characters.
+Unknown keys are errors. Names of ports, commands, services and plugins match `[a-z][a-z0-9_-]*`, at most 64 characters.
 
 ### `version`
 
@@ -360,6 +361,26 @@ A long-running process. All services of a pod run under one supervisor process, 
 `down` stops a service with what it started. On Windows that is the whole process tree, at once. On macOS and Linux
 it is the process group, with `SIGTERM`, then `SIGKILL` after 10 seconds: a process that left the group (`setsid`)
 survives.
+
+### `[plugin.<name>]`
+
+Runs the program `bp-<name>` from `PATH` at the end of `up`, `down` and `gc`, with what they did to the pod on its
+stdin. How to write one: [Plugins](plugins.md). Only in `branchpod.local.toml`; in the project file it is an error. The table
+may be empty:
+
+```toml
+[plugin.notify]
+
+[plugin.chat]
+timeout_seconds = 20
+```
+
+| Key | Type | Default | |
+|---|---|---|---|
+| `timeout_seconds` | integer | `5` | From 1 to 60. After that the plugin is stopped. |
+
+Whatever else is called `bp-...` on `PATH` is not run. Changing plugins never requires `down`, but run `up` again: it
+records them for `down` and `gc`, which do not read the configuration.
 
 ## Variables
 

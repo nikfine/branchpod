@@ -3,6 +3,7 @@
 //! State is kept in the user data directory, not inside the worktree, so it survives the worktree
 //! being deleted behind our back, the case `gc` exists for.
 
+use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -15,7 +16,7 @@ use crate::ledger;
 use crate::mark::Mark;
 
 pub(crate) const META_VERSION: u32 = 1;
-const HOME_ENV: &str = "BRANCHPOD_HOME";
+pub(crate) const HOME_ENV: &str = "BRANCHPOD_HOME";
 
 /// Stable identifier: a readable slug of the directory name plus a hash of the full path.
 /// Used in labels (`bp.pod=<id>`), so it is limited to `[a-z0-9-]`.
@@ -101,6 +102,10 @@ pub(crate) struct PodMeta {
     /// Of the config it was created from ([`crate::config::Config::hash`]). Recorded since `mark` is.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) config_hash: Option<String>,
+    /// The plugins that the last `bp up` was told to use, with their time limits in seconds: `bp down`
+    /// and `bp gc` do not read the config.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub(crate) plugins: BTreeMap<String, u64>,
 }
 
 /// What a pod is in the middle of.
@@ -350,6 +355,7 @@ mod tests {
             unfinished: None,
             mark: None,
             config_hash: None,
+            plugins: BTreeMap::new(),
         };
         store.write_meta(&meta).unwrap();
 

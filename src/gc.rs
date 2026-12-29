@@ -10,6 +10,7 @@ use std::path::Path;
 
 use anyhow::{Context, Result, ensure};
 
+use crate::plugins::Outbox;
 use crate::pod::{META_VERSION, PodMeta, Store, pod_id};
 use crate::ports::{Owner, Registry};
 use crate::{down, worktree};
@@ -139,6 +140,7 @@ pub(crate) enum Outcome {
 pub(crate) fn collect(
     store: &Store,
     id: &str,
+    outbox: &mut Outbox,
     starting: impl FnOnce(&PodMeta),
 ) -> Result<Option<Outcome>> {
     let meta = read_meta(store, id)?;
@@ -148,7 +150,9 @@ pub(crate) fn collect(
             #[cfg(any(target_os = "linux", target_os = "macos"))]
             if _root.is_dir() && matches!(meta.unfinished, None | Some(crate::pod::Unfinished::Up))
             {
-                return Ok(Some(Outcome::Services(orphans::collect(store, meta))));
+                return Ok(Some(Outcome::Services(orphans::collect(
+                    store, meta, outbox,
+                ))));
             }
             return Ok(None);
         }
@@ -162,7 +166,7 @@ pub(crate) fn collect(
             "invalid pod directory name"
         );
     }
-    collect_candidate(store, id, meta, starting)
+    collect_candidate(store, id, meta, outbox, starting)
 }
 
 fn check_ledger(store: &Store, id: &str) -> Result<()> {
@@ -181,6 +185,7 @@ fn collect_candidate(
     store: &Store,
     id: &str,
     first: Option<PodMeta>,
+    outbox: &mut Outbox,
     starting: impl FnOnce(&PodMeta),
 ) -> Result<Option<Outcome>> {
     let Some(_lock) = store.try_lock_pod(id, "gc")? else {
@@ -205,7 +210,9 @@ fn collect_candidate(
         return Ok(None);
     }
     starting(&meta);
-    let report = down::teardown_missing(store, &meta)?;
+    let report = outbox.observe(store, id, &meta.plugins, true, || {
+        down::teardown_missing(store, &meta)
+    })?;
     Ok(Some(Outcome::Done(meta, report)))
 }
 
@@ -239,7 +246,9 @@ mod tests {
         #[cfg(windows)]
         junction::create(&other, link).unwrap();
         assert!(ids(&store).is_err());
-        assert!(collect_candidate(&store, "gone", None, |_| panic!()).is_err());
+        assert!(
+            collect_candidate(&store, "gone", None, &mut Outbox::default(), |_| panic!()).is_err()
+        );
         assert!(other.is_dir());
     }
 
@@ -273,10 +282,11 @@ mod tests {
                 unfinished: None,
                 mark: None,
                 config_hash: None,
+                plugins: BTreeMap::new(),
             })
             .unwrap();
         assert!(
-            matches!(collect(&store, &id, |_| {}).unwrap(), Some(Outcome::Done(_, report)) if report.is_clean())
+            matches!(collect(&store, &id, &mut Outbox::default(), |_| {}).unwrap(), Some(Outcome::Done(_, report)) if report.is_clean())
         );
     }
 
@@ -295,14 +305,21 @@ mod tests {
             unfinished: None,
             mark: None,
             config_hash: None,
+            plugins: BTreeMap::new(),
         };
         store.write_meta(&meta).unwrap();
         let first = read_meta(&store, &id).unwrap();
         fs::create_dir(&root).unwrap();
         assert!(
-            collect_candidate(&store, &id, first.clone(), |_| panic!())
-                .unwrap()
-                .is_none()
+            collect_candidate(
+                &store,
+                &id,
+                first.clone(),
+                &mut Outbox::default(),
+                |_| panic!()
+            )
+            .unwrap()
+            .is_none()
         );
         fs::remove_dir(&root).unwrap();
         meta.mark = Some(
@@ -313,7 +330,7 @@ mod tests {
         );
         store.write_meta(&meta).unwrap();
         assert!(
-            collect_candidate(&store, &id, first, |_| panic!())
+            collect_candidate(&store, &id, first, &mut Outbox::default(), |_| panic!())
                 .unwrap()
                 .is_none()
         );
@@ -321,7 +338,7 @@ mod tests {
 
         meta.worktree = base.join("wrong");
         store.write_meta(&meta).unwrap();
-        assert!(collect(&store, &id, |_| panic!()).is_err());
+        assert!(collect(&store, &id, &mut Outbox::default(), |_| panic!()).is_err());
         assert_eq!(store.meta(&id).unwrap(), Some(meta));
     }
 }

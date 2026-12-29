@@ -108,12 +108,17 @@ impl Plan {
 
 fn finish(tree: &mut proc::Tree, until: Instant) -> io::Result<std::process::ExitStatus> {
     tree.terminate()?;
+    reap(tree, until)
+}
+
+/// The status of a leader that has exited or was terminated.
+pub(crate) fn reap(tree: &mut proc::Tree, until: Instant) -> io::Result<std::process::ExitStatus> {
     loop {
         if let Some(status) = tree.child().try_wait()? {
             return Ok(status);
         }
         if Instant::now() >= until {
-            return Err(io::Error::new(io::ErrorKind::TimedOut, "hook did not exit"));
+            return Err(io::Error::new(io::ErrorKind::TimedOut, "it did not exit"));
         }
         thread::sleep(POLL);
     }

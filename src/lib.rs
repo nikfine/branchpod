@@ -43,6 +43,7 @@ mod ledger;
 mod logs;
 mod mark;
 mod memory;
+mod plugins;
 mod pod;
 mod podlock;
 mod ports;

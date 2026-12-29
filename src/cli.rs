@@ -11,6 +11,7 @@ use serde_json::{Value, json};
 
 use crate::ledger::{self, Kind, ResourceState, Status};
 use crate::logs::read;
+use crate::plugins::Outbox;
 use crate::proc::{self, ProcId};
 use crate::report::{Failure, Pod, Resource, SCHEMA, Undone};
 use crate::runlog;
@@ -163,7 +164,8 @@ pub fn up(path: Option<&OsStr>, json: bool) -> Result<ExitCode> {
     // First of all: whatever fails from here on, the caller sees for which worktree.
     say(json, format_args!("pod {id} ({})", wt.root.display()));
     runlog::pod(&id);
-    let result = bring_up(&wt, json);
+    let mut outbox = Outbox::default();
+    let result = bring_up(&wt, json, &mut outbox);
 
     let pod = Pod {
         id: &id,
@@ -175,7 +177,7 @@ pub fn up(path: Option<&OsStr>, json: bool) -> Result<ExitCode> {
     let shown = |resources: Option<&Vec<ResourceState>>| -> Value {
         json!(resources.map(|all| all.iter().map(Resource::new).collect::<Vec<_>>()))
     };
-    match result {
+    let code = match result {
         Ok(report) => {
             let (text, outcome) = match report.outcome {
                 up::Outcome::Created => ("up", "created"),
@@ -192,7 +194,7 @@ pub fn up(path: Option<&OsStr>, json: bool) -> Result<ExitCode> {
                     "warnings": report.warnings,
                 }));
             }
-            Ok(ExitCode::SUCCESS)
+            ExitCode::SUCCESS
         }
         Err(e) => {
             let refused = e.downcast_ref::<crate::admission::Refused>();
@@ -220,16 +222,19 @@ pub fn up(path: Option<&OsStr>, json: bool) -> Result<ExitCode> {
                 }
                 document(&doc);
             }
-            Ok(if refused.is_some() {
+            if refused.is_some() {
                 ExitCode::from(EXIT_LIMIT)
             } else {
                 ExitCode::FAILURE
-            })
+            }
         }
-    }
+    };
+    // The result is out, and nothing that plugins do can change it.
+    outbox.deliver();
+    Ok(code)
 }
 
-fn bring_up(wt: &worktree::Worktree, json: bool) -> Result<up::Report> {
+fn bring_up(wt: &worktree::Worktree, json: bool, outbox: &mut Outbox) -> Result<up::Report> {
     let config = config::Config::load(&wt.root, wt.main_checkout.as_deref())?;
     let store = pod::Store::open()?;
     let launcher = supervisor::Launcher::current_exe()?;
@@ -239,6 +244,7 @@ fn bring_up(wt: &worktree::Worktree, json: bool) -> Result<up::Report> {
         wt,
         &config,
         &launcher,
+        outbox,
         |holder| match holder {
             Some(holder) => notice(format_args!("waiting for {holder} to finish")),
             None => notice(format_args!(
@@ -506,7 +512,7 @@ pub fn down(path: Option<&OsStr>, json: bool) -> Result<ExitCode> {
     let Some(meta) = meta else {
         return Ok(no_pod_to_tear_down(&target, json));
     };
-    let _lock = store.lock_pod(&meta.id, "down", |holder| match holder {
+    let lock = store.lock_pod(&meta.id, "down", |holder| match holder {
         Some(h) => notice(format_args!("pod {} is busy: waiting for {h}", meta.id)),
         None => notice(format_args!("pod {} is busy: waiting", meta.id)),
     })?;
@@ -520,7 +526,10 @@ pub fn down(path: Option<&OsStr>, json: bool) -> Result<ExitCode> {
     };
     let worktree = meta.worktree.display();
     say(json, format_args!("pod {} ({worktree})", meta.id));
-    let result = down::teardown(&store, &meta);
+    let mut outbox = Outbox::default();
+    let result = outbox.observe(&store, &meta.id, &meta.plugins, false, || {
+        down::teardown(&store, &meta)
+    });
     runlog::outcome(&meta.id, !result.as_ref().is_ok_and(down::Report::is_clean));
     let report = result?;
     let mut out = teardown_result(&meta, &report, json, false);
@@ -529,6 +538,9 @@ pub fn down(path: Option<&OsStr>, json: bool) -> Result<ExitCode> {
         out["path"] = json!(target.to_string_lossy());
         document(&out);
     }
+    // A plugin may call us for this very pod.
+    drop(lock);
+    outbox.deliver();
     Ok(if report.is_clean() {
         ExitCode::SUCCESS
     } else {
@@ -540,6 +552,7 @@ pub fn down(path: Option<&OsStr>, json: bool) -> Result<ExitCode> {
 pub fn gc(json: bool) -> Result<ExitCode> {
     let _command = tracing::info_span!("gc").entered();
     let store = pod::Store::open()?;
+    let mut outbox = Outbox::default();
     let mut pods = Vec::new();
     let mut failed = false;
     let mut left = false;
@@ -549,7 +562,7 @@ pub fn gc(json: bool) -> Result<ExitCode> {
     for id in gc::ids(&store)? {
         let _step = tracing::info_span!("gc_pod", pod = id.as_str()).entered();
         runlog::pod(&id);
-        let result = match gc::collect(&store, &id, |meta| {
+        let result = match gc::collect(&store, &id, &mut outbox, |meta| {
             say(json, format_args!("pod {id} ({})", meta.worktree.display()));
         }) {
             Ok(None) => continue,
@@ -664,6 +677,7 @@ pub fn gc(json: bool) -> Result<ExitCode> {
     } else if pods.is_empty() && port_gc.is_empty() && service_gc.is_empty() {
         say(false, format_args!("nothing to collect"));
     }
+    outbox.deliver();
     Ok(if failed {
         ExitCode::FAILURE
     } else if left {

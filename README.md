@@ -53,6 +53,8 @@ ready: try the URL. `status` does not probe containers or listening ports either
   Use `branchpod status ../feature` for one pod's resources, service health and recovery hint. Wait if it is busy.
 - [`branchpod events --json`](docs/commands.md#events) is for tools: it prints a line of JSON whenever a pod or service
   of this home starts or ends, also when its supervisor was killed.
+- [Plugins](docs/plugins.md) are programs `bp-<name>` on `PATH`, enabled by name in your own
+  `branchpod.local.toml`: `up`, `down` and `gc` pass them the same lines on stdin.
 - [`branchpod usage ../feature`](docs/commands.md#usage) checks whether **one more** pod fits the local pod count
   and memory limits. It reserves nothing. If `up` refuses a new pod (exit 6), check capacity before deleting anything.
 - After a reboot or a service failure, fix the cause and repeat `up` **without `down`**. Resuming needs no new slot.
@@ -86,7 +88,7 @@ This is an early version (0.x): the config format, state on disk and output may 
 
 ## Documentation
 
-- [Commands](docs/commands.md) with exit codes, [configuration](docs/config.md)
+- [Commands](docs/commands.md) with exit codes, [configuration](docs/config.md), [plugins](docs/plugins.md)
 - [Design decisions](docs/design/initial-decisions.md), including what is not built yet; [contributing](CONTRIBUTING.md)
 - What comes next: [milestones](https://github.com/nikfine/branchpod/milestones)
 

@@ -43,6 +43,9 @@ When `up` fails before creating anything, there is nothing to clean up. When it 
 stays, and the message lists it. Either way the message ends with what to do next: mostly to run `up` once the cause is
 fixed, or `down` and then `up` if something was left.
 
+With [plugins](plugins.md), `up`, `down` and `gc` print their result first and end once the plugins have, for which there is
+a time limit. A plugin that fails is a warning on stderr. It changes neither the result nor the exit code.
+
 Only one `up`, `down` or `exec` runs at a time for a pod. A second one reports whom it waits for and waits
 without a limit. `up` and `down` also report when the supervisor has not answered for 10 seconds, which it
 may need to stop a service.
@@ -69,7 +72,7 @@ Avoid secrets in arguments: other processes may see them.
 
 Run `up` first. `exec` never starts or repairs the pod. It refuses an unfinished pod, a different worktree
 at the same path or a changed configuration. Changing [admission limits](config.md#admission-limits)
-alone does not block `exec`. It runs the optional [readiness hook](config.md#readiness)
+or [plugins](config.md#pluginname) alone does not block `exec`. It runs the optional [readiness hook](config.md#readiness)
 once before the program, even without services. Failure or timeout stops there. It does not check whether
 services are running or ready.
 
@@ -126,7 +129,7 @@ have `error.code`: `metadata` (missing or invalid pod metadata), `lock` (cannot 
 
 `branchpod events --json` tells what happens to the pods of all projects in the current [branchpod home](#state), for
 as long as it runs. It starts nothing, holds no pod lock and is in nobody's way: `up`, `down` and `gc` do not know about
-it. `--json` is required, as there is no other output. Unlike other commands it prints a complete document **per line**:
+it. (What they pass to [plugins](plugins.md) does not depend on it.) `--json` is required, as there is no other output. Unlike other commands it prints a complete document **per line**:
 
 ```json
 {"schema":1,"ts_ms":1750000000000,"event":"snapshot","pods":[]}
@@ -171,6 +174,9 @@ Whoever waits for a pod that is `busy` can stop at `pod.up`, `pod.failed`, `pod.
 the configuration is wrong, a limit is reached (`6`), a file is missing in the main checkout and the like. Nor is
 there a `pod.up` when a pod that is `up` is brought up again, or a `pod.failed` if that fails. The exit code tells in all
 these cases.
+
+**A program that is run for the events instead** of reading a stream is a [plugin](plugins.md). `up`, `down` and `gc` run
+it with these very documents, without any `events` running. It is not told of what happens in between, such as a crash.
 
 `events` looks several times a second. What came and went between two looks may not be told, or only its end. If a pod
 was taken down and made anew meanwhile, both are told, unless nothing had been created for it.
@@ -348,7 +354,7 @@ started.
   `left as it is`.
 - Ports stay as they are and are not checked. Files stay as they are, and deleted ones are not brought back.
 
-It refuses with `the config has changed since pod ... was created` if that is so (other than in comments or admission limits): the new
+It refuses with `the config has changed since pod ... was created` if that is so (other than in comments, admission limits or plugins): the new
 config takes effect after `down` and `up`, and `down` deletes edited copies and whatever the commands created.
 
 It refuses, with `already has resources recorded` and the reason, if an earlier `up` or `down` did not finish, if

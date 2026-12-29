@@ -7,6 +7,9 @@
 //!
 //! The supervisor is asked only when the process of a service is gone, for the exit status: it serves
 //! one request at a time, and `bp down` may be the next one.
+//!
+//! What `up`, `down` and `gc` tell plugins ([`crate::plugins`]) is found out in the same way, from a look
+//! before and one after ([`Held`]). That needs no watcher.
 
 use std::cell::OnceCell;
 use std::collections::BTreeMap;
@@ -748,6 +751,80 @@ impl<'a> Watcher<'a> {
     }
 }
 
+/// A pod as the command that holds its lock finds it.
+pub(crate) struct Held {
+    stamp: Stamp,
+    view: Option<View>,
+}
+
+/// What a command did to a pod.
+#[derive(Default)]
+pub(crate) struct Told {
+    /// As `bp events` has them.
+    pub(crate) lines: Vec<String>,
+    /// The worktree and the main checkout, if anything is told.
+    pub(crate) checkouts: Vec<PathBuf>,
+}
+
+impl Held {
+    /// Before the command does anything. If somebody else has left the pod unfinished, it goes on with it.
+    pub(crate) fn look(store: &Store, id: &str) -> Result<Held> {
+        let stamp = Stamp::of(store, id);
+        let view = Held::view(store, id, None, Phase::Busy)?;
+        Ok(Held { stamp, view })
+    }
+
+    /// Once it is done, with the lock still held. A command that refused has changed nothing, and nothing
+    /// is told of what happened to the pod without it.
+    pub(crate) fn told(&self, store: &Store, id: &str, by_gc: bool) -> Result<Told> {
+        if Stamp::of(store, id) == self.stamp {
+            return Ok(Told::default());
+        }
+        let new = Held::view(store, id, self.view.as_ref(), Phase::Failed)?;
+        let Some(meta) = new.as_ref().or(self.view.as_ref()).map(|view| &view.meta) else {
+            return Ok(Told::default());
+        };
+        let events = match (&self.view, &new) {
+            (Some(old), None) => end(old, by_gc),
+            (old, Some(new)) => changes(old.as_ref(), new),
+            (None, None) => Vec::new(),
+        };
+        let checkouts = std::iter::once(&meta.worktree).chain(&meta.main_checkout);
+        Ok(Told {
+            lines: events.into_iter().map(line).collect::<Result<_>>()?,
+            checkouts: checkouts.cloned().collect(),
+        })
+    }
+
+    fn view(
+        store: &Store,
+        id: &str,
+        old: Option<&View>,
+        unfinished: Phase,
+    ) -> Result<Option<View>> {
+        let recorded = read_consistent(|| gc::read_meta(store, id), || store.resources(id))?;
+        Ok(recorded.map(|recorded| {
+            let going_down = recorded.meta.unfinished == Some(Unfinished::Down);
+            let (supervisor, services) = assess(
+                &recorded,
+                old,
+                going_down,
+                proc::is_running,
+                status::observe,
+            );
+            View {
+                phase: match recorded.meta.unfinished {
+                    None => Phase::Up,
+                    Some(_) => unfinished,
+                },
+                supervisor,
+                services,
+                meta: recorded.meta,
+            }
+        }))
+    }
+}
+
 fn line(event: Event<'_>) -> Result<String> {
     Ok(serde_json::to_string(&Line {
         schema: SCHEMA,
@@ -801,6 +878,7 @@ mod tests {
             unfinished,
             mark: None,
             config_hash: None,
+            plugins: BTreeMap::new(),
         }
     }
 
