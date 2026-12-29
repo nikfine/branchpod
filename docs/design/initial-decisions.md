@@ -838,6 +838,61 @@ Limits of what it can tell:
 - The last output may reach the log a moment after the exit is seen.
 - Not checked: `bp up` run elevated and `bp status` not, on Windows.
 
+## `bp events`
+
+`bp events --json` is the change stream (#26): a snapshot of all pods, then a JSON document per line for each change.
+The lines are in [commands.md](../commands.md#events).
+
+- **A command of its own, not `bp status --watch --json`.** `status` is one document about one pod, and its exit code is
+  the health of that pod. A stream has another shape, another end and another meaning of the exit code, and `gc.cleaned`
+  is about pods whose worktree nobody could pass. Each line stands for itself, so a plugin (#27) can get the same
+  document on stdin.
+- **The watcher finds out itself; nobody reports to it.** Every 250 ms it compares what is recorded (`pod.json`, the ledger) and
+  the recorded processes with its last look. So `up`, `down` and `gc` cannot be blocked, slowed down or broken by a
+  watcher; what a killed `bp` or supervisor could not have reported is seen all the same; and pods that 0.4.0 works on are
+  in the stream, too. Files are read only if their size or time changed. The price: what comes and goes between two
+  looks is not told, or only its end.
+- Rejected: a journal of events that `up`, `down` and `gc` append to. Whoever is killed does not write, so the watcher
+  would have to look at the processes anyway, and the journal would be one more file to lock, rotate and fail at.
+  Subscriptions to the supervisors: a pod without services has none, a killed one says nothing, and it serves one
+  request at a time. A daemon for all pods: one more thing to install, update and find dead. Notifications of the
+  file system: another interface on each OS, for files only.
+- **On connecting** the first line is a snapshot, and changes are told relative to that very look, so there is no gap.
+  Subscribe first, then ask `status` for details.
+- **All pods of the home, no path.** Each event names its pod, and a reader can filter. A filter can be added later,
+  but not taken away.
+- **Nobody waits for news that cannot come.** The process of the supervisor is watched as well: `supervisor.exited`, with its
+  services as they are, and `service.exited` for each once it does not run (#56). `pod.failed` was added to the
+  events planned first: `up` or `down` ended without finishing, which is seen by the free pod lock. Each running service gets
+  exactly one `service.exited` before the pod is gone.
+  A refused `up` leaves nothing to see, so whoever runs it has to watch its exit code.
+- **A deliberate end is no crash.** `down` and `gc` mark the pod `unfinished: down` before they stop anything; from then
+  on a service is `stopped`, and the end of the supervisor is not told. If a process is found gone, the files are looked at
+  once more, as `down` may just have begun. That ends with `pod.failed`: the mark stays, but nobody stops anything any more.
+- **`gc.cleaned` instead of `pod.down`**, not after it. To tell them apart `gc` adds `by: "gc"` to the entries of its
+  teardown in the ledger, which the watcher finds in the history. It is optional, and older versions ignore it, as they do
+  `run_id`. If it is missing (`gc` of 0.4.0, or one that had nothing left to destroy and so recorded nothing), it is
+  `pod.down`.
+- **Which ledger in the history is that of a pod** is told by which ones were there before it, not by time: the time in the
+  name is taken before the ledger is moved, and a look may come between that and the removal of `pod.json`.
+- **A pod is gone only if a teardown left its ledger in the history.** Records that are missing otherwise, like those that
+  cannot be read, mean that nothing is known, and `pod.down` would say that nothing is left. They are read again every 2 s,
+  as nothing about the files may tell that they are readable again.
+- **The supervisor is asked only for the exit status** of a service whose process is gone, with the limit of `bp status`.
+  A pod lock is tried only while a pod is unfinished; a free one is held for a moment, once.
+- **The reader is gone** when a write fails: exit code 0. As nothing may happen for days, a `heartbeat` is written after
+  10 s of silence, and a watcher that nobody reads does not stay. Ctrl+C has no handler: there is nothing to undo, and
+  each line is written in one piece. The working directory is the home, or on Windows the watcher would keep the directory
+  it was started in from being removed.
+- `--json` is required: there is no text form, and one can be added without changing what a call means today.
+- **A home that cannot be read**, or that was there and is not any more (a drive that is offline), ends the
+  stream with an error document in one line and exit code 1. One pod that cannot be read does not: a line on stderr, and
+  it stays what it was.
+
+Limits: a supervisor that hangs is not noticed (`bp status` tells), nor is a change of ports, files or commands. If a
+service of one that hangs ends, the news of all pods waits for its answer, and the exit status is lost. That takes up to 3 s
+for each such pod, as they are asked one after the other.
+
 ## File sync (Mutagen)
 
 Plain resources, no special-casing in the core beyond a readiness hook:
@@ -863,9 +918,9 @@ Docker Desktop's built-in synchronized file shares require a paid subscription; 
 
 - The core never calls IDEs or orchestrators and works without any of them.
 - Inbound: any tool calls `bp up <path>` / `bp down <path>` (e.g. from worktree hooks).
-- Outbound: lifecycle events (`pod.up`, `service.started`, `service.exited`, `pod.down`, `gc.cleaned`)
-  delivered as JSON on stdin to external plugins `bp-<name>` on `PATH`, with a timeout; a failing plugin
-  never breaks `up` / `down`.
+- Outbound: lifecycle events (`pod.up`, `service.started`, `service.exited`, `pod.down`, `gc.cleaned`) as a
+  stream, see [`bp events`](#bp-events), and (#27, not built yet) delivered as JSON on stdin to external plugins
+  `bp-<name>` on `PATH`, with a timeout; a failing plugin never breaks `up` / `down`.
 - The `--json` output and event schema are a versioned public API.
 - Agents are its first consumers, and IDE hooks that act for them. Their interface is the CLI with `--json`, plus an
   agent skill (#55). An MCP server would be an optional adapter under `integrations/`, built only for a real client
@@ -895,6 +950,7 @@ Docker Desktop's built-in synchronized file shares require a paid subscription; 
 The documents are in [commands.md](../commands.md#json). The rules behind them:
 
 - One document on stdout, at the end, with `schema`; an error has one, too. Progress and notices are on stderr.
+  `events` prints a document per line instead.
 - Schema 1 is frozen: removing or changing a field takes schema 2, a new field or value does not. So a field is shown
   only if a caller acts on it, as it cannot be taken back.
 - `data` of a resource is listed field by field for each kind, not the ledger record or a filtered form of it: a new
@@ -933,8 +989,8 @@ time, driven by real use:
 3. **JetBrains** on demand — a single plugin covers PhpStorm, IntelliJ IDEA, WebStorm and the rest of the
    platform, but it is the most expensive to build and maintain.
 
-What the contract must provide for them: `bp status --json`, a change stream (`bp events --json` /
-`bp status --watch --json`), and stable identifiers for pods, services and resources.
+What the contract must provide for them: `bp status --json`, a change stream
+([`bp events --json`](#bp-events)), and stable identifiers for pods, services and resources.
 
 Plugins live in this repository under `integrations/<name>` (one pull request can change the contract and
 every client), each with its own toolchain and release channel (VS Code Marketplace, JetBrains Marketplace,

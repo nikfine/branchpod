@@ -109,6 +109,9 @@ fn run(store: &Store, meta: &PodMeta, mode: Mode) -> Result<Report> {
     let mut steps = Vec::new();
     if !todo.is_empty() {
         let mut ledger = Ledger::open(&store.ledger_path(&meta.id))?;
+        if mode == Mode::Missing {
+            ledger.by_gc();
+        }
         // For `bp status` only: failing to say so is no reason not to tear down.
         let _ = store.write_meta(&meta.with(Some(Unfinished::Down)));
         // The mark is removed last, so a `bp down` that is repeated finds the same.

@@ -51,6 +51,8 @@ ready: try the URL. `status` does not probe containers or listening ports either
 
 - [`branchpod ls`](docs/commands.md#ls) shows recorded pods and named ports across projects in this branchpod home.
   Use `branchpod status ../feature` for one pod's resources, service health and recovery hint. Wait if it is busy.
+- [`branchpod events --json`](docs/commands.md#events) is for tools: it prints a line of JSON whenever a pod or service
+  of this home starts or ends, also when its supervisor was killed.
 - [`branchpod usage ../feature`](docs/commands.md#usage) checks whether **one more** pod fits the local pod count
   and memory limits. It reserves nothing. If `up` refuses a new pod (exit 6), check capacity before deleting anything.
 - After a reboot or a service failure, fix the cause and repeat `up` **without `down`**. Resuming needs no new slot.

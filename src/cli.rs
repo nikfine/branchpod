@@ -15,7 +15,9 @@ use crate::proc::{self, ProcId};
 use crate::report::{Failure, Pod, Resource, SCHEMA, Undone};
 use crate::runlog;
 pub use crate::runlog::{exit_exec, logged};
-use crate::{config, console, down, fsutil, gc, pod, services, status, supervisor, up, worktree};
+use crate::{
+    config, console, down, events, fsutil, gc, pod, services, status, supervisor, up, worktree,
+};
 
 /// Exit code of `bp down` when resources are left behind. 1 means teardown could not run at all;
 /// 2 is taken by usage errors.
@@ -61,6 +63,35 @@ pub fn ls(json: bool) -> Result<ExitCode> {
         print_out(&status::list::text(&pods))?;
     }
     Ok(ExitCode::SUCCESS)
+}
+
+/// `bp events`. Unlike other commands it prints a document per line, so an error is one line, too.
+pub fn events() -> ExitCode {
+    let watch = || -> Result<std::convert::Infallible> {
+        let store = pod::Store::open()?;
+        // On Windows the directory it was called from could not be removed while it runs. The home is
+        // there: the run log is in it.
+        let _ = std::env::set_current_dir(store.home());
+        events::watch(&store, |line| {
+            let mut out = io::stdout().lock();
+            // In one piece: whatever ends us leaves no half of a line.
+            out.write_all(format!("{line}\n").as_bytes())?;
+            out.flush()
+        })
+    };
+    let Err(error) = watch();
+    // Whoever read our output has seen enough.
+    if error
+        .downcast_ref::<io::Error>()
+        .is_some_and(|e| e.kind() == io::ErrorKind::BrokenPipe)
+    {
+        return ExitCode::SUCCESS;
+    }
+    runlog::error(crate::report::Code::of(&error));
+    notice(format_args!("{error:#}"));
+    let document = json!({ "schema": SCHEMA, "error": Failure::new(&error) });
+    let _ = print_out(&document.to_string());
+    ExitCode::FAILURE
 }
 
 /// `bp usage`.
@@ -892,7 +923,7 @@ fn record_of(resource: &ResourceState) -> Option<services::Record> {
 
 /// A line for the user on stderr. Unlike `eprintln!` it does not panic when nobody reads it any more
 /// (`2>&1 | head`).
-fn notice(text: std::fmt::Arguments) {
+pub(crate) fn notice(text: std::fmt::Arguments) {
     let _ = writeln!(io::stderr(), "branchpod: {text}");
 }
 

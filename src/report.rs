@@ -148,7 +148,7 @@ pub(crate) struct Pod<'a> {
         serialize_with = "lossy_option"
     )]
     pub(crate) main_checkout: Option<&'a Path>,
-    /// Only `status` tells it.
+    /// Only `status` and `events` tell it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) unfinished: Option<Unfinished>,
 }

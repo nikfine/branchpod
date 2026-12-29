@@ -2,13 +2,14 @@
 
 `up`, `usage`, `down`, `status`, `exec`, `logs`, `doctor` and `config` take a worktree path. Without one, the worktree around the current
 directory is meant. `status`, `down` and `logs` refuse a directory inside a worktree that has a pod, with code `1`.
-`gc` takes no path. `prune` requires an explicit directory or `--scan DIR`.
+`ls`, `events` and `gc` take no path. `prune` requires an explicit directory or `--scan DIR`.
 All commands accept `-v` and `--trace FILE` for [diagnostics](#tracing).
 
 | Command | What it does | Exit codes |
 |---|---|---|
 | `branchpod up [PATH] [--json]` | Creates what the config describes. A pod that is there already is brought up again, see [Up again](#up-again). | `0` the pod is up, `6` admission limit reached, `1` other failure or refusal |
 | `branchpod ls [--json]` | Lists [recorded pods](#ls) across all projects in this home. | `0` listed, even if empty or some states are unknown; `1` scan failed |
+| `branchpod events --json` | Prints a line of JSON for [each change](#events) of the pods of all projects in this home, until it is interrupted. Only looks. | `0` nobody reads its output any more; `1` the home cannot be watched |
 | `branchpod usage [PATH] [--json]` | Checks [headroom](#usage) for another pod. | `0` checked, even if full; `1` failed |
 | `branchpod status [PATH] [--json]` | Shows what is recorded for the pod and whether it still runs, see [Status](#status). Only looks. | `0` healthy, or there is no pod; `4` degraded; `5` busy; `1` failed, for example without a path outside a git worktree |
 | `branchpod down [PATH] [--json]` | Tears down everything recorded, in reverse order. | `0` nothing is left, or there is no pod (see below); `3` something is left: fix the cause and run it again; `1` could not run |
@@ -120,6 +121,71 @@ a failure to scan the home exits with `1`. A usage error exits with `2`.
 unknown. `ports` maps known live port names to numbers, empty while busy. Only `unknown` rows
 have `error.code`: `metadata` (missing or invalid pod metadata), `lock` (cannot inspect the lock),
 `record` (cannot read pod state or a port assignment) or `worktree` (cannot verify the root).
+
+## Events
+
+`branchpod events --json` tells what happens to the pods of all projects in the current [branchpod home](#state), for
+as long as it runs. It starts nothing, holds no pod lock and is in nobody's way: `up`, `down` and `gc` do not know about
+it. `--json` is required, as there is no other output. Unlike other commands it prints a complete document **per line**:
+
+```json
+{"schema":1,"ts_ms":1750000000000,"event":"snapshot","pods":[]}
+{"schema":1,"ts_ms":1750000004000,"event":"service.started","pod":{"id":"feature-x-1a2b3c4d","worktree":"/work/feature-x"},"service":{"name":"web","state":"running","process":{"pid":4242},"log":"/state/pods/feature-x-1a2b3c4d/logs/service-web.log"}}
+{"schema":1,"ts_ms":1750000004250,"event":"pod.up","pod":{"id":"feature-x-1a2b3c4d","worktree":"/work/feature-x"}}
+{"schema":1,"ts_ms":1750000009000,"event":"service.exited","pod":{"id":"feature-x-1a2b3c4d","worktree":"/work/feature-x"},"service":{"name":"web","state":"exited","process":{"pid":4242},"log":"/state/pods/feature-x-1a2b3c4d/logs/service-web.log","exit":{"code":1},"exited_at_ms":1750000008900}}
+```
+
+The first line is always a `snapshot` of all pods. What follows is told relative to it, so nothing is lost in between.
+For more than it says, start `events` first and then ask `status` or `ls`.
+
+| `event` | Meaning | Besides `schema`, `ts_ms`, `event` |
+|---|---|---|
+| `snapshot` | The pods there are, only as the first line. | `pods[]`: `pod`; `state`: `up`, `busy` (`up`, `down` or `gc` has not finished) or `failed` (nor will it); `supervisor`, if one was started; `services[]` |
+| `pod.up` | `up` made the pod and finished. Not told when it is [brought up again](#up-again), or only by chance if nothing had been created for it. | `pod` |
+| `pod.failed` | `up`, `down` or `gc` ended without finishing: it failed or was killed. The pod is still there. | `pod`, with `unfinished` |
+| `pod.down` | The pod is gone, nothing is left of it. | `pod` |
+| `gc.cleaned` | The same, but `gc` did it. There is no `pod.down` then. If there was nothing left to destroy, as nothing had been created for the pod or a `down` was killed at the very end, it is `pod.down` even so. | `pod` |
+| `service.started` | `up` started a service, for the first time or again. | `pod`, `service` |
+| `service.exited` | It does not run any more; `service.state` says how it ended. | `pod`, `service` |
+| `supervisor.exited` | The supervisor was killed or crashed. Not told when `down` or `gc` ends it, but it is again after `pod.failed`. | `pod`, `supervisor`, `services[]`: those it ran, as they are now |
+| `heartbeat` | Nothing has happened for 10 seconds. | |
+
+`ts_ms` is when the line was written (milliseconds since 1970, UTC). `pod` is as in [other documents](#json).
+`supervisor` has `state` and `process.pid`. A service has `name`, `state`, `process.pid`, the path of its `log` and, if
+known, `exit` and `exited_at_ms` as in [`status`](#status).
+
+| `state` | |
+|---|---|
+| `running` | Its process runs. Not that the service is ready. |
+| `orphaned` | The service runs without its supervisor. |
+| `exited` | The service ended by itself, or something else ended it. |
+| `gone` | It does not run, and how it ended is not known: its supervisor is gone, too, or did not answer within 3 seconds, or it had begun to stop the service for a `down` that was interrupted, or `up` has replaced it already. That stays so, even if the supervisor answers `status` later. |
+| `stopped` | The service ended while `down` or `gc` was taking the pod down. After `pod.failed` nobody is any more, and it is `exited` or `gone`. |
+| `unknown` | It cannot be seen, and [access to its supervisor is denied](#access-denied). |
+
+Each service that was started, or was running in the snapshot, gets exactly one `service.exited` before the pod is
+gone. After `supervisor.exited`, it comes at once for a `gone` service, and for an `orphaned` one when that ends.
+Whoever waits for a pod that is `busy` can stop at `pod.up`, `pod.failed`, `pod.down` or `gc.cleaned`.
+
+**Whoever runs `up` must watch its exit code, too.** An `up` that is refused leaves nothing to see, so there is no event:
+the configuration is wrong, a limit is reached (`6`), a file is missing in the main checkout and the like. Nor is
+there a `pod.up` when a pod that is `up` is brought up again, or a `pod.failed` if that fails. The exit code tells in all
+these cases.
+
+`events` looks several times a second. What came and went between two looks may not be told, or only its end. If a pod
+was taken down and made anew meanwhile, both are told, unless nothing had been created for it.
+Ports that `gc` releases without a pod give no event.
+A supervisor that hangs is not noticed: ask `status`. When one of its services ends, the events of all pods come late:
+by up to 3 seconds for each pod where that happens at the same time.
+
+If the records of a pod cannot be read, or are missing although nobody took it down, a line on stderr says so. The pod
+stays what it was, the end of its processes is still told, and its records are tried again every 2 seconds. A pod whose
+records never could be read is not in the stream.
+
+It ends with code `0` when nobody reads its output any more, at the latest with the next `heartbeat`. Ctrl+C or killing
+it is just as fine. If the home itself cannot be read, or is not there any more, the last line has an
+[`error`](#errors) and no `event`, and the code is `1`. Then, or if it was killed, start it again: the new `snapshot` tells where things are.
+A reader that is too slow only delays its own `events`, which then tells less of what is over already.
 
 ## Usage
 
@@ -343,11 +409,12 @@ may have printed secrets, and nothing is masked. The supervisor gets 3 seconds t
 
 With `--json`, `up`, `ls`, `usage`, `down`, `gc`, `status`, `prune`, `doctor` and `config` print one document on stdout, at the end. Everything else is on
 stderr: errors and notices as without `--json`, and for `up`, `down` and `gc` also the text that is on stdout otherwise.
+[`events`](#events) prints a document per line instead, as things happen.
 `logs` and `exec` have no `--json`: stdout belongs to the service or program. Nor is there a document for a usage error (exit code
 `2`), or if `branchpod` is killed: then ask `status`.
 
 `schema` is `1`. It changes when a field is removed or means something else. New fields, and new values of `code`,
-`outcome`, `state` and the like, can come without that: ignore what you do not know, and take an unknown `code` for
+`outcome`, `state`, `event` and the like, can come without that: ignore what you do not know, and take an unknown `code` for
 `failed`. A pod is identified by `pod.id`, which depends only on the path of its worktree, and a resource by `kind` and
 `name` within its pod.
 
@@ -504,7 +571,7 @@ not pass secrets in them.
 When `down` removes a pod, it keeps the ledger, the record of what was created and removed, as
 `history/<pod id>-<time>.jsonl`, where `<time>` is in milliseconds since 1970. `up` at the same path starts a new one.
 Each line has its time in `ts_ms`: from the `intent` of a resource to its `created` (or `failed`) is how long it took.
-No command reads the history, and nothing cleans it up: delete what you do not need. A ledger may hold arguments of
+Only `events` looks into the history, to tell `gc` from `down`, and nothing cleans it up: delete what you do not need. A ledger may hold arguments of
 commands and services, command output (not that of `output = "file"`), error messages with what a command printed to
 stderr, paths, and, if version 0.2 wrote it, hashes of copied files, which give short secrets away: look through it
 before you pass it on.

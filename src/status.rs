@@ -81,9 +81,9 @@ pub(crate) struct Runtime {
     pub(crate) state: State,
     /// Not known for a service that a supervisor of an older version saw exit.
     #[serde(skip_serializing_if = "Option::is_none")]
-    exit: Option<Exit>,
+    pub(crate) exit: Option<Exit>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    exited_at_ms: Option<u64>,
+    pub(crate) exited_at_ms: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     error: Option<String>,
     /// Of a service that is not running.
