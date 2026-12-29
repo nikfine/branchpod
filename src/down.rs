@@ -416,6 +416,7 @@ mod tests {
             unfinished: None,
             mark: None,
             config_hash: None,
+            plugins: Default::default(),
         };
         store.write_meta(&meta).unwrap();
         Setup {
@@ -837,7 +838,7 @@ mod tests {
 
         let reopened = Store::at(s.tmp.join("home"));
         let Some(crate::gc::Outcome::Done(_, report)) =
-            crate::gc::collect(&reopened, &s.meta.id, |_| {}).unwrap()
+            crate::gc::collect(&reopened, &s.meta.id, &mut Default::default(), |_| {}).unwrap()
         else {
             panic!("expected gc")
         };

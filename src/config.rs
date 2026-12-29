@@ -10,7 +10,7 @@
 //! Without a project file the local file alone is the configuration (a project whose team does not
 //! commit one), and it must then set `version` itself. With neither file there is no configuration.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Component, Path};
 
@@ -21,6 +21,10 @@ use sha2::{Digest, Sha256};
 pub(crate) const PROJECT_FILE: &str = "branchpod.toml";
 pub(crate) const LOCAL_FILE: &str = "branchpod.local.toml";
 pub(crate) const SCHEMA_VERSION: u32 = 1;
+
+/// Whose business is the user, not the project: only the local file may have them. They are no part of
+/// the pod either, so changing them does not make the config another one.
+const PERSONAL: [&str; 3] = ["max_pods", "min_free_memory", "plugin"];
 
 message_error!(
     /// There is none at all: the project does not use `bp`.
@@ -60,6 +64,10 @@ pub(crate) struct Config {
     /// Long-running processes under the supervisor.
     #[serde(default)]
     pub(crate) service: Vec<ServiceSpec>,
+
+    /// Programs `bp-<name>` on `PATH` that are told what happens to the pod.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub(crate) plugin: BTreeMap<String, PluginSpec>,
 
     /// Of the TOML it was read from, both files together. Not of the fields above: one that a later
     /// version adds, with a default, must not make every config another one.
@@ -212,7 +220,30 @@ pub(crate) struct ReadinessSpec {
     pub(crate) timeout_seconds: u64,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct PluginSpec {
+    #[serde(default = "plugin_timeout")]
+    pub(crate) timeout_seconds: u64,
+}
+
+/// Enough for a request over the network, and short enough for a hook that waits for `bp`.
+fn plugin_timeout() -> u64 {
+    5
+}
+
+/// `bp` waits for plugins, so no config may make it wait for long.
+const MAX_PLUGIN_TIMEOUT: u64 = 60;
+
 impl Config {
+    /// The names of the plugins with their time limits in seconds.
+    pub(crate) fn plugins(&self) -> BTreeMap<String, u64> {
+        let plugins = self.plugin.iter();
+        plugins
+            .map(|(name, spec)| (name.clone(), spec.timeout_seconds))
+            .collect()
+    }
+
     /// Loads the project file from `worktree` and layers the local file from `main_checkout` on top.
     /// Without a project file the local file alone is the configuration.
     pub(crate) fn load(worktree: &Path, main_checkout: Option<&Path>) -> Result<Config> {
@@ -227,7 +258,7 @@ impl Config {
         let project_path = worktree.join(PROJECT_FILE);
         let local_path = main_checkout.map(|main| main.join(LOCAL_FILE));
         let project = read_table(&project_path)?;
-        for key in ["max_pods", "min_free_memory"] {
+        for key in PERSONAL {
             if project
                 .as_ref()
                 .is_some_and(|table| table.contains_key(key))
@@ -310,16 +341,14 @@ impl Config {
     }
 
     fn from_table(mut table: toml::Table) -> Result<Config> {
-        // Admission policy is not part of the pod that resume must recognize.
-        let max_pods = table.remove("max_pods");
-        let min_free_memory = table.remove("min_free_memory");
+        // Not part of the pod that resume must recognize.
+        let personal = PERSONAL.map(|key| (key, table.remove(key)));
         // Comments, spelling and the order of keys are gone by now.
         let digest = Sha256::digest(serde_json::to_vec(&table)?);
-        if let Some(value) = max_pods {
-            table.insert("max_pods".into(), value);
-        }
-        if let Some(value) = min_free_memory {
-            table.insert("min_free_memory".into(), value);
+        for (key, value) in personal {
+            if let Some(value) = value {
+                table.insert(key.into(), value);
+            }
         }
         let mut config: Config = table.try_into()?;
         config.validate()?;
@@ -345,6 +374,13 @@ impl Config {
             let [first, last] = port.range;
             if first == 0 || first > last {
                 bail!("port.{name}: range must be [first, last] with 0 < first <= last");
+            }
+        }
+
+        for (name, plugin) in &self.plugin {
+            check_name("plugin", name)?;
+            if !(1..=MAX_PLUGIN_TIMEOUT).contains(&plugin.timeout_seconds) {
+                bail!("plugin.{name}: timeout_seconds must be from 1 to {MAX_PLUGIN_TIMEOUT}");
             }
         }
 
@@ -735,6 +771,38 @@ mod tests {
         assert_eq!(config.file.len(), 1);
         assert_eq!(config.file[0].mode, FileMode::Copy);
         assert_eq!(config.service.len(), 1);
+    }
+
+    #[test]
+    fn only_the_user_enables_plugins_and_they_are_no_part_of_the_pod() {
+        let (_dir, worktree, main) = checkouts();
+        fs::write(worktree.join(PROJECT_FILE), EXAMPLE).unwrap();
+        let without = load(&worktree, Some(&main)).unwrap();
+        assert!(!toml::to_string(&without).unwrap().contains("plugin"));
+
+        let local = "[plugin.notify]\n[plugin.chat]\ntimeout_seconds = 60\n";
+        fs::write(main.join(LOCAL_FILE), local).unwrap();
+        let config = load(&worktree, Some(&main)).unwrap();
+        let plugins = [("chat".to_owned(), 60), ("notify".to_owned(), 5)];
+        assert_eq!(config.plugins(), BTreeMap::from(plugins));
+        assert_eq!(config.hash, without.hash);
+
+        fs::write(worktree.join(PROJECT_FILE), format!("{EXAMPLE}{local}")).unwrap();
+        let err = format!("{:#}", load(&worktree, Some(&main)).unwrap_err());
+        assert!(err.contains("plugin belongs only in"), "{err}");
+
+        for bad in [
+            "[plugin.Notify]",
+            "[plugin.'a/b']",
+            "[plugin.a]\ntimeout_seconds = 0",
+            "[plugin.a]\ntimeout_seconds = 61",
+            "[plugin.a]\nrun = ['x']",
+        ] {
+            assert!(
+                Config::parse(&format!("version = 1\n{bad}\n")).is_err(),
+                "{bad}"
+            );
+        }
     }
 
     #[test]

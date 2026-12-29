@@ -51,7 +51,7 @@ impl Plan {
         // Keep the leader's pid reserved until the group has been signalled, even if the
         // caller ignored SIGCHLD. Start draining before spawn so thread failure is harmless.
         proc::collect_exits()?;
-        let (writer, rx) = crate::diagnostics::stderr_pipe()?;
+        let (writer, tail) = crate::diagnostics::stderr_pipe()?;
         let program = commands::resolve_program(&self.argv[0], cwd, &Default::default());
         let mut cmd = Command::new(program);
         cmd.args(&self.argv[1..])
@@ -70,9 +70,7 @@ impl Plan {
         // hold stderr open after the leader exits; never wait indefinitely for EOF or reap.
         let until = Instant::now() + CLEANUP;
         let cleanup = finish(&mut tree, until);
-        let stderr = rx
-            .recv_timeout(until.saturating_duration_since(Instant::now()))
-            .unwrap_or_default();
+        let stderr = tail.wait(until.saturating_duration_since(Instant::now()));
         span.record("stderr", String::from_utf8_lossy(&stderr).as_ref());
         if let Ok(status) = &cleanup {
             span.record("status", tracing::field::display(status));
@@ -108,12 +106,17 @@ impl Plan {
 
 fn finish(tree: &mut proc::Tree, until: Instant) -> io::Result<std::process::ExitStatus> {
     tree.terminate()?;
+    reap(tree, until)
+}
+
+/// The status of a leader that has exited or was terminated.
+pub(crate) fn reap(tree: &mut proc::Tree, until: Instant) -> io::Result<std::process::ExitStatus> {
     loop {
         if let Some(status) = tree.child().try_wait()? {
             return Ok(status);
         }
         if Instant::now() >= until {
-            return Err(io::Error::new(io::ErrorKind::TimedOut, "hook did not exit"));
+            return Err(io::Error::new(io::ErrorKind::TimedOut, "it did not exit"));
         }
         thread::sleep(POLL);
     }

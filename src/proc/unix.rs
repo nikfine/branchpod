@@ -89,12 +89,17 @@ impl Tree {
         match signal_group(group, libc::SIGKILL) {
             Ok(_) => Ok(()),
             // XNU's killpg1 skips zombies: a group containing only the unreaped
-            // leader exists, but has no eligible target, so killpg returns EPERM.
+            // leader exists, but has no eligible target, so killpg returns EPERM. It may
+            // still contain others: see Tree::gone_by.
             Err(e) if e.raw_os_error() == Some(libc::EPERM) && reaped_and_gone(self.child())? => {
                 Ok(())
             }
             Err(e) => Err(e),
         }
+    }
+
+    pub(crate) fn is_gone(&mut self) -> io::Result<bool> {
+        reaped_and_gone(&mut self.child)
     }
 
     pub(crate) fn leader_exit(&self) -> io::Result<LeaderExit> {
@@ -493,6 +498,30 @@ mod tests {
         drop(member.stdin.take());
         member.wait().unwrap();
         assert!(reaped_and_gone(&mut leader).unwrap());
+    }
+
+    #[test]
+    fn a_group_is_gone_once_its_last_zombie_is_reaped() {
+        let mut leader = Command::new("true").process_group(0).spawn().unwrap();
+        let mut member = Command::new("cat")
+            .stdin(Stdio::piped())
+            .process_group(leader.id() as libc::pid_t)
+            .spawn()
+            .unwrap();
+        drop(member.stdin.take());
+        leader.wait().unwrap();
+        let mut tree = crate::proc::Tree(Tree {
+            child: leader,
+            #[cfg(target_os = "linux")]
+            scope: None,
+        });
+        assert!(!tree.gone_by(Instant::now() + Duration::from_millis(200)));
+        let reaper = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(200));
+            member.wait().unwrap();
+        });
+        assert!(tree.gone_by(Instant::now() + Duration::from_secs(10)));
+        reaper.join().unwrap();
     }
 
     #[test]

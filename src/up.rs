@@ -30,6 +30,7 @@ use serde_json::Value;
 use crate::config::{Config, FileMode};
 use crate::ledger::{Event, Kind, Ledger, ResourceState, Status};
 use crate::mark::Mark;
+use crate::plugins::Outbox;
 use crate::pod::{self, META_VERSION, PodMeta, Store};
 use crate::podlock::Holder;
 use crate::ports::{self, Registry};
@@ -127,12 +128,14 @@ impl Journal {
 
 /// Provisions the pod of `wt` from `config`, or starts again what does not run of it. `on_wait` is
 /// called if another `bp` holds the pod lock, before waiting for it; `on_item` for what the pod has and
-/// what this run did, in creation order, each as soon as it is done.
+/// what this run did, in creation order, each as soon as it is done. What plugins are to be told goes to
+/// `outbox`.
 pub(crate) fn up(
     store: &Store,
     wt: &Worktree,
     config: &Config,
     launcher: &Launcher,
+    outbox: &mut Outbox,
     on_wait: impl FnOnce(Option<&Holder>),
     on_item: impl FnMut(&Item),
 ) -> Result<Report> {
@@ -158,7 +161,9 @@ pub(crate) fn up(
     let id = pod::pod_id(&wt.root);
     let _lock = store.lock_pod(&id, "up", on_wait)?;
 
-    let result = up_locked(store, wt, config, launcher, on_item, id.clone());
+    let result = outbox.observe(store, &id, &config.plugins(), false, || {
+        up_locked(store, wt, config, launcher, on_item, id.clone())
+    });
     crate::runlog::outcome(&id, result.is_err());
     result
 }
@@ -204,6 +209,7 @@ fn up_locked(
         unfinished: None,
         mark: Some(mark.clone()),
         config_hash: Some(config.hash.clone()),
+        plugins: config.plugins(),
     };
     store.write_meta(&meta.with(Some(pod::Unfinished::Up)))?;
     mark.write()?;
@@ -710,6 +716,7 @@ pub(crate) mod tests {
             &worktree(r),
             &config,
             &launcher(),
+            &mut Outbox::default(),
             |_| (),
             |item| items.push(item.clone()),
         );
@@ -944,6 +951,7 @@ pub(crate) mod tests {
                 &wt,
                 &config,
                 &launcher,
+                &mut Outbox::default(),
                 |_| panic!(),
                 |_| panic!()
             )

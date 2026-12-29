@@ -5,13 +5,20 @@ use anyhow::{Context, Result, ensure};
 
 use super::{PodMeta, ServiceError, ServiceSweep, Store, check_ledger, metadata, read_meta};
 use crate::ledger::{Event, Kind, Ledger, ResourceState, Status};
+use crate::plugins::Outbox;
 use crate::{down, proc, services, supervisor, worktree};
 
-pub(super) fn collect(store: &Store, meta: &PodMeta) -> Result<ServiceSweep> {
+pub(super) fn collect(store: &Store, meta: &PodMeta, outbox: &mut Outbox) -> Result<ServiceSweep> {
     let id = &meta.id;
     let Some(_lock) = store.try_lock_pod(id, "gc")? else {
         return Ok(ServiceSweep::Busy);
     };
+    outbox.observe(store, id, &meta.plugins, true, || sweep(store, meta))
+}
+
+/// The caller holds the pod lock.
+fn sweep(store: &Store, meta: &PodMeta) -> Result<ServiceSweep> {
+    let id = &meta.id;
     let mut results = Vec::new();
     if read_meta(store, id)?.as_ref() != Some(meta)
         || !metadata(&meta.worktree)?.is_some_and(|root| root.is_dir())

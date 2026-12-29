@@ -737,6 +737,8 @@ fn start_service(
     cmd.args(args)
         .current_dir(&start.cwd)
         .env_remove(crate::diagnostics::SUPERVISOR_LEVEL)
+        // A plugin may have run the `bp up` that started us. What a service runs later is not its work.
+        .env_remove(crate::plugins::CHAIN)
         .envs(&start.env)
         .stdin(Stdio::null())
         .stdout(output.try_clone()?)
