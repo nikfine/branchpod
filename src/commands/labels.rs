@@ -304,7 +304,7 @@ fn checkpoint(
     save(serde_json::to_value(record)?)
 }
 
-type Errors = Option<std::sync::mpsc::Receiver<Vec<u8>>>;
+type Errors = Option<crate::diagnostics::StderrTail>;
 
 fn command(argv: &[String], cwd: &Path) -> (Command, Errors) {
     let mut cmd = Command::new(resolve_program(&argv[0], cwd, &BTreeMap::new()));
@@ -312,19 +312,20 @@ fn command(argv: &[String], cwd: &Path) -> (Command, Errors) {
         .current_dir(cwd)
         .stdin(Stdio::null())
         .stderr(Stdio::null());
-    let errors = crate::diagnostics::stderr_pipe().ok().map(|(writer, rx)| {
-        cmd.stderr(writer);
-        rx
-    });
+    let errors = crate::diagnostics::stderr_pipe()
+        .ok()
+        .map(|(writer, tail)| {
+            cmd.stderr(writer);
+            tail
+        });
     (cmd, errors)
 }
 
 // A pipe inherited by a descendant is not part of the query protocol. Never let it
 // extend the query deadline or turn a successful destroy into a failure.
 fn record_errors(span: &tracing::Span, errors: Errors, remaining: Duration) {
-    if let Some(rx) = errors
-        && let Ok(bytes) = rx.recv_timeout(remaining.min(Duration::from_millis(50)))
-    {
+    if let Some(tail) = errors {
+        let bytes = tail.wait(remaining.min(Duration::from_millis(50)));
         span.record("stderr", String::from_utf8_lossy(&bytes).as_ref());
     }
 }

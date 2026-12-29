@@ -105,7 +105,7 @@ pub(crate) fn on_path(name: &str, path: &OsStr, inside: &[PathBuf]) -> Result<Pa
             // It may be a link.
             let real = worktree::canonical(&dir).unwrap_or_else(|_| dir.clone());
             let why = if inside.iter().any(|root| real.starts_with(root)) {
-                "belongs to the worktree or the main checkout, where plugins are not looked for"
+                "belongs to a worktree or main checkout that this command is about or runs in"
             } else if !is_executable(&file) {
                 "is not executable"
             } else {
@@ -122,9 +122,11 @@ pub(crate) fn on_path(name: &str, path: &OsStr, inside: &[PathBuf]) -> Result<Pa
 
 #[cfg(unix)]
 fn is_executable(file: &std::path::Path) -> bool {
-    use std::os::unix::fs::PermissionsExt;
-    file.metadata()
-        .is_ok_and(|meta| meta.permissions().mode() & 0o111 != 0)
+    use std::os::unix::ffi::OsStrExt;
+    // Asks for this user, as the shell does: the permission may be for others only.
+    std::ffi::CString::new(file.as_os_str().as_bytes())
+        // SAFETY: plain system call with a string that ends with NUL.
+        .is_ok_and(|file| unsafe { libc::access(file.as_ptr(), libc::X_OK) } == 0)
 }
 
 /// Its extension tells.
@@ -258,6 +260,15 @@ mod tests {
         {
             let error = find(&[unusable], &[]).unwrap_err().to_string();
             assert!(error.contains("is not executable"), "{error}");
+
+            // Ours, but executable for others only. Root may run it all the same.
+            use std::os::unix::fs::PermissionsExt;
+            let not_for_us = unusable.join("bp-x");
+            fs::set_permissions(&not_for_us, fs::Permissions::from_mode(0o611)).unwrap();
+            // SAFETY: plain system call.
+            if unsafe { libc::geteuid() } != 0 {
+                assert_eq!(find(&[unusable, second], &[]).unwrap(), two);
+            }
         }
 
         let root = worktree::canonical(first).unwrap();
@@ -267,7 +278,7 @@ mod tests {
         let inside = [root];
         assert_eq!(find(&[&bin, first, second], &inside).unwrap(), two);
         let error = find(&[&bin], &inside).unwrap_err().to_string();
-        assert!(error.contains("belongs to the worktree"), "{error}");
+        assert!(error.contains("belongs to a worktree"), "{error}");
         #[cfg(unix)]
         {
             let link = d.tmp.path().join("link");

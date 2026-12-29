@@ -51,12 +51,16 @@ echo '{"schema":1,"ts_ms":1750000004250,"event":"pod.up","pod":{"id":"x-1a2b3c4d
 
 | Command | Events |
 |---|---|
-| `up` | `service.started` for each service, then `pod.up`; for a pod that was up, only the services it had to start again. `pod.failed` if it stopped midway. A service that ended meanwhile gives `service.exited`. |
+| `up` | `service.started` for each service, then `pod.up`; for a pod that was up, only the services it had to start again. `pod.failed` if it could not finish a new pod. A service that ended meanwhile gives `service.exited`. |
 | `down` | `service.exited` for each service that ran, then `pod.down`; or `pod.failed` if something is left. |
-| `gc` | The same for every pod that it cleaned, with `gc.cleaned` instead of `pod.down`. On Linux and macOS also `service.exited` for an orphaned service that it stopped. |
+| `gc` | The same for every pod that it cleaned, with `gc.cleaned` instead of `pod.down`. On Linux and macOS also `service.exited` for an orphaned service that it stopped, unless the main process of that had ended before. |
 
 Nothing is told, and nothing run, if there is nothing new: `up` for a pod that is up, an `up` that is refused, `down` without a
 pod. There is no `snapshot` and no `heartbeat`.
+
+**`up` that fails on a pod that is there is not told**, except for services that it had started by then: the pod is still
+[`up`](commands.md#events) as far as the records go, so there is no `pod.failed`. Nor is an `up` that is refused. Whoever runs
+`up` must watch its exit code.
 
 **What happens in between is not told:** a service that crashes, a supervisor that is killed (`supervisor.exited`), an `up`
 or `down` that is killed itself. For that, something has to run all the time:
@@ -76,7 +80,8 @@ have changed again by the time you read about it: ask `branchpod status --json`.
 - **Once per command**, for all its events, and for `gc` for all pods. No arguments.
 - **After the command is done.** Its result is printed and the pod is not locked: the plugin may run `branchpod status` or even
   `branchpod down` for it. It is not told what it does itself in this way; other plugins are. On Windows it
-  cannot run `up` for a pod with services.
+  cannot run `up` for a pod with services. **The time limit counts for that, too**, and `down` gives a service 10 seconds
+  to stop: with the default limit it may be cut off in the middle. Raise the limit, and if it was, run `down` again.
 - **Working directory:** the [state directory](commands.md#state). Do not leave files there.
 - **Environment:** that of the command, with `BRANCHPOD_HOME` set to the state directory, and without `GIT_DIR` and its like,
   which a git hook sets. `BRANCHPOD_PLUGIN` has the names of the plugins that the command runs under: leave it as it is.
@@ -84,9 +89,12 @@ have changed again by the time you read about it: ask `branchpod status --json`.
   8 KiB, and its last lines are shown if the plugin fails. No secrets there.
 - **Exit code:** `0` if all is well. You may exit without reading stdin.
 - **Time limit:** 5 seconds unless the configuration says otherwise. `up`, `down` and `gc` wait for all plugins, which run at the
-  same time: for as long as the slowest, at most the longest limit and 2 seconds.
-- **No background work.** When the plugin exits or its time is up, the processes that it started are killed: on Windows all
-  of them, on macOS and Linux its process group.
+  same time: for as long as the slowest, at most the longest limit and 2 seconds. Not counted, and without a limit, are
+  the lookup on `PATH`, which a network drive can hold up, and the start of the processes. And if a service that `up`
+  has started is over already, its supervisor is asked how it ended, for up to 3 seconds if that hangs.
+- **No background work.** When the plugin exits, its time is up or the command is interrupted (Ctrl+C, `SIGTERM`, `SIGHUP`),
+  the processes that it started are killed: on Windows all of them, on macOS and Linux its process group.
+  [What survives](limitations.md#plugins).
 
 ## When it fails
 
@@ -102,8 +110,16 @@ If an IDE hides that, look into the [run log](commands.md#run-log) of the comman
 
 ## Where it is looked for
 
-In the directories of `PATH`, in their order: the first file `bp-<name>` that is executable. On Windows that is a file with an
+In the directories of `PATH`, in their order: the first file `bp-<name>` that you may execute. On Windows that is a file with an
 extension that `PATHEXT` has: `.com`, `.exe`, `.bat` or `.cmd`. Others, such as `.ps1` or `.py`, need a `.cmd` next to them.
 
-Skipped are entries that are not absolute (`.`, or an empty one), which mean the current directory, and directories inside the
-worktree or its main checkout, such as the `node_modules/.bin` that `npm run` adds: a branch must not replace your plugin.
+Skipped are entries that are not absolute (`.`, or an empty one), which mean the current directory, and directories inside
+
+- the worktree that the command is about, or its main checkout,
+- the Git worktree around the current directory, or its main checkout,
+
+such as the `node_modules/.bin` that `npm run` adds: a branch must not replace your plugin. If you keep your plugins in a
+repository, or your home directory is one, a command that you run in there does not find them and warns. Run it from
+elsewhere or, for `up` and `down`, from the worktree of the pod.
+
+Only the directory counts: a link in another one to a file in a worktree is your choice, and is followed.

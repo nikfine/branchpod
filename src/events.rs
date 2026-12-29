@@ -770,7 +770,9 @@ impl Held {
     /// Before the command does anything. If somebody else has left the pod unfinished, it goes on with it.
     pub(crate) fn look(store: &Store, id: &str) -> Result<Held> {
         let stamp = Stamp::of(store, id);
-        let view = Held::view(store, id, None, Phase::Busy)?;
+        // How a service ended that does not run any more is not told, so nobody is asked: a supervisor
+        // that hangs would hold up each command, and `gc` once for every pod.
+        let view = Held::view(store, id, None, Phase::Busy, |_| status::Supervisor::Gone)?;
         Ok(Held { stamp, view })
     }
 
@@ -780,7 +782,13 @@ impl Held {
         if Stamp::of(store, id) == self.stamp {
             return Ok(Told::default());
         }
-        let new = Held::view(store, id, self.view.as_ref(), Phase::Failed)?;
+        let new = Held::view(
+            store,
+            id,
+            self.view.as_ref(),
+            Phase::Failed,
+            status::observe,
+        )?;
         let Some(meta) = new.as_ref().or(self.view.as_ref()).map(|view| &view.meta) else {
             return Ok(Told::default());
         };
@@ -801,17 +809,12 @@ impl Held {
         id: &str,
         old: Option<&View>,
         unfinished: Phase,
+        ask: impl Fn(Option<&supervisor::Record>) -> status::Supervisor,
     ) -> Result<Option<View>> {
         let recorded = read_consistent(|| gc::read_meta(store, id), || store.resources(id))?;
         Ok(recorded.map(|recorded| {
             let going_down = recorded.meta.unfinished == Some(Unfinished::Down);
-            let (supervisor, services) = assess(
-                &recorded,
-                old,
-                going_down,
-                proc::is_running,
-                status::observe,
-            );
+            let (supervisor, services) = assess(&recorded, old, going_down, proc::is_running, ask);
             View {
                 phase: match recorded.meta.unfinished {
                     None => Phase::Up,

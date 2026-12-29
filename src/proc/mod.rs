@@ -93,6 +93,18 @@ impl Tree {
         self.0.terminate()
     }
 
+    /// Whether all of the tree is gone by `until`, though [`Tree::terminate`] failed. Reaps the leader.
+    /// On macOS a group is not to be signalled if nothing but zombies is left in it, and those of
+    /// the leader's children stay until the system reaps them.
+    pub(crate) fn gone_by(&mut self, until: Instant) -> bool {
+        loop {
+            match self.0.is_gone() {
+                Ok(false) if Instant::now() < until => thread::sleep(POLL),
+                gone => return gone.unwrap_or(false),
+            }
+        }
+    }
+
     /// For another thread to wait for the leader to exit, while this tree is used as before.
     pub(crate) fn leader_exit(&self) -> io::Result<LeaderExit> {
         self.0.leader_exit().map(LeaderExit)

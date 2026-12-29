@@ -96,6 +96,11 @@ impl Tree {
         self.job.terminate()
     }
 
+    /// Not looked for: a job that cannot be terminated has a reason.
+    pub(crate) fn is_gone(&mut self) -> io::Result<bool> {
+        Err(io::ErrorKind::Unsupported.into())
+    }
+
     pub(crate) fn leader_exit(&self) -> io::Result<LeaderExit> {
         self.child.as_handle().try_clone_to_owned().map(LeaderExit)
     }

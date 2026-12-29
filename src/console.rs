@@ -34,6 +34,94 @@ pub(crate) fn keep_waiting_on_interrupt() -> io::Result<()> {
     Ok(())
 }
 
+/// While it lives, Ctrl+C and a polite request to end (`SIGINT`, `SIGTERM`, `SIGHUP`) are only noted, so
+/// that we can end what we have started. Released, the first of them does what it would have done.
+/// Nothing on Windows: Job Objects end what we have started, however we end.
+pub(crate) struct HeldSignals {
+    /// What each did before, for those that are held.
+    #[cfg(unix)]
+    before: Vec<(libc::c_int, libc::sigaction)>,
+}
+
+#[cfg(unix)]
+mod held {
+    use std::sync::atomic::{AtomicI32, Ordering};
+
+    pub(super) static CAUGHT: AtomicI32 = AtomicI32::new(0);
+
+    /// Only what is allowed in a signal handler.
+    pub(super) extern "C" fn note(signal: libc::c_int) {
+        let _ = CAUGHT.compare_exchange(0, signal, Ordering::Relaxed, Ordering::Relaxed);
+    }
+}
+
+#[cfg(unix)]
+impl HeldSignals {
+    pub(crate) fn hold() -> HeldSignals {
+        let note = held::note as *const () as libc::sighandler_t;
+        let mut before = Vec::new();
+        for signal in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP] {
+            // SAFETY: plain data for which zeroes are valid, and system calls that get pointers to it.
+            // The handler only sets an atomic. On exec it reverts to the default.
+            unsafe {
+                let mut old: libc::sigaction = std::mem::zeroed();
+                if libc::sigaction(signal, std::ptr::null(), &mut old) != 0
+                    // Ignored, by `nohup` for example: that stays so.
+                    || old.sa_sigaction == libc::SIG_IGN
+                    // Held by somebody else in this process, a test.
+                    || old.sa_sigaction == note
+                {
+                    continue;
+                }
+                let mut new: libc::sigaction = std::mem::zeroed();
+                new.sa_sigaction = note;
+                new.sa_flags = libc::SA_RESTART;
+                libc::sigemptyset(&mut new.sa_mask);
+                if libc::sigaction(signal, &new, std::ptr::null_mut()) == 0 {
+                    before.push((signal, old));
+                }
+            }
+        }
+        HeldSignals { before }
+    }
+
+    /// Does not return if one was caught, unless somebody handles it.
+    pub(crate) fn release(self) {}
+
+    /// Whether we are to end.
+    pub(crate) fn caught(&self) -> bool {
+        held::CAUGHT.load(std::sync::atomic::Ordering::Relaxed) != 0
+    }
+}
+
+#[cfg(unix)]
+impl Drop for HeldSignals {
+    fn drop(&mut self) {
+        for (signal, old) in &self.before {
+            // SAFETY: puts back what the system gave us.
+            unsafe { libc::sigaction(*signal, old, std::ptr::null_mut()) };
+        }
+        let caught = held::CAUGHT.swap(0, std::sync::atomic::Ordering::Relaxed);
+        if caught != 0 {
+            // SAFETY: plain call. Whoever waits for us sees the signal, as if it had not been held.
+            unsafe { libc::raise(caught) };
+        }
+    }
+}
+
+#[cfg(windows)]
+impl HeldSignals {
+    pub(crate) fn hold() -> HeldSignals {
+        HeldSignals {}
+    }
+
+    pub(crate) fn release(self) {}
+
+    pub(crate) fn caught(&self) -> bool {
+        false
+    }
+}
+
 pub(crate) struct Output {
     out: Box<dyn Write>,
     /// Set for a terminal.

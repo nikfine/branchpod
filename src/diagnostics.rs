@@ -1,12 +1,14 @@
 //! One synchronous subscriber on the dispatch (or supervisor) thread. Workers keep their
 //! existing pipes and deadlines. Only the private run file gets child arguments and stderr.
 use std::cell::RefCell;
+use std::collections::VecDeque;
+use std::convert::Infallible;
 use std::fs::File;
 use std::io::{self, Read, Write};
 use std::path::Path;
 use std::process::{Command, ExitStatus, Output};
-use std::sync::mpsc;
-use std::time::Instant;
+use std::sync::{Arc, Mutex, mpsc};
+use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 use tracing::field::{Field, Visit};
@@ -243,31 +245,54 @@ pub(crate) fn git(cmd: &mut Command) -> io::Result<Output> {
 
 /// Start draining before spawn. Descendants can outlive a timed query or readiness hook;
 /// keep bounded memory and let the caller give up without joining the reader.
-pub(crate) fn stderr_pipe() -> io::Result<(io::PipeWriter, mpsc::Receiver<Vec<u8>>)> {
+pub(crate) fn stderr_pipe() -> io::Result<(io::PipeWriter, StderrTail)> {
     let (reader, writer) = io::pipe()?;
-    let (tx, rx) = mpsc::channel();
+    let (tx, ended) = mpsc::channel();
+    let bytes = Arc::default();
+    let tail = StderrTail {
+        ended,
+        bytes: Arc::clone(&bytes),
+    };
     std::thread::Builder::new().spawn(move || {
-        let _ = tx.send(tail(reader));
+        keep_tail(reader, &bytes);
+        drop(tx);
     })?;
-    Ok((writer, rx))
+    Ok((writer, tail))
 }
 
-fn tail(mut reader: io::PipeReader) -> Vec<u8> {
+/// The end of what is written to a pipe.
+pub(crate) struct StderrTail {
+    /// Nothing is sent: it is closed after the last byte.
+    ended: mpsc::Receiver<Infallible>,
+    bytes: Arc<Mutex<VecDeque<u8>>>,
+}
+
+impl StderrTail {
+    /// Waits for the end up to `limit`. A process that we do not reach may hold the pipe open: then it is
+    /// what has arrived so far.
+    pub(crate) fn wait(&self, limit: Duration) -> Vec<u8> {
+        let _ = self.ended.recv_timeout(limit);
+        let bytes = self.bytes.lock().unwrap_or_else(|e| e.into_inner());
+        bytes.iter().copied().collect()
+    }
+}
+
+fn keep_tail(mut reader: io::PipeReader, bytes: &Mutex<VecDeque<u8>>) {
     const LIMIT: usize = 8192;
     let mut buf = [0; LIMIT];
-    let mut bytes = std::collections::VecDeque::with_capacity(LIMIT);
     loop {
         match reader.read(&mut buf) {
             Ok(0) => break,
             Ok(n) => {
-                bytes.drain(..(bytes.len() + n).saturating_sub(LIMIT));
+                let mut bytes = bytes.lock().unwrap_or_else(|e| e.into_inner());
+                let len = bytes.len();
+                bytes.drain(..(len + n).saturating_sub(LIMIT));
                 bytes.extend(&buf[..n]);
             }
             Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
             Err(_) => break,
         }
     }
-    bytes.into()
 }
 
 #[cfg(test)]

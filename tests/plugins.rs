@@ -136,6 +136,45 @@ fn enable(worktree: &Path, plugins: &str) {
     fs::write(worktree.join("branchpod.local.toml"), plugins).unwrap();
 }
 
+/// The recorded process of a resource.
+#[cfg(unix)]
+fn pid(home: &Home, worktree: &Path, name: &str) -> libc::pid_t {
+    let out = home.bp(&["status", "--json", worktree.to_str().unwrap()]);
+    let status: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let resources = status["resources"].as_array().unwrap();
+    let found = resources.iter().find(|r| r["name"] == name);
+    let pid = found.unwrap()["data"]["process"]["pid"].as_i64().unwrap();
+    pid.try_into().unwrap()
+}
+
+#[cfg(unix)]
+fn signal(pid: libc::pid_t, signal: libc::c_int) {
+    assert!(pid > 1);
+    // SAFETY: plain system call for a process that the test has started.
+    assert_eq!(unsafe { libc::kill(pid, signal) }, 0);
+}
+
+/// What `command` does with a signal from its start, whatever we were started with.
+#[cfg(unix)]
+fn disposition(command: &mut Command, signal: libc::c_int, action: libc::sighandler_t) {
+    use std::os::unix::process::CommandExt;
+    // SAFETY: `signal` is async-signal-safe, as `pre_exec` requires.
+    unsafe {
+        command.pre_exec(move || {
+            libc::signal(signal, action);
+            Ok(())
+        });
+    }
+}
+
+fn until(what: &str, mut done: impl FnMut() -> bool) {
+    let deadline = Instant::now() + PATIENCE;
+    while !done() {
+        assert!(Instant::now() < deadline, "{what}");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
 /// `bp-<name>` in `dir`.
 fn script(dir: &Path, name: &str, windows: &str, unix: &str) -> PathBuf {
     let (file, text) = if cfg!(windows) {
@@ -286,8 +325,15 @@ fn a_bad_plugin_changes_nothing_but_a_warning() {
     // It writes for as long as it lives.
     home.plugin(
         "leaves",
-        "start /b cmd /d /c \"for /L %%i in (1,1,300) do @(echo x>> \"%~dp0alive\"& ping -n 2 127.0.0.1 > nul)\"",
-        "(while :; do echo x >> \"${0%/*}/alive\"; sleep 0.2; done) &",
+        "if exist \"%~dp0alive\" del \"%~dp0alive\"\r\n\
+         start /b cmd /d /c \"for /L %%i in (1,1,300) do @(echo x>> \"%~dp0alive\"& ping -n 2 127.0.0.1 > nul)\"\r\n\
+         :wait\r\n\
+         if exist \"%~dp0alive\" exit /b 0\r\n\
+         ping -n 2 127.0.0.1 > nul\r\n\
+         goto wait",
+        "rm -f \"${0%/*}/alive\"\n\
+         (while :; do echo x >> \"${0%/*}/alive\"; sleep 0.2; done) &\n\
+         while ! [ -e \"${0%/*}/alive\" ]; do sleep 0.05; done",
     );
     home.plugin("good", "", "");
     fs::write(home.bin.join("bp-unusable"), "").unwrap();
@@ -321,9 +367,10 @@ fn a_bad_plugin_changes_nothing_but_a_warning() {
     }
     assert_eq!(home.events("good"), ["pod.up", "pod.down"]);
 
-    // Nothing that a plugin has started outlives it.
-    let alive = || fs::metadata(home.bin.join("alive")).map_or(0, |meta| meta.len());
+    // Nothing that a plugin has started outlives it. It did start.
+    let alive = || fs::metadata(home.bin.join("alive")).unwrap().len();
     let before = alive();
+    assert!(before > 0);
     std::thread::sleep(Duration::from_secs(3));
     assert_eq!(alive(), before);
 
@@ -463,12 +510,230 @@ fn a_plugin_of_the_worktree_or_the_current_directory_is_not_run() {
     let stderr = up(&[Path::new(""), Path::new(".")]);
     assert!(stderr.contains("no bp-log on PATH"), "{stderr}");
     let stderr = up(&[&bin]);
-    assert!(stderr.contains("belongs to the worktree"), "{stderr}");
+    assert!(stderr.contains("belongs to a worktree"), "{stderr}");
     // One that is meant comes after it.
     home.plugin("log", "", "");
     let stderr = up(&[&bin, &home.bin]);
     assert!(!stderr.contains("plugin"), "{stderr}");
     assert_eq!(home.events("log")[0], "pod.up");
+}
+
+/// `npm run` in one worktree can bring up or clean another one, of this project or not.
+#[test]
+fn a_plugin_of_a_worktree_nearby_is_not_run() {
+    let home = Home::new();
+    home.plugin("log", "", "");
+    let main = home.worktree("main", PORT, LOG);
+    let other = home.worktree("other", PORT, LOG);
+    let git = |args: &[&str]| {
+        let identity = ["-c", "user.name=t", "-c", "user.email=t@example.invalid"];
+        let mut git = Command::new("git");
+        let git = git.arg("-C").arg(&main).args(identity).args(args);
+        assert!(git.output().unwrap().status.success());
+    };
+    git(&["commit", "-q", "--allow-empty", "-m", "init"]);
+    let linked = |name: &str| {
+        let root = home.base.join(name);
+        git(&["worktree", "add", "-q", "-b", name, root.to_str().unwrap()]);
+        fs::write(root.join("branchpod.toml"), format!("version = 1\n{PORT}")).unwrap();
+        root
+    };
+    let (a, b) = (linked("a"), linked("b"));
+    let elsewhere = home.base.join("elsewhere");
+    fs::create_dir(&elsewhere).unwrap();
+    let bin = |worktree: &Path| {
+        let bin = worktree.join("node_modules").join(".bin");
+        fs::create_dir_all(&bin).unwrap();
+        script(
+            &bin,
+            "log",
+            "echo x > \"%~dp0ran\"",
+            "echo x > \"${0%/*}/ran\"",
+        );
+        bin
+    };
+    let (main_bin, a_bin) = (bin(&main), bin(&a));
+    // `args` in `cwd`, with one of them before that of the user.
+    let run = |cwd: &Path, bin: &Path, args: &[&str]| {
+        let before = home.got("log").len();
+        let path = std::env::var_os("PATH").unwrap();
+        let dirs = [bin.to_path_buf(), home.bin.clone()].into_iter();
+        let path = std::env::join_paths(dirs.chain(std::env::split_paths(&path))).unwrap();
+        let mut command = home.command(args);
+        let out = home.output(command.env("PATH", path).current_dir(cwd));
+        assert_eq!(out.status.code(), Some(0), "{out:?}");
+        assert!(!bin.join("ran").exists(), "{args:?}");
+        let told = home.events("log")[before..].to_vec();
+        assert_eq!(told.len(), 1, "{args:?}: {told:?}");
+        told[0].clone()
+    };
+    let up = |worktree: &Path, cwd: &Path, bin: &Path| {
+        let told = run(cwd, bin, &["up", worktree.to_str().unwrap()]);
+        assert_eq!(told, "pod.up");
+    };
+    // The main checkout of the pod.
+    up(&a, &elsewhere, &main_bin);
+    // Another worktree, that we are called from, and its main checkout.
+    up(&b, &a.join("node_modules"), &a_bin);
+    up(&other, &a, &main_bin);
+    fs::rename(&b, home.base.join("moved")).unwrap();
+    fs::remove_dir_all(home.base.join("moved")).unwrap();
+    assert_eq!(run(&a, &a_bin, &["gc"]), "gc.cleaned");
+}
+
+/// A plugin may have run the `up` that starts a service. What that one does later is not its work.
+#[test]
+fn a_service_does_not_run_under_a_plugin() {
+    let home = Home::new();
+    let run = if cfg!(windows) {
+        let script = "echo [%BRANCHPOD_PLUGIN%]> chain& ping -n 300 127.0.0.1 > nul";
+        vec!["cmd", "/d", "/c", script]
+    } else {
+        let script = "echo \"[$BRANCHPOD_PLUGIN]\" > chain; exec sleep 300";
+        vec!["sh", "-c", script]
+    };
+    let config = format!("[[service]]\nname = \"web\"\nrun = {}\n", json!(run));
+    let worktree = home.worktree("wt", &config, "");
+    let mut up = home.command(&["up", worktree.to_str().unwrap()]);
+    let out = home.output(up.env("BRANCHPOD_PLUGIN", "above"));
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    let chain = || fs::read_to_string(worktree.join("chain")).unwrap_or_default();
+    until("the service has not started", || chain().ends_with('\n'));
+    assert!(!chain().contains("above"), "{}", chain());
+}
+
+/// Ctrl+C reaches us alone: a plugin has a process group of its own.
+#[cfg(unix)]
+#[test]
+fn nothing_of_a_plugin_survives_an_interrupted_command() {
+    use std::os::unix::process::ExitStatusExt;
+    let home = Home::new();
+    let worktree = home.worktree("wt", PORT, LOG);
+    let recorded = home.bin.join("pid");
+    let slow = "sleep 300 & echo $! > \"${0%/*}/new\"; mv \"${0%/*}/new\" \"${0%/*}/pid\"; wait";
+    // The last one ignores SIGHUP, as with `nohup`.
+    for (sent, ignored) in [
+        (libc::SIGINT, false),
+        (libc::SIGTERM, false),
+        (libc::SIGHUP, false),
+        (libc::SIGHUP, true),
+    ] {
+        home.plugin("log", "", slow);
+        let document = home.base.join("document");
+        let mut up = home.command(&["up", "--json", worktree.to_str().unwrap()]);
+        let action = if ignored {
+            libc::SIG_IGN
+        } else {
+            libc::SIG_DFL
+        };
+        disposition(&mut up, sent, action);
+        let mut up = up
+            .stdout(fs::File::create(&document).unwrap())
+            .spawn()
+            .unwrap();
+        until("the plugin has not started", || recorded.exists());
+        let sleeper = fs::read_to_string(&recorded).unwrap();
+        let sleeper: libc::pid_t = sleeper.trim().parse().unwrap();
+        fs::remove_file(&recorded).unwrap();
+        let bp = libc::pid_t::try_from(up.id()).unwrap();
+        signal(bp, sent);
+        let mut expected = sent;
+        if ignored {
+            std::thread::sleep(Duration::from_millis(500));
+            assert!(up.try_wait().unwrap().is_none());
+            expected = libc::SIGTERM;
+            signal(bp, expected);
+        }
+        let started = Instant::now();
+        assert_eq!(up.wait().unwrap().signal(), Some(expected));
+        assert!(started.elapsed() < Duration::from_secs(20));
+        // SAFETY: only asks whether there is such a process.
+        until("a process of the plugin is left", || {
+            (unsafe { libc::kill(sleeper, 0) }) != 0
+        });
+        // The command itself was done.
+        let document: Value = serde_json::from_slice(&fs::read(document).unwrap()).unwrap();
+        assert_eq!(document["outcome"], "created");
+        home.plugin("log", "", "");
+        home.run("down", &worktree, 0);
+    }
+}
+
+/// Whoever ignores SIGCHLD passes that on to us, and the system would reap the plugin.
+#[cfg(unix)]
+#[test]
+fn a_caller_that_ignores_its_children_does_not_make_a_plugin_fail() {
+    let home = Home::new();
+    home.plugin("log", "", "sleep 0.2");
+    let worktree = home.worktree("wt", PORT, LOG);
+    home.run("up", &worktree, 0);
+    fs::rename(&worktree, home.base.join("moved")).unwrap();
+    fs::remove_dir_all(home.base.join("moved")).unwrap();
+    let mut gc = home.command(&["gc"]);
+    disposition(&mut gc, libc::SIGCHLD, libc::SIG_IGN);
+    let out = home.output(gc.current_dir(&home.base));
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    assert!(!stderr.contains("plugin"), "{stderr}");
+    assert_eq!(home.events("log"), ["pod.up", "gc.cleaned"]);
+}
+
+/// `gc` asks no supervisor, and looking for what to tell plugins does not change that.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn a_supervisor_that_hangs_does_not_hold_up_gc() {
+    let home = Home::new();
+    home.plugin("log", "", "");
+    let worktree = home.worktree("wt", &service(), LOG);
+    home.run("up", &worktree, 0);
+    let supervisor = pid(&home, &worktree, "supervisor");
+    let web = pid(&home, &worktree, "web");
+    signal(supervisor, libc::SIGSTOP);
+    signal(web, libc::SIGKILL);
+    std::thread::sleep(Duration::from_millis(300));
+    let started = Instant::now();
+    let out = home.bp(&["gc"]);
+    let took = started.elapsed();
+    signal(supervisor, libc::SIGCONT);
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    // It would have 3 seconds to answer.
+    assert!(took < Duration::from_secs(3), "{took:?}");
+    assert_eq!(home.events("log"), ["service.started", "pod.up"]);
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn gc_tells_of_an_orphaned_service() {
+    let home = Home::new();
+    home.plugin("log", "", "");
+    // On Linux a service dies with its supervisor unless it does not want to.
+    let run = if cfg!(target_os = "linux") {
+        vec!["setpriv", "--pdeathsig", "clear", "sleep", "300"]
+    } else {
+        vec!["sleep", "300"]
+    };
+    let config = format!("[[service]]\nname = \"web\"\nrun = {}\n", json!(run));
+    let worktree = home.worktree("wt", &config, LOG);
+    home.run("up", &worktree, 0);
+    let web = pid(&home, &worktree, "web");
+    if cfg!(target_os = "linux") {
+        // `setpriv` has done its work once it is `sleep`.
+        until("the service has not started", || {
+            fs::read_to_string(format!("/proc/{web}/comm")).is_ok_and(|name| name == "sleep\n")
+        });
+    }
+    signal(pid(&home, &worktree, "supervisor"), libc::SIGKILL);
+    until("gc has found nothing", || {
+        let out = home.bp(&["gc", "--json"]);
+        assert_eq!(out.status.code(), Some(0), "{out:?}");
+        let document: Value = serde_json::from_slice(&out.stdout).unwrap();
+        document["service_gc"][0]["outcome"] == "destroyed"
+    });
+    let told = &home.got("log")[2..];
+    assert_eq!(told.len(), 1, "{told:?}");
+    assert_eq!(told[0]["event"], "service.exited");
+    assert_eq!(told[0]["service"]["name"], "web");
+    assert_eq!(told[0]["service"]["process"]["pid"], web);
 }
 
 /// Nobody was there to tell when the service ended. That takes `branchpod events`.
@@ -486,16 +751,10 @@ fn a_crash_is_not_told_but_the_new_start_is() {
     let config = format!("[[service]]\nname = \"web\"\nrun = {}\n", json!(run));
     let worktree = home.worktree("wt", &config, LOG);
     home.run("up", &worktree, 0);
-    let deadline = Instant::now() + PATIENCE;
-    while home
-        .bp(&["status", worktree.to_str().unwrap()])
-        .status
-        .code()
-        != Some(4)
-    {
-        assert!(Instant::now() < deadline, "the service still runs");
-        std::thread::sleep(Duration::from_millis(100));
-    }
+    until("the service still runs", || {
+        let status = home.bp(&["status", worktree.to_str().unwrap()]);
+        status.status.code() == Some(4)
+    });
     let before = home.got("log");
     fs::write(worktree.join("go"), "").unwrap();
     let (up, _) = home.run("up", &worktree, 0);

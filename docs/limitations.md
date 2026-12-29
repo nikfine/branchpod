@@ -69,8 +69,12 @@
 - **A [plugin](plugins.md) is not told of a crash.** `up`, `down` and `gc` tell what they did themselves. What happens in between,
   and an `up` or `down` that was killed, is told by [`branchpod events --json`](commands.md#events) only.
 - **They run for a project with a main checkout only**, as `branchpod.local.toml` is read from there.
-- **macOS and Linux: a process that left the process group of a plugin** (`setsid`) survives it. On macOS so does a plugin
-  whose `up`, `down` or `gc` is killed while it runs.
+- **An `up` that fails on a pod that is there** gives a plugin no `pod.failed`. The exit code tells.
+- **macOS and Linux: a process that left the process group of a plugin** (`setsid`) survives it. So may what
+  the plugins of a nested `branchpod` have started, one that a plugin runs and that is cut off by its time limit.
+- **macOS and Linux: if `up`, `down` or `gc` is killed with `SIGKILL`** while a plugin runs, or by another signal than
+  `SIGINT` (Ctrl+C), `SIGTERM` and `SIGHUP`, what the plugin has started goes on, without a time limit. On Linux the plugin
+  itself is killed, on macOS it goes on, too.
 - **Windows: a plugin cannot bring up a pod with services.** They would end with the plugin, so `up` refuses.
 
 ## Versions and systems

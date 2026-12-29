@@ -1009,9 +1009,14 @@ in [plugins.md](../plugins.md).
   would multiply starts, which an antivirus makes slow, and time limits: `gc` can have dozens of events.
 - **All at the same time, each with a limit**: 5 s, or up to 60 s in the config. `bp` waits for them, otherwise it could neither
   stop nor report them. The longest delay is the longest limit plus 2 s for the end of their processes, for any number of
-  them. The start of a process itself has no limit.
+  them. The lookup on `PATH` and the start of a process itself have no limit.
+  - The look before the work asks no supervisor: how something ended before is not told. So one that hangs does not hold up
+    `gc`, which would wait for each in turn. The look after `up` asks, but only about a service that is over already.
 - **The process tree** of a plugin is killed when its time is up, and also when it has exited: what it leaves running would be
   ours, and nobody would clean it up. It is the tree of the readiness hook: a Job Object on Windows, the process group elsewhere.
+  - Ctrl+C at a terminal does not reach that group. So on macOS and Linux `bp` holds `SIGINT`, `SIGTERM` and `SIGHUP`,
+    unless they are ignored, while plugins run: it kills the groups and then ends by that signal. Only then, so nothing
+    changes without plugins. Nothing helps against `SIGKILL`; a helper process that watches us was not found worth it.
 - **No arguments, stdout discarded**, stderr in the run log, its end in the warning if the plugin fails. The working directory is
   the home, never the worktree, which could then not be removed on Windows. No arguments also means that there is nothing to
   quote for `cmd.exe` when the plugin is a batch file. The document says all there is to say; an argument can be added later.
@@ -1020,7 +1025,9 @@ in [plugins.md](../plugins.md).
 - **Lookup.** The first directory of `PATH` with an executable file, on Windows with an extension in the order of `PATHEXT` as far
   as it can be started without a shell (`.com`, `.exe`, `.bat`, `.cmd`). `bp` looks itself and starts an absolute path: `std` would
   also search its own directory and the system's. Entries that are not absolute are skipped, as they mean the current directory,
-  and so are those in the worktree and its main checkout: `npm run` puts `node_modules/.bin` first.
+  and so are those in the worktree and its main checkout: `npm run` puts `node_modules/.bin` first. As it may do that in one
+  worktree to bring up or clean another, the worktree around the current directory and its main checkout count, too. The price:
+  plugins kept in a repository are not found from within it. That gives a warning, so nobody has to guess.
 - **No recursion.** `BRANCHPOD_PLUGIN` names the plugins that a `bp` runs under, and none of them is told what it does
   itself. Other plugins are. So a chain of plugins that call `bp` ends, at the latest when each has had its turn.
 
