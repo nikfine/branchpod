@@ -195,18 +195,20 @@ export function buildView(facts: Facts): View {
 
 export type StatusBar = { text: string; tone: 'neutral' | 'warning'; tooltip: string }
 
+const PRESS = 'Press to show the panel.'
+
 export function buildStatusBar({ tool, live, usage }: View): StatusBar {
-  if (tool.state === 'starting') return { text: 'pods', tone: 'neutral', tooltip: 'branchpod' }
+  if (tool.state === 'starting') return { text: 'pods', tone: 'neutral', tooltip: `branchpod. ${PRESS}` }
   if (tool.state !== 'ready') {
     const text = { missing: 'no branchpod', too_old: 'branchpod too old', schema: 'branchpod too new', failed: 'pods not known' }
-    return { text: text[tool.state], tone: 'warning', tooltip: tool.message.slice(0, 256) }
+    return { text: text[tool.state], tone: 'warning', tooltip: `${tool.message.slice(0, 256 - PRESS.length - 1)} ${PRESS}` }
   }
   const count = usage.max === null ? `${usage.pods}` : `${usage.pods}/${usage.max}`
   const note = usage.full ?? (live.state === 'on' || live.state === 'starting' ? '' : 'May be out of date.')
   return {
     text: `pods ${count}`,
     tone: usage.full === null ? 'neutral' : 'warning',
-    tooltip: `branchpod: ${usage.pods} ${usage.pods === 1 ? 'pod' : 'pods'}. ${note}`.trim()
+    tooltip: [`branchpod: ${usage.pods} ${usage.pods === 1 ? 'pod' : 'pods'}.`, note, PRESS].filter(Boolean).join(' ')
   }
 }
 

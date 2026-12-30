@@ -21,6 +21,7 @@ import {
 import { isLocal, matchPods, pathKey, type Workspace } from './paths.ts'
 import type { Operation, Pod, View } from './protocol.ts'
 import { readSettings } from './settings.ts'
+import { orcaProgram, showPanel } from './show-panel.ts'
 import {
   buildStatusBar,
   buildView,
@@ -37,6 +38,8 @@ export type Options = {
   program: Program
   /** Those that put a text on the clipboard. */
   clipboard: readonly Program[]
+  /** That of the Orca that runs this worker, if it is known. */
+  orca: Program | null
   delays?: Delays
   times?: Partial<typeof TIMES>
 }
@@ -60,6 +63,8 @@ const TIMES = {
   reasonMs: 5000,
   /** For a program that puts a port on the clipboard: a person waits for it. */
   copyMs: 2000,
+  /** For the program of Orca to show the panel. */
+  openMs: 10_000,
   /** For commands that only look. `up` and `down` take as long as they take. */
   lookMs: 30_000
 }
@@ -621,6 +626,16 @@ export function start(orca: OrcaWorkerApi, options: Options): { stop(): void } {
     return { current, leftMs }
   }
 
+  orca.commands.register('branchpod.open', async () => {
+    const looked = lookAgain()
+    try {
+      await showPanel(options.orca, AbortSignal.any([stopping.signal, AbortSignal.timeout(times.openMs)]))
+      return 'The branchpod panel is open.'
+    } catch (error) {
+      orca.log(`The panel could not be shown: ${describe(error)}`)
+      return summary(await looked)
+    }
+  })
   orca.commands.register('branchpod.refresh', async () => summary(await lookAgain()))
   orca.commands.register('branchpod.up', async () => {
     const { current, leftMs } = await readyView()
@@ -698,7 +713,7 @@ export function start(orca: OrcaWorkerApi, options: Options): { stop(): void } {
 let running: ReturnType<typeof start> | null = null
 
 export default function activate(orca: OrcaWorkerApi): void {
-  running = start(orca, { program: ['branchpod'], clipboard: systemPrograms() })
+  running = start(orca, { program: ['branchpod'], clipboard: systemPrograms(), orca: orcaProgram() })
 }
 
 export function deactivate(): void {

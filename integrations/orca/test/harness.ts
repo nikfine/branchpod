@@ -130,14 +130,14 @@ afterEach(async () => {
 
 export function launch(
   answers: Answers,
-  { focused = FEATURE as Row | null, settings = {} as Record<string, unknown>, times = {} as Partial<typeof TIMES> & Record<string, number>, program = null as Program | null, clipboard = [] as Program[] } = {}
+  { focused = FEATURE as Row | null, settings = {} as Record<string, unknown>, times = {} as Partial<typeof TIMES> & Record<string, number>, program = null as Program | null, clipboard = [] as Program[], cli = null as Program | null } = {}
 ) {
   const standIn = new StandIn(answers)
   const orca = new Orca(focused)
   Object.assign(orca.settings, settings)
   if (focused && !orca.rows.some((row) => row.path === focused.path)) orca.rows.push(focused)
-  // Never the programs of the system: the clipboard is that of the person who runs the tests.
-  const worker = start(orca.api, { program: program ?? standIn.program, clipboard, delays: DELAYS, times: { ...TIMES, ...times } })
+  // Never the programs of the system or of Orca: clipboard and window are those of the person who runs the tests.
+  const worker = start(orca.api, { program: program ?? standIn.program, clipboard, orca: cli, delays: DELAYS, times: { ...TIMES, ...times } })
   running.push({ worker, standIn })
   return { standIn, orca, worker }
 }

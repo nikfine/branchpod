@@ -3,7 +3,7 @@ import { test } from 'node:test'
 import { readList, readStatus } from '../src/contract.ts'
 import { pathKey, type Workspace } from '../src/paths.ts'
 import type { Operation, View } from '../src/protocol.ts'
-import { buildView, downResult, upResult } from '../src/view.ts'
+import { buildStatusBar, buildView, downResult, upResult } from '../src/view.ts'
 import { document, recorded, work } from './recorded.ts'
 import { views } from './views.ts'
 
@@ -59,4 +59,13 @@ test('after a failed up, down is never named without what it would delete and ru
   }
   // What a down has deleted already is not named. This one was of the same home, but its commands still run.
   assert.match(views.left.current.pod?.hint ?? '', /`down` did not finish\. Taking the pod down would run the teardown of app/)
+})
+
+test('the item of the status bar says what a press does, in as many characters as Orca takes', () => {
+  const long: View = { ...views.failed, tool: { state: 'failed', message: 'x'.repeat(1000) } }
+  for (const view of [...Object.values(views), long]) {
+    const { text, tooltip } = buildStatusBar(view)
+    assert.match(tooltip, /\S Press to show the panel\.$/)
+    assert.ok(tooltip.length <= 256 && text.length <= 64)
+  }
 })

@@ -10,7 +10,8 @@ Shows the pods of your [Orca](https://github.com/stablyai/orca) workspaces, and 
   another pod opens its workspace. A press on a port copies its number, and a button opens the log of a service in a
   new terminal tab. For a workspace without a pod the panel says why, or offers to bring one up.
 - **Status bar**: how many pods there are and how many may be (`pods 2/4`), as a warning when another one does not fit.
-- **Command palette**: bring up, take down, follow the log, look again, each for the current workspace.
+  A press shows the panel and looks again.
+- **Command palette**: show the panel; bring up, take down, follow the log, look again, each for the current workspace.
 - **Notifications**: a service ended by itself, or `up` was refused at the limit.
 
 The plugin brings nothing up or down by itself.
@@ -85,6 +86,11 @@ account, not a sandbox. Beyond that it asks for:
 
 It runs `ls`, `status`, `usage` and one `events` to look, and `up` and `down` when you ask for them. It reads their
 `--json` output only, never the files of the branchpod home, and sends nothing anywhere.
+
+Orca has no method for a plugin to show its panel. So when you press the item in the status bar or choose "Show the pods"
+in the palette, and only then, the plugin runs the `orca` program of the Orca that it runs in, by the full path that Orca
+gives it and without a shell: `orca plugin list --json` to find its own key, and `orca plugin open <key> --panel pods`. If
+that does not work within 10 seconds, it only looks again, and `orca plugin logs <key>` says why.
 
 Orca lets no plugin write to the clipboard. So when you press a port, and only then, the plugin runs a program of your
 system, by its full path and without a shell, and gives it the number of the port and nothing else:

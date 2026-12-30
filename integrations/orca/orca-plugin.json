@@ -27,11 +27,16 @@
         "id": "pods",
         "text": "pods",
         "icon": "layers",
-        "tooltip": "branchpod",
-        "command": "branchpod.refresh"
+        "tooltip": "branchpod. Press to show the panel.",
+        "command": "branchpod.open"
       }
     ],
     "commands": [
+      {
+        "id": "branchpod.open",
+        "title": "branchpod: Show the pods",
+        "when": "global"
+      },
       {
         "id": "branchpod.up",
         "title": "branchpod: Bring up the pod of this workspace",
