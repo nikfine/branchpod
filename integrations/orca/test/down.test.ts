@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import type { Fields } from '../src/contract.ts'
 import { about, busyPod, FEATURE, FEATURE_POD, launch, looked, madeAgain, PLAIN, snapshot, started, TWO, type Orca } from './harness.ts'
-import { alive, pause, recorded, until, work } from './recorded.ts'
+import { recorded, until, work } from './recorded.ts'
 
 test('down needs a confirmation that names the worktree and what is deleted', async () => {
   const { standIn, orca } = launch({ ...TWO, down: { ...recorded('down-clean'), held: true } })
@@ -207,9 +207,9 @@ test('an answer that is pressed twice runs one down', async () => {
   const { standIn, orca } = await asked({ down: { ...recorded('down-clean'), held: true } })
   await Promise.all([1, 2].map(() => orca.answer()))
   await orca.sees('the down', ({ current }) => current.pod?.operation?.state === 'running')
-  await pause(300)
   standIn.release()
-  await until('its end', () => standIn.calls().every(({ pid, args }) => args[0] === 'events' || !alive(pid)))
+  // It also waits for a `down` that was started and did not get to note its call yet.
+  await standIn.quiet()
   assert.equal(standIn.callsOf('down').length, 1)
 })
 

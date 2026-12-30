@@ -30,7 +30,17 @@ test('the programs are those of the system, by their full paths', () => {
   assert.deepEqual(systemPrograms('win32', { SystemRoot: 'D:\\Win' }), [['D:\\Win\\System32\\clip.exe']])
   assert.deepEqual(systemPrograms('win32', {}), [['C:\\Windows\\System32\\clip.exe']])
   assert.deepEqual(systemPrograms('darwin'), [['/usr/bin/pbcopy']])
-  assert.deepEqual(systemPrograms('linux').map(([program]) => program), ['/usr/bin/wl-copy', '/usr/bin/xclip'])
+  assert.deepEqual(systemPrograms('linux'), [
+    ['/usr/bin/wl-copy', '--type', 'text/plain', '{port}'],
+    ['/usr/bin/xclip', '-selection', 'clipboard']
+  ])
+})
+
+test('a program that takes the text as an argument gets the number there', async () => {
+  const file = newFile()
+  const program = node('fs.writeFileSync(process.argv[1], JSON.stringify(process.argv.slice(2)))', file, '--type', '{port}')
+  assert.equal(await copy([program]), null)
+  assert.equal(readFileSync(file, 'utf8'), '["--type","8010"]')
 })
 
 test('a program gets the number, without an end of line, and no shell or window', async (t) => {
