@@ -72,6 +72,11 @@ An [agent skill](integrations/agent-skill/README.md) teaches Claude Code, Codex 
 directory into `.claude/skills/` or `.agents/skills/` of your project. For agents without skills there is a snippet for
 `AGENTS.md`.
 
+## Orca
+
+The [Orca plugin](integrations/orca/README.md) shows the pods of your workspaces in the right sidebar, with their
+services, ports and logs, and brings them up and down.
+
 ## Cleanup
 
 - **Save edits and data first.** `branchpod down ../feature` deletes copied files and directories, including edits,

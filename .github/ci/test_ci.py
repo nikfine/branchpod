@@ -17,31 +17,44 @@ class Selection(unittest.TestCase):
 
     def test_docs(self):
         self.assertEqual(self.plan('README.md', 'AGENTS.md', 'CLAUDE.md', 'docs/a\nb.md'),
-                         dict(rust=False, docs=True, skill=False))
+                         dict(rust=False, docs=True, skill=False, orca=False))
         self.assertEqual(self.plan('integrations/agent-skill/branchpod/SKILL.md'),
-                         dict(rust=False, docs=True, skill=True))
+                         dict(rust=False, docs=True, skill=True, orca=False))
+
+    def test_orca_plugin(self):
+        self.assertEqual(self.plan('integrations/orca/src/worker.ts', 'integrations/orca/orca-plugin.json'),
+                         dict(rust=False, docs=False, skill=False, orca=True))
+        # The recorded documents are compared with those of the build, and the job may break with the workflow.
+        for path in ('integrations/orca/fixtures/documents.json', '.github/workflows/ci.yml'):
+            self.assertEqual(self.plan(path), dict(rust=True, docs=False, skill=False, orca=True))
+        self.assertEqual(self.plan('integrations/orca/README.md'),
+                         dict(rust=False, docs=True, skill=False, orca=False))
+        self.assertEqual(self.plan('integrations/orca/src/worker.ts', 'src/lib.rs', 'README.md'),
+                         dict(rust=True, docs=True, skill=False, orca=True))
 
     def test_conservative_default(self):
-        for path in ('Cargo.toml', 'tests/a.rs', '.github/workflows/ci.yml', 'docs/a.py',
-                     'unknown.md', 'README.md\nsrc/lib.rs'):
-            self.assertEqual(self.plan(path), dict(rust=True, docs=False, skill=False))
+        for path in ('Cargo.toml', 'tests/a.rs', '.github/workflows/other.yml', 'docs/a.py',
+                     'unknown.md', 'README.md\nsrc/lib.rs', 'integrations/orca-other/a.ts'):
+            self.assertEqual(self.plan(path), dict(rust=True, docs=False, skill=False, orca=False))
         self.assertTrue(self.plan()['rust'])
 
     def test_move_out_of_rust_and_large_mixed_diff(self):
         self.assertEqual(self.plan('src/lib.rs', 'docs/lib.md'),
-                         dict(rust=True, docs=True, skill=False))
+                         dict(rust=True, docs=True, skill=False, orca=False))
         docs = [f'docs/{i}.md' for i in range(3100)]
-        self.assertEqual(self.plan(*docs, 'src/lib.rs', 'integrations/agent-skill/README.md'),
+        self.assertEqual(self.plan(*docs, 'src/lib.rs', 'integrations/agent-skill/README.md',
+                                   'integrations/orca/src/worker.ts'),
                          select(None))
-        self.assertEqual(select(None), dict(rust=True, docs=True, skill=True))
+        self.assertEqual(select(None), dict(rust=True, docs=True, skill=True, orca=True))
 
 
 class Gate(unittest.TestCase):
     def setUp(self):
-        self.plan = dict(rust='true', docs='true', skill='true')
+        self.plan = dict(rust='true', docs='true', skill='true', orca='true')
         self.systems = dict(Linux='true', macOS='true', Windows='true')
         self.needs = dict(select=dict(result='success', outputs=self.plan),
                           docs=dict(result='success'), msrv=dict(result='success'),
+                          orca=dict(result='success'),
                           test=dict(result='success', outputs=self.systems))
 
     def test_draft_to_ready(self):
@@ -57,6 +70,12 @@ class Gate(unittest.TestCase):
         self.needs['test']['result'] = self.needs['msrv']['result'] = 'skipped'
         gate({'draft': False}, self.needs)
         self.assertRaises(ValueError, gate, None, self.needs)
+        self.plan['docs'] = self.plan['skill'] = 'false'
+        self.needs['docs']['result'] = 'skipped'
+        gate({'draft': False}, self.needs)
+        self.plan['orca'] = 'false'
+        self.needs['orca']['result'] = 'skipped'
+        self.assertRaises(ValueError, gate, {'draft': False}, self.needs)
         self.plan.clear()
         self.assertRaises(ValueError, gate, {'draft': True}, self.needs)
 

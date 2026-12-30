@@ -8,15 +8,19 @@ import sys
 
 ROOT_DOCS = {'README.md', 'CONTRIBUTING.md', 'AGENTS.md', 'CLAUDE.md'}
 SKILL = 'integrations/agent-skill/'
+ORCA = 'integrations/orca/'
+# A Rust test compares them with the answers of this build.
+RECORDED = ORCA + 'fixtures/'
+WORKFLOW = '.github/workflows/ci.yml'
 
 
 def is_doc(path):
-    return path in ROOT_DOCS or (path.startswith(('docs/', SKILL)) and path.endswith('.md'))
+    return path in ROOT_DOCS or (path.startswith(('docs/', SKILL, ORCA)) and path.endswith('.md'))
 
 
 def select(pr):
     if pr is None:  # workflow_dispatch
-        return dict(rust=True, docs=True, skill=True)
+        return dict(rust=True, docs=True, skill=True, orca=True)
 
     # Three dots compare the merge base to the event's head, not the merge commit.
     # With rename detection off, moves appear as a deletion and an addition.
@@ -26,22 +30,26 @@ def select(pr):
     ])
     paths = os.fsdecode(diff).removesuffix('\0').split('\0')
     skill = any(p.startswith(SKILL) for p in paths)
-    return dict(rust=not all(map(is_doc, paths)), docs=skill or any(map(is_doc, paths)), skill=skill)
+    code = [p for p in paths if not is_doc(p)]
+    return dict(rust=any(p.startswith(RECORDED) or not p.startswith(ORCA) for p in code),
+                docs=skill or len(paths) > len(code), skill=skill,
+                orca=any(p.startswith(ORCA) or p == WORKFLOW for p in code))
 
 
 def gate(pr, needs):
     plan = needs['select']['outputs']
-    for key in ('rust', 'docs', 'skill'):
+    for key in ('rust', 'docs', 'skill', 'orca'):
         if plan.get(key) not in ('true', 'false'):
             raise ValueError(f'Missing or invalid selection: {key}')
     rust = plan['rust'] == 'true'
     docs = plan['docs'] == 'true'
-    if not (rust or docs) or (plan['skill'] == 'true' and not docs):
+    orca = plan['orca'] == 'true'
+    if not (rust or docs or orca) or (plan['skill'] == 'true' and not docs):
         raise ValueError(f'Inconsistent selection: {plan}')
-    if pr is None and plan != dict(rust='true', docs='true', skill='true'):
+    if pr is None and plan != dict(rust='true', docs='true', skill='true', orca='true'):
         raise ValueError('Manual runs must check everything')
 
-    for job, required in dict(select=True, docs=docs, test=rust, msrv=rust).items():
+    for job, required in dict(select=True, docs=docs, orca=orca, test=rust, msrv=rust).items():
         result = needs[job]['result']
         expected = 'success' if required else 'skipped'
         if result != expected:
