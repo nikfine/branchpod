@@ -403,6 +403,21 @@ test('the second press of a double click does nothing on another card', async ()
   assert.deepEqual(asked, [feature, feature, { pod: other.id }])
 })
 
+test('a quick press after a refresh counts', async () => {
+  const { drawn, asked } = await open(views.other_degraded, { 'view.refresh': views.other_degraded })
+  await drawn.press({ label: 'Refresh' })
+  await drawn.press(stopOf(drawn, LONG))
+  assert.deepEqual(asked, [{ name: 'down.ask', input: { pod: other.id } }])
+})
+
+test('Orca tells the cards apart by their pods', async () => {
+  const { drawn } = await open(views.other_degraded)
+  const keys = drawn.findAll({ type: 'Card' }).map((card) => card.key ?? '')
+  const pods = [views.other_degraded.current.pod!, ...views.other_degraded.others].map((pod) => pod.id)
+  assert.equal(keys.length, pods.length)
+  for (const [i, pod] of pods.entries()) assert.ok(keys[i]?.includes(pod), `${pod}: ${keys[i]}`)
+})
+
 test('a long name is cut and cannot push the buttons away', async () => {
   const { drawn } = await open(views.other_degraded)
   assert.equal(drawn.find({ type: 'Text', text: LONG })?.props.truncate, true)

@@ -55,8 +55,9 @@ const TIMES = {
   readMs: 1000,
   /** Orca gives a command 30 seconds, from its beginning. */
   commandMs: 20_000,
-  /** For why other pods are degraded: all that is shown waits for it. */
-  reasonMs: 2000,
+  /** For why other pods are degraded: all that is shown waits for it. Longer than the 3 seconds that branchpod itself
+   *  gives a supervisor to answer before it says that one hangs. */
+  reasonMs: 5000,
   /** For a program that puts a port on the clipboard: a person waits for it. */
   copyMs: 2000,
   /** For commands that only look. `up` and `down` take as long as they take. */

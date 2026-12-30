@@ -49,13 +49,16 @@ const DOUBLE_MS = 600
 const lastPress = atom<{ place: string; at: number }>({ place: '', at: 0 })
 
 /** Does what a press asks for, and says so if it cannot be done. The first press of a double click may move the cards, so
- *  that the second one lands on another card: that one does nothing. `place` is the id of the pod, or a name of our own. */
-function attempt(place: string, action: () => Promise<unknown>): () => Promise<void> {
+ *  that the second one lands on another card: that one does nothing. `place` is the id of the pod, or a name of our own;
+ *  `null` for what stands above the cards and stays where it is. */
+function attempt(place: string | null, action: () => Promise<unknown>): () => Promise<void> {
   return async () => {
-    const last = read(lastPress)
-    const at = Date.now()
-    if (place !== last.place && Math.abs(at - last.at) < DOUBLE_MS) return
-    set(lastPress, { place, at })
+    if (place !== null) {
+      const last = read(lastPress)
+      const at = Date.now()
+      if (place !== last.place && Math.abs(at - last.at) < DOUBLE_MS) return
+      set(lastPress, { place, at })
+    }
     set(trouble, null)
     try {
       await action()
@@ -493,7 +496,7 @@ export default function Panel() {
           label="Refresh"
           size="sm"
           variant="ghost"
-          onPress={attempt('panel', () => show(plugin.request('view.refresh')))}
+          onPress={attempt(null, () => show(plugin.request('view.refresh')))}
         />
       </Row>
       {problem !== null && (
@@ -515,11 +518,17 @@ export default function Panel() {
             <OperationResult key={operation.path} operation={operation} place="panel" />
           ))}
           <Heading level={2}>This workspace</Heading>
-          <CurrentWorkspace now={now} />
+          {/* Orca drops the key of a card that has none around it or that stands in a list beside other elements. Then the
+              focus of the keyboard goes to another pod when the cards move. */}
+          <CurrentWorkspace key={now.current.pod?.id ?? 'none'} now={now} />
           {now.others.length > 0 && <Heading level={2}>Other pods</Heading>}
-          {now.others.map((pod) => (
-            <PodCard key={pod.id} pod={pod} now={now} />
-          ))}
+          {now.others.length > 0 && (
+            <Stack gap="md">
+              {now.others.map((pod) => (
+                <PodCard key={pod.id} pod={pod} now={now} />
+              ))}
+            </Stack>
+          )}
         </Stack>
       )}
     </Stack>
