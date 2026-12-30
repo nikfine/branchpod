@@ -3,6 +3,7 @@
 import { randomUUID } from 'node:crypto'
 import type { OrcaWorkerApi } from 'orca/worker'
 import { follow, run, type Answer, type Delays, type Problem, type Program, type Stream, type Variables } from './branchpod.ts'
+import { copyPort, systemPrograms } from './clipboard.ts'
 import {
   applyEvent,
   fields,
@@ -32,7 +33,13 @@ import {
   type Look
 } from './view.ts'
 
-export type Options = { program: Program; delays?: Delays; times?: Partial<typeof TIMES> }
+export type Options = {
+  program: Program
+  /** Those that put a text on the clipboard. */
+  clipboard: readonly Program[]
+  delays?: Delays
+  times?: Partial<typeof TIMES>
+}
 
 const TIMES = {
   /** Events come in bursts: look once for all of them. */
@@ -50,6 +57,8 @@ const TIMES = {
   commandMs: 20_000,
   /** For why other pods are degraded: all that is shown waits for it. */
   reasonMs: 2000,
+  /** For a program that puts a port on the clipboard: a person waits for it. */
+  copyMs: 2000,
   /** For commands that only look. `up` and `down` take as long as they take. */
   lookMs: 30_000
 }
@@ -531,6 +540,22 @@ export function start(orca: OrcaWorkerApi, options: Options): { stop(): void } {
     await orca.host.call('workspace.open', { workspaceId: workspace.id })
   }
 
+  /** One after the other, so that the port that was pressed last is the one that stays. */
+  let copying: Promise<unknown> = Promise.resolve()
+  async function copy(id: string, name: string): Promise<void> {
+    const port = allPods().find((one) => one.id === id)?.ports.find((one) => one.name === name)
+    if (!port) throw refused('This port is not there any more.')
+    const now = await configured
+    if ('problem' in now) throw refused(now.problem)
+    const { variables } = now
+    const work = copying.then(() =>
+      copyPort(port.port, options.clipboard, { variables, ms: times.copyMs, signal: stopping.signal })
+    )
+    copying = work.catch(() => {})
+    const problem = await work
+    if (problem !== null) throw refused(problem)
+  }
+
   // Requests of the panel.
 
   orca.panels.handle('view.get', () => {
@@ -569,6 +594,10 @@ export function start(orca: OrcaWorkerApi, options: Options): { stop(): void } {
   })
   orca.panels.handle('logs.open', async ({ pod, service }) => {
     await openLog(pod, service)
+    return null
+  })
+  orca.panels.handle('port.copy', async ({ pod, name }) => {
+    await copy(pod, name)
     return null
   })
 
@@ -668,7 +697,7 @@ export function start(orca: OrcaWorkerApi, options: Options): { stop(): void } {
 let running: ReturnType<typeof start> | null = null
 
 export default function activate(orca: OrcaWorkerApi): void {
-  running = start(orca, { program: ['branchpod'] })
+  running = start(orca, { program: ['branchpod'], clipboard: systemPrograms() })
 }
 
 export function deactivate(): void {

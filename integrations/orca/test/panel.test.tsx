@@ -15,10 +15,9 @@ async function open(view: View, requests: Record<string, unknown> = {}, cards = 
     asked.push({ name, input })
     return null
   }
-  const names = ['pod.up', 'down.ask', 'down.cancel', 'down.confirm', 'operation.dismiss', 'logs.open', 'workspace.open']
+  const names = ['pod.up', 'down.ask', 'down.cancel', 'down.confirm', 'operation.dismiss', 'logs.open', 'workspace.open', 'port.copy']
   const host = mockHost({
-    requests: { ...Object.fromEntries(names.map((name) => [name, note(name)])), 'view.get': view, ...requests },
-    results: { 'shell.openExternal': { opened: true } }
+    requests: { ...Object.fromEntries(names.map((name) => [name, note(name)])), 'view.get': view, ...requests }
   })
   return { drawn: await mount(panel, { host, persisted: { plugin: { cards: stored(cards, version) } } }), asked }
 }
@@ -433,11 +432,49 @@ test('up, logs and results are passed to the worker', async () => {
   assert.deepEqual(degraded.asked, [{ name: 'pod.up', input: { path: work('feature-x') } }])
 })
 
-test('a port opens in the browser, right after the press', async () => {
-  const { drawn } = await open(views.healthy)
+/** The icon and the tooltip of the button of a port. */
+function portOf(drawn: TestPanel, port: string): unknown[] {
+  const button = drawn.find({ type: 'Button', text: port })
+  return [button?.props.icon, button?.props.tooltip]
+}
+
+test('a press on a port copies it, and the button says so for a while', async () => {
+  const { drawn, asked } = await open(views.healthy)
+  const pod = views.healthy.current.pod!.id
+  assert.deepEqual(portOf(drawn, 'web 8010'), ['copy', 'Copy 8010'])
   await drawn.press({ text: 'web 8010' })
-  assert.deepEqual(drawn.host.callsOf('shell.openExternal'), [{ url: 'http://localhost:8010' }])
-  assert.deepEqual(drawn.refusals, [])
+  // By its name: the worker has the number.
+  assert.deepEqual(asked, [{ name: 'port.copy', input: { pod, name: 'web' } }])
+  assert.deepEqual(portOf(drawn, 'web 8010'), ['check', 'Copied 8010'])
+  assert.deepEqual(portOf(drawn, 'api 9010'), ['copy', 'Copy 9010'])
+
+  // The time of the first one does not end that of the second.
+  await new Promise((resolve) => setTimeout(resolve, 1200))
+  await drawn.settled()
+  await drawn.press({ text: 'api 9010' })
+  assert.deepEqual(portOf(drawn, 'web 8010'), ['copy', 'Copy 8010'])
+  await new Promise((resolve) => setTimeout(resolve, 1200))
+  await drawn.settled()
+  assert.deepEqual(portOf(drawn, 'api 9010'), ['check', 'Copied 9010'])
+  await new Promise((resolve) => setTimeout(resolve, 1200))
+  await drawn.settled()
+  assert.deepEqual(portOf(drawn, 'api 9010'), ['copy', 'Copy 9010'])
+  assert.deepEqual(drawn.errors, [])
+})
+
+test('a port that was not copied is named, and its button does not say otherwise', async () => {
+  let refuse = false
+  const { drawn } = await open(views.healthy, {
+    'port.copy': () => {
+      if (refuse) throw hostError('conflict', '/usr/bin/xclip was not found.')
+      return null
+    }
+  })
+  await drawn.press({ text: 'web 8010' })
+  refuse = true
+  await drawn.press({ text: 'web 8010' })
+  assert.match(text(drawn), /did not work.*Port 8010 was not copied\. .*xclip was not found/)
+  assert.deepEqual(portOf(drawn, 'web 8010'), ['copy', 'Copy 8010'])
 })
 
 test('a refused press says why, until the next one', async () => {

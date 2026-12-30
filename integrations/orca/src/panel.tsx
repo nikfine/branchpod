@@ -10,7 +10,6 @@ import {
   Code,
   EmptyState,
   Heading,
-  host,
   IconButton,
   plugin,
   read,
@@ -238,16 +237,36 @@ function ServiceRow({ pod, service }: { pod: Pod; service: Service }) {
   )
 }
 
+const COPIED_MS = 2000
+/** The port that was just copied. */
+const copied = atom<{ pod: string; name: string } | null>(null)
+
+async function copyPort(pod: string, { name, port }: Port): Promise<void> {
+  set(copied, null)
+  try {
+    await plugin.request('port.copy', { pod, name })
+  } catch (error) {
+    throw new Error(`Port ${port} was not copied. ${describe(error)}`)
+  }
+  const mine = { pod, name }
+  set(copied, mine)
+  setTimeout(() => {
+    if (read(copied) === mine) set(copied, null)
+  }, COPIED_MS)
+}
+
+/** Only the icon and the color tell that it was copied, so that nothing moves. */
 function PortButton({ pod, port }: { pod: Pod; port: Port }) {
-  const url = `http://localhost:${port.port}`
+  const last = read(copied)
+  const done = last?.pod === pod.id && last.name === port.name
   return (
     <Button
       size="xs"
       variant="outline"
-      icon="open-external"
-      tooltip={`Open ${url}`}
-      // Orca allows this only right after the press, so the worker is not asked first.
-      onPress={attempt(pod.id, () => host.call('shell.openExternal', { url }))}
+      tone={done ? 'success' : 'neutral'}
+      icon={done ? 'check' : 'copy'}
+      tooltip={`${done ? 'Copied' : 'Copy'} ${port.port}`}
+      onPress={attempt(pod.id, () => copyPort(pod.id, port))}
     >
       {port.name} {port.port}
     </Button>

@@ -7,8 +7,8 @@ Shows the pods of your [Orca](https://github.com/stablyai/orca) workspaces, and 
   the name, and the expanded card of a degraded pod says what is wrong. The icons after the name take a pod down and
   bring a degraded one up again; the one at the right expands or collapses the card. The card of the current workspace
   is expanded and all others are collapsed, unless you choose otherwise; Orca keeps your choice. A press on the path of
-  another pod opens its workspace. A button opens a port in the browser, another one the log of a service in a new
-  terminal tab. For a workspace without a pod the panel says why, or offers to bring one up.
+  another pod opens its workspace. A press on a port copies its number, and a button opens the log of a service in a
+  new terminal tab. For a workspace without a pod the panel says why, or offers to bring one up.
 - **Status bar**: how many pods there are and how many may be (`pods 2/4`), as a warning when another one does not fit.
 - **Command palette**: bring up, take down, follow the log, look again, each for the current workspace.
 - **Notifications**: a service ended by itself, or `up` was refused at the limit.
@@ -86,6 +86,13 @@ account, not a sandbox. Beyond that it asks for:
 It runs `ls`, `status`, `usage` and one `events` to look, and `up` and `down` when you ask for them. It reads their
 `--json` output only, never the files of the branchpod home, and sends nothing anywhere.
 
+Orca lets no plugin write to the clipboard. So when you press a port, and only then, the plugin runs a program of your
+system, by its full path and without a shell, and gives it the number of the port and nothing else:
+
+- Windows: `clip.exe` in `System32`;
+- macOS: `/usr/bin/pbcopy`;
+- Linux: `/usr/bin/wl-copy`, and if that is missing or fails, `/usr/bin/xclip`.
+
 ## Limits
 
 - **Workspaces of this computer only**, not those behind SSH or in WSL.
@@ -103,9 +110,12 @@ It runs `ls`, `status`, `usage` and one `events` to look, and `up` and `down` wh
 - That another `branchpod` command is at work on a pod may show late or not at all, as its start is no event. Its end
   shows within 30 seconds. What happened while the connection to `branchpod events` was lost is shown, but not notified.
 - How many pods may be is known only while a worktree with a branchpod configuration is open.
-- A log opens in the background: the plugin does not switch to it. The palette cannot open a port, as Orca allows a
-  plugin to open the browser only right after a press in a panel.
+- A log opens in the background: the plugin does not switch to it.
 - Orca has tooltips only for buttons. So the full path of a pod is not shown for the open workspace, nor for a pod that
   has no workspace in Orca, until you are asked about taking it down.
-- Ports open as `http://localhost:<port>`: `branchpod` knows no scheme or path.
+- A port is only copied, not opened: `branchpod` does not know what listens there.
+- On Linux, copying a port needs `wl-copy` (package `wl-clipboard`) or `xclip` in `/usr/bin`. Orca does not hand on what
+  tells them the display, so set it in [Environment](#settings): `DISPLAY` and often `XAUTHORITY` for `xclip`, and
+  `WAYLAND_DISPLAY` for `wl-copy` unless it is `wayland-0`. If no program does it, the panel says so with the number of
+  the port.
 - `gc`, `prune` and a "restart" are left to the command line, because they delete more than one confirmation can name.

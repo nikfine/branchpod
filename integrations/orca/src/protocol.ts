@@ -107,6 +107,8 @@ declare module 'orca' {
     /** Shows the workspace of the pod in Orca. */
     'workspace.open': { input: { pod: string }; output: null }
     'logs.open': { input: { pod: string; service: string }; output: null }
+    /** Puts the number of the port with this name on the clipboard. Fails if that did not go well. */
+    'port.copy': { input: { pod: string; name: string }; output: null }
   }
   interface PluginPanelEvents {
     'view.changed': View
