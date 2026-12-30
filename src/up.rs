@@ -29,7 +29,7 @@ use serde_json::Value;
 
 use crate::config::{Config, FileMode};
 use crate::ledger::{Event, Kind, Ledger, ResourceState, Status};
-use crate::mark::Mark;
+use crate::mark::{self, Mark};
 use crate::plugins::Outbox;
 use crate::pod::{self, META_VERSION, PodMeta, Store};
 use crate::podlock::Holder;
@@ -83,6 +83,8 @@ pub(crate) struct Failed {
     /// Every resource of the pod that is not destroyed, as the ledger has it now; never none. `None`
     /// if the ledger could not be read back.
     pub(crate) recorded: Option<Vec<ResourceState>>,
+    /// What to think of before `bp down`.
+    pub(crate) caution: Option<&'static str>,
 }
 
 impl fmt::Display for Failed {
@@ -129,12 +131,14 @@ impl Journal {
 /// Provisions the pod of `wt` from `config`, or starts again what does not run of it. `on_wait` is
 /// called if another `bp` holds the pod lock, before waiting for it; `on_item` for what the pod has and
 /// what this run did, in creation order, each as soon as it is done. What plugins are to be told goes to
-/// `outbox`.
+/// `outbox`. With `replace_mark` the worktree may have the mark of a pod in a home that cannot be judged.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn up(
     store: &Store,
     wt: &Worktree,
     config: &Config,
     launcher: &Launcher,
+    replace_mark: bool,
     outbox: &mut Outbox,
     on_wait: impl FnOnce(Option<&Holder>),
     on_item: impl FnMut(&Item),
@@ -162,7 +166,8 @@ pub(crate) fn up(
     let _lock = store.lock_pod(&id, "up", on_wait)?;
 
     let result = outbox.observe(store, &id, &config.plugins(), false, || {
-        up_locked(store, wt, config, launcher, on_item, id.clone())
+        let id = id.clone();
+        up_locked(store, wt, config, launcher, replace_mark, on_item, id)
     });
     crate::runlog::outcome(&id, result.is_err());
     result
@@ -173,18 +178,34 @@ fn up_locked(
     wt: &Worktree,
     config: &Config,
     launcher: &Launcher,
+    replace_mark: bool,
     mut on_item: impl FnMut(&Item),
     id: String,
 ) -> Result<Report> {
     let main = wt.main_checkout.as_deref();
     let existing = live(store.resources(&id)?);
     if !existing.is_empty() {
-        let report = resume::resume(store, wt, config, launcher, &id, &existing, &mut on_item)?;
+        let resumed = resume::resume(store, wt, config, launcher, &id, &existing, &mut on_item);
+        let report = match resumed {
+            Err(e) if e.is::<resume::DownFirst>() => {
+                // The pod may be that of an earlier worktree at this path, and the one that is here now
+                // have a pod in another home: `down` here could remove its containers.
+                mark::check(&wt.git_dir()?, store, &id, replace_mark)?;
+                return Err(e);
+            }
+            resumed => resumed?,
+        };
+        if let Some(mark) = &report.pod.mark {
+            mark.renew_origin(&id, store);
+        }
         return Ok(Report {
             resources: recorded(store, &id),
             ..report
         });
     }
+    // Before anything is touched, and again when the mark is written.
+    let git_dir = wt.git_dir()?;
+    mark::check(&git_dir, store, &id, replace_mark)?;
     // Left when an earlier `down` could not remove the pod's state: no `destroy` needs it any more,
     // it may hold secrets, and it must not pass for the output of a command of this run.
     commands::remove_outputs(&store.pod_dir(&id))?;
@@ -197,10 +218,13 @@ fn up_locked(
 
     let _reservation = crate::admission::reserve(store, &id, &wt.root, config)?;
 
+    // An `up` with another home may have come this far at the same time.
+    let marking = mark::lock(&git_dir)?;
+    let caution = mark::check(&git_dir, store, &id, replace_mark)?;
     if let Some(old) = store.meta(&id)?.and_then(|meta| meta.mark) {
         old.remove()?;
     }
-    let mark = Mark::new(&id, wt)?;
+    let mark = Mark::new(&id, &git_dir);
     let meta = PodMeta {
         v: META_VERSION,
         id: id.clone(),
@@ -212,10 +236,11 @@ fn up_locked(
         plugins: config.plugins(),
     };
     store.write_meta(&meta.with(Some(pod::Unfinished::Up)))?;
-    mark.write()?;
+    mark.write(&id, store)?;
+    drop(marking);
 
     let mut journal = Journal::open(store, &id)?;
-    let mut warnings = Vec::new();
+    let mut warnings: Vec<String> = caution.into_iter().map(String::from).collect();
     let result = provision(
         store,
         &id,
@@ -243,6 +268,7 @@ fn up_locked(
                 error,
                 pod: id,
                 recorded,
+                caution,
             }
             .into()),
         },
@@ -716,6 +742,7 @@ pub(crate) mod tests {
             &worktree(r),
             &config,
             &launcher(),
+            false,
             &mut Outbox::default(),
             |_| (),
             |item| items.push(item.clone()),
@@ -951,6 +978,7 @@ pub(crate) mod tests {
                 &wt,
                 &config,
                 &launcher,
+                false,
                 &mut Outbox::default(),
                 |_| panic!(),
                 |_| panic!()

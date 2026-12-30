@@ -161,6 +161,13 @@ impl Store {
         Ok(Store { home })
     }
 
+    /// Another home, only to look at.
+    pub(crate) fn of(home: &Path) -> Store {
+        Store {
+            home: home.to_path_buf(),
+        }
+    }
+
     #[cfg(test)]
     pub(crate) fn at(home: PathBuf) -> Store {
         Store { home }

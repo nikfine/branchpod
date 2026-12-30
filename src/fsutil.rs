@@ -51,6 +51,54 @@ pub(crate) fn file_identity(f: &fs::File) -> io::Result<(u32, u32, u32)> {
     ))
 }
 
+/// Tells the directory `dir` from any other that is at its path at another time or on another system, and
+/// stays the same after a reboot.
+pub(crate) fn place(dir: &Path) -> io::Result<String> {
+    let id = identity(dir)?;
+    // Without the number of the device, which may be another one after each boot.
+    #[cfg(unix)]
+    let id = id.1;
+    // Inode numbers alone repeat: the root of every ext4 drive has the same.
+    let created = dir.symlink_metadata()?.created().ok();
+    let created = created.and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok());
+    Ok(format!("{id:?} {}", created.unwrap_or_default().as_nanos()))
+}
+
+/// Takes the lock of the directory `dir` until the file is dropped; `None` if somebody else has it.
+/// Leaves nothing behind.
+#[cfg(unix)]
+pub(crate) fn try_lock_dir(dir: &Path) -> io::Result<Option<fs::File>> {
+    let file = fs::File::open(dir)?;
+    match file.try_lock() {
+        Ok(()) => Ok(Some(file)),
+        Err(fs::TryLockError::WouldBlock) => Ok(None),
+        Err(fs::TryLockError::Error(e)) => Err(e),
+    }
+}
+
+/// A directory cannot be locked, so this is a file in it that nobody else can open meanwhile. The system
+/// deletes it with the handle, however the process ends.
+#[cfg(windows)]
+pub(crate) fn try_lock_dir(dir: &Path) -> io::Result<Option<fs::File>> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows_sys::Win32::Foundation::GENERIC_WRITE;
+    use windows_sys::Win32::Storage::FileSystem::{DELETE, FILE_FLAG_DELETE_ON_CLOSE};
+
+    let opened = fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .access_mode(GENERIC_WRITE | DELETE)
+        .share_mode(0)
+        .custom_flags(FILE_FLAG_DELETE_ON_CLOSE)
+        .open(dir.join(".branchpod.lock"));
+    match opened {
+        Ok(file) => Ok(Some(file)),
+        // Access is denied, too, while a file that was closed is being deleted.
+        Err(e) if is_transient(&e) => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
 /// A FIFO can block open itself, before the caller even gets to try_lock. Check both the
 /// name and the handle; on Unix also guard against a substitution between the two.
 pub(crate) fn open_regular(path: &Path, options: &mut fs::OpenOptions) -> io::Result<fs::File> {

@@ -72,10 +72,17 @@ enum Cmd {
     /// If the pod is not what the configuration describes any more, or an earlier command did not
     /// finish, it has to be taken down first.
     ///
+    /// A worktree that has a pod in another branchpod home (BRANCHPOD_HOME) is refused.
+    ///
     /// Exits with 0 when the pod is up, 6 at an admission limit, 1 on other errors.
     Up {
         /// Worktree path; defaults to the current directory.
         path: Option<OsString>,
+        /// Create the pod although the worktree has the mark of one in another branchpod home that cannot
+        /// be looked at from here. Only if that home is gone for good. A pod that is found there is
+        /// refused all the same.
+        #[arg(long)]
+        replace_mark: bool,
         /// Print one JSON document at the end; the progress goes to stderr.
         #[arg(long)]
         json: bool,
@@ -228,7 +235,11 @@ fn run(cli: Cli) -> Result<ExitCode> {
         Cmd::Doctor { path, json } => cli::doctor(path.as_deref(), json),
         Cmd::Config { path, json } => cli::config(path.as_deref(), json),
         Cmd::Usage { path, json } => cli::usage(path.as_deref(), json),
-        Cmd::Up { path, json } => cli::up(path.as_deref(), json),
+        Cmd::Up {
+            path,
+            replace_mark,
+            json,
+        } => cli::up(path.as_deref(), replace_mark, json),
         Cmd::Ls { json } => cli::ls(json),
         Cmd::Events { .. } => Ok(cli::events()),
         Cmd::Status { path, json } => cli::status(path.as_deref(), json),

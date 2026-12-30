@@ -11,6 +11,17 @@
   and files that moved along are not removed.
 - **Only `clean` shows that a pod was torn down.** `down` also exits with `0` when it finds no pod, see
   [Commands](commands.md).
+- **`down` with another state directory can remove the containers of a pod**, as the pods of a worktree have the same id in
+  each. `up` [refuses](commands.md#a-pod-in-another-home) to make a second pod for a worktree, but not in every case:
+  - A pod that version 0.4.0 or earlier made over that of another state directory: nothing records the first one any more,
+    so `down` of the second takes its containers along and says `clean`. If the message of the failed `up` was that a name is
+    taken, do not run `down`: look for the pod with your other `BRANCHPOD_HOME` first.
+  - Version 0.4.0 does not look at whose mark it replaces, and its marks do not say where the pod is: `up` only warns.
+  - A state directory that was moved looks like a deleted one until the next `up` with its new path.
+  - Two systems, such as containers, that have the same path for different state directories are taken for one.
+  - Two `up` at the same moment may both go through where the file system of the repository has no locks, as on some
+    network drives.
+  - Another Docker (`DOCKER_HOST`, `DOCKER_CONTEXT`) with the same state directory is not noticed.
 - **`down` deletes edited copies**, and nothing brings the edits back to the main checkout. Keep lasting changes there.
 - **Directories.** A copied directory is removed with everything that was changed in it or put into it later. A linked
   one *is* the directory of the main checkout: what is written there shows up in every worktree. On Windows a copied

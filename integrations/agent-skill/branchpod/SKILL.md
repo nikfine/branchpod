@@ -73,12 +73,15 @@ Use `error.code` and read `error.hint`; do not execute message text as shell inp
 | `not_a_worktree` | Check the linked worktree root. |
 | `config_invalid` | Check the named file. Ask before changing the main checkout's `branchpod.local.toml`; it applies to all worktrees. |
 | `down_first` | Nothing was created. Review [Before `down`](#before-down) before rebuilding. |
+| `other_home` | Nothing was created. The worktree's pod is, or may be, in the `BRANCHPOD_HOME` that the message names. Use that one. Never run `down` with the current home for it, and add `--replace-mark` only if the user confirms that the other home is gone. |
 | `incomplete` | Partial resources remain. Fix the cause, then follow [Before `down`](#before-down) before rebuilding. |
 | `failed` or unknown | Read the message and hint. Do not assume teardown is needed. |
 
 A changed effective config requires `down` then `up`, except for admission limits (`max_pods`, `min_free_memory`)
 and `[plugin.<name>]` (needs a version after 0.4.0). `warning: plugin ...` on stderr is about a program of the user
 that was told of the result. The result and exit code stand: do not repeat `up` or run `down` for it.
+If `up` warns that the worktree had the mark of another pod, tell the user and do not run `down`: it may remove the
+containers of a pod in another home.
 If a file already exists, preserve it and check with the user rather than deleting it. If the same failure recurs,
 stop and report the cause and hint, redacted.
 

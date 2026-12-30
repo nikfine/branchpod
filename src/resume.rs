@@ -648,7 +648,11 @@ mod tests {
         meta.mark.as_ref().unwrap().remove().unwrap();
         assert!(matches!(sweep(&r), Left(_)));
         assert_eq!(ledger(&r), before);
-        meta.mark.as_ref().unwrap().write().unwrap();
+        meta.mark
+            .as_ref()
+            .unwrap()
+            .write(&meta.id, &r.store)
+            .unwrap();
         fs::write(r.linked.join(".env"), "edited").unwrap();
         assert!(
             matches!(sweep(&r), Checked(v) if matches!(&v[..], [(name, Ok(()))] if name == "web"))
@@ -1147,7 +1151,11 @@ mod tests {
             r.store
                 .write_meta(&meta.with(Some(Unfinished::Up)))
                 .unwrap();
-            meta.mark.as_ref().unwrap().write().unwrap();
+            meta.mark
+                .as_ref()
+                .unwrap()
+                .write(&meta.id, &r.store)
+                .unwrap();
             run(&r, &config).unwrap();
             run(&r, &config).unwrap();
             down(&r);

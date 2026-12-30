@@ -733,9 +733,9 @@ that deletes copied directories with what was changed in them, and the data of c
 
 **The mark.** A worktree removed without `down` and another one created at its path would be taken for the pod.
 So `up` writes a file with a random id, `.branchpod`, into the git directory of the worktree
-(`.git/worktrees/<name>`, for the main checkout `.git`) and records the id in `pod.json`. It is the only thing
-`bp` writes into a git directory, which was avoided so far; it survives checkouts, `clean`, `gc`, `prune` and
-`repair`, and goes with `git worktree remove` and `prune`.
+(`.git/worktrees/<name>`, for the main checkout `.git`) and records the id in `pod.json`. Next to it `.branchpod-home`
+says in which home (see below). `bp` writes nothing else into a git directory, which was avoided before; the files survive
+checkouts, `clean`, `gc`, `prune` and `repair`, and go with `git worktree remove` and `prune`.
 
 - Another id, or none, is another worktree: `up` refuses. So it does for a pod without one (an older version).
 - The id and the path are recorded before the file is written, and an earlier mark of the pod is removed before
@@ -754,6 +754,43 @@ So `up` writes a file with a random id, `.branchpod`, into the git directory of 
 - Rejected: looking whether the recorded files exist (there may be none, and deleting one is no reason to refuse);
   a hash of the copied directories (caches and package managers change the copies, the sources do not show a new
   worktree, and reading them after a reboot is slow).
+
+**The mark of another home** (#152). The id of a pod depends only on the path of the worktree, so it is the same in every
+home, and so are the names of containers. A second home used to replace the mark, fail as the name was taken, advise
+`down`, and that removed the container of the first pod with its data. Now `up` looks whose mark there is before it
+reserves, writes or runs anything, and again right before it writes its own.
+
+- **Refused** (`other_home`) if the home it names has a pod with this mark. Nothing is recorded, so no `down` is needed. The
+  message names the home and never shows a `branchpod down` to copy, which would run with the wrong one. It takes precedence
+  over `down_first`: a home may still have the pod of an earlier worktree at the path, and its `down` would hit the
+  containers that are there now.
+- **The format.** Versions up to 0.4.0 compare the whole mark with the id, so the mark stays as it was, `pod.json` too, and
+  each version takes down the pods of the other. The home is in a file of its own, JSON with the id of the mark, the id of
+  the pod, the canonical path of the home and what identifies the directory it is in. It counts only next to the mark it
+  names: 0.4.0 leaves it behind or puts another mark next to it. It is written before the mark and removed after it.
+- **Gone** means that the pod is not in that home, or the home is not there, and that this is the place that was meant: the
+  directory around the home is the one recorded, by inode or file index and time of creation. The mark is then replaced
+  without a word, as before. The path alone would not do: without its drive, in a container or in another WSL
+  distribution there is often a directory of that name, too. For the same reason an empty home counts as unknown.
+- **Unknown** is everything else: no access, a damaged record, a path of another system, another directory around the home.
+  `up` refuses, as data could be lost, and `up --replace-mark` goes on. The option does not override a pod that is found, so
+  that an agent which adds it to every call does no harm. Rejected: an environment variable (it would stay set), and
+  deleting the mark by hand (state of ours).
+- **No home recorded** (0.4.0 or earlier, or a home whose path is not Unicode): a warning, as nothing can be looked up. If
+  `up` then fails midway, the hint has it before the advice to run `down`. An `up` of a pod that is there records the home if
+  that is missing or another one, so existing pods are protected after their next `up`.
+- **One home under two spellings** is one: links, short names, case and relative paths are resolved before the path is
+  recorded, and the directories are compared, not just the paths. With one home nothing is refused, also after its
+  state was lost or the worktree was moved, and nothing is said, unless the lost state was of 0.4.0. The price: the same
+  path in two systems is taken for one home.
+- **Two `up` with different homes at once.** The pod lock is in the home, so there is another one around looking and
+  writing: on the git directory itself on Unix, on a file in it that the system deletes with its handle on Windows. The
+  second one then finds the mark of the first and is refused. Without support by the file system there is no lock: that is no
+  reason to refuse `up`.
+- **What cannot be mended:** a second pod that an older version made over the first. Its home does not know of the other, and
+  the mark of that is overwritten. `down` cannot warn, and a warning at every `down` would be noise.
+- Rejected: other names per home (`pod.id` is public and in labels), and a registry of homes (one more place for state, and
+  it would have to be in a home itself).
 
 ## `bp exec`
 
@@ -967,6 +1004,7 @@ The documents are in [commands.md](../commands.md#json). The rules behind them:
   | `config_invalid` | correct the configuration |
   | `limit_reached` | free capacity before creating a new pod (exit 6) |
   | `down_first` | `down`, then `up`: refused, nothing was created |
+  | `other_home` | use the home that has the pod, no `down` in this one: refused, nothing was created |
   | `incomplete` | fix the cause, then `down`, then `up`: stopped midway |
   | `failed` | read the message; also for a supervisor that hangs, as `down` would wait for it and is not needed, or that denies access |
 
@@ -1063,8 +1101,9 @@ The [Orca plugin](../../integrations/orca/README.md) (#28) set these rules, whic
   version is not compared: `--version` is text.
 - Without `events` it still works, looking at the pods when asked.
 - An editor may keep variables of the user's shell from its plugins. With another `BRANCHPOD_HOME` or another Docker a
-  `down` hits what belongs to another pod, as the pods of a worktree have the same id in every home. So both can be set
-  for the plugin, and it runs nothing while a setting is wrong.
+  `down` can hit what belongs to another pod, as the pods of a worktree have the same id in every home. So both can be set
+  for the plugin, and it runs nothing while a setting is wrong. `up` refuses a worktree with a pod in another home (see
+  "The mark"), but not one that uses another Docker.
 - `tests/recorded.rs` holds this build to the documents that the tests of the plugin play.
 
 ## Implementation

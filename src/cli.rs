@@ -157,7 +157,7 @@ pub fn doctor(path: Option<&OsStr>, json: bool) -> Result<ExitCode> {
 
 /// `bp up`. Prints each resource as soon as it is done. Nothing here may panic because nobody reads the
 /// output any more: that would end `up` halfway.
-pub fn up(path: Option<&OsStr>, json: bool) -> Result<ExitCode> {
+pub fn up(path: Option<&OsStr>, replace_mark: bool, json: bool) -> Result<ExitCode> {
     let _command = tracing::info_span!("up").entered();
     let wt = worktree::Worktree::resolve(path)?;
     let id = pod::pod_id(&wt.root);
@@ -165,7 +165,7 @@ pub fn up(path: Option<&OsStr>, json: bool) -> Result<ExitCode> {
     say(json, format_args!("pod {id} ({})", wt.root.display()));
     runlog::pod(&id);
     let mut outbox = Outbox::default();
-    let result = bring_up(&wt, json, &mut outbox);
+    let result = bring_up(&wt, replace_mark, json, &mut outbox);
 
     let pod = Pod {
         id: &id,
@@ -234,7 +234,12 @@ pub fn up(path: Option<&OsStr>, json: bool) -> Result<ExitCode> {
     Ok(code)
 }
 
-fn bring_up(wt: &worktree::Worktree, json: bool, outbox: &mut Outbox) -> Result<up::Report> {
+fn bring_up(
+    wt: &worktree::Worktree,
+    replace_mark: bool,
+    json: bool,
+    outbox: &mut Outbox,
+) -> Result<up::Report> {
     let config = config::Config::load(&wt.root, wt.main_checkout.as_deref())?;
     let store = pod::Store::open()?;
     let launcher = supervisor::Launcher::current_exe()?;
@@ -244,6 +249,7 @@ fn bring_up(wt: &worktree::Worktree, json: bool, outbox: &mut Outbox) -> Result<
         wt,
         &config,
         &launcher,
+        replace_mark,
         outbox,
         |holder| match holder {
             Some(holder) => notice(format_args!("waiting for {holder} to finish")),

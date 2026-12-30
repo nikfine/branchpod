@@ -11,6 +11,7 @@ use serde_json::{Value, json};
 use crate::down::{self, Step};
 use crate::files::EntryType;
 use crate::ledger::{Kind, ResourceState, Status};
+use crate::mark::OtherHome;
 use crate::pod::{PodMeta, Unfinished};
 use crate::proc::ProcId;
 use crate::{commands, config, files, ports, resume, services, supervisor, up, worktree};
@@ -32,6 +33,8 @@ pub(crate) enum Code {
     LimitReached,
     /// `up` refused, and nothing was created: `down`, then `up`.
     DownFirst,
+    /// `up` refused, and nothing was created: use the home that has the pod.
+    OtherHome,
     /// `up` stopped midway: fix the cause, then `down`, then `up`.
     Incomplete,
     /// Read the message.
@@ -46,6 +49,8 @@ impl Code {
             Code::LimitReached
         } else if error.is::<resume::DownFirst>() {
             Code::DownFirst
+        } else if error.is::<OtherHome>() {
+            Code::OtherHome
         } else if error.is::<worktree::NotAWorktree>() {
             Code::NotAWorktree
         } else if error.is::<config::Missing>() {
@@ -108,15 +113,36 @@ impl Failure {
                 };
                 format!("take the pod down first{cost}: branchpod down {path}\n{again}")
             }
+            Code::OtherHome => {
+                // No `branchpod down` to copy: it would run with the home that is set now.
+                let other = error.downcast_ref::<OtherHome>();
+                let home = other.map(|o| up::quote(&o.home)).unwrap_or_default();
+                if other.is_some_and(OtherHome::is_certain) {
+                    format!(
+                        "to use that pod, set BRANCHPOD_HOME to {home} and run it again\n\
+                         for a pod in this home instead, first take that one down with BRANCHPOD_HOME set \
+                         like that (this deletes edited copies and whatever its commands created)"
+                    )
+                } else {
+                    format!(
+                        "if that home still exists, use it from where it can be read, with BRANCHPOD_HOME \
+                         set to {home}\n\
+                         if it is gone for good, make a new pod here: branchpod up --replace-mark {path}"
+                    )
+                }
+            }
             Code::Incomplete => {
-                let cause = match error.downcast_ref::<up::Failed>() {
+                let failed = error.downcast_ref::<up::Failed>();
+                let caution = failed.and_then(|failed| failed.caution);
+                let caution = caution.map(|text| format!("{text}\n")).unwrap_or_default();
+                let cause = match failed {
                     Some(failed) if failed.error.is::<supervisor::Denied>() => format!(
                         "run both commands {}: first take the pod down",
                         supervisor::ELSEWHERE
                     ),
                     _ => "fix the cause and take the pod down".to_owned(),
                 };
-                format!("{cause}: branchpod down {path}\n{again}")
+                format!("{caution}{cause}: branchpod down {path}\n{again}")
             }
             // Running it again here would change nothing in these two cases.
             Code::NotAWorktree => "pass the path of a linked worktree instead".to_owned(),
@@ -402,6 +428,7 @@ mod tests {
             error: anyhow!("boom"),
             pod: "p".into(),
             recorded: None,
+            caution: None,
         };
         for (error, code, name) in [
             (anyhow!("x"), Code::Failed, "failed"),
@@ -445,6 +472,7 @@ mod tests {
             error: anyhow!("boom"),
             pod: "p".into(),
             recorded: None,
+            caution: None,
         };
         let failure = Failure::of_up(&failed.into(), root);
         assert_eq!(failure.message, "boom");
@@ -458,6 +486,7 @@ mod tests {
             error: denied.context("service \"web\""),
             pod: "p".into(),
             recorded: None,
+            caution: None,
         };
         assert_eq!(
             hint(failed.into()),

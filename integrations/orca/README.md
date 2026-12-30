@@ -57,10 +57,11 @@ Orca does not hand your variables on to a plugin, only a fixed few such as `PATH
   `BP_MIN_FREE_MEMORY`. Orca stores it as plain text, so keep secrets out of it.
 
 **If your terminals use another home or another Docker than the plugin, it can delete the containers of your pods.** With
-another home it shows no pod for a worktree that has one and offers to bring one up. That may fail because the names are
-taken. The `down` that comes next then runs its teardown for those same names, as the pods of a worktree have the same
-id in every home: the containers of the pod from your terminal are gone, and the answer is still "Nothing is left". With
-another Docker, `down` can say the same while the containers go on running in the one it did not ask.
+another home it shows no pod for a worktree that has one and offers to bring one up. `branchpod` 0.5.0 refuses that and
+names the other home: set it here. Version 0.4.0 does not, and 0.5.0 cannot tell if 0.4.0 made the pod. Then `up` may fail
+because the names are taken. The `down` that comes next runs its teardown for those same names, as the pods of a worktree
+have the same id in every home: the containers of the pod from your terminal are gone, and the answer is still "Nothing is
+left". With another Docker, `down` can say the same while the containers go on running in the one it did not ask.
 
 The `up` may just as well go through: a `create` that accepts a container which is there already, as
 `docker compose up -d` does, gives the other home a healthy pod with the containers of the first. Nothing tells the plugin

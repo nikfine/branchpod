@@ -458,6 +458,8 @@ fn a_second_home_does_not_hide_the_outer_exec_owner() {
     let script = r#"
         outer=$BRANCHPOD_HOME
         export BRANCHPOD_HOME=$PWD/second
+        # As a version before 0.5.0 did it, without looking whose mark it was.
+        rm .git/.branchpod
         "$1" up >/dev/null || exit 2
         exec "$1" exec -- env "BRANCHPOD_HOME=$outer" "$1" down
     "#;
