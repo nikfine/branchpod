@@ -178,12 +178,17 @@ fn run(store: &Store, meta: &PodMeta, mode: Mode) -> Result<Report> {
         state_error: None,
     };
     if report.is_clean() {
-        // The mark first: later it would not be known any more.
+        // The mark first: later it would not be known any more. An `up` that did not finish cannot be told
+        // from a `down` that did not: one caution too many does no harm.
+        let unmark = match (&meta.caution, meta.unfinished) {
+            (Some(_), Some(_)) => Mark::leave,
+            _ => Mark::remove,
+        };
         let mark = meta
             .mark
             .as_ref()
             .filter(|m| mode == Mode::Down || !m.inside(&meta.worktree))
-            .map_or(Ok(()), Mark::remove);
+            .map_or(Ok(()), unmark);
         let removed = mark.and_then(|()| store.remove_pod(&meta.id));
         report.state_error = removed.err().map(|e| format!("{e:#}"));
     }

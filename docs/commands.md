@@ -388,7 +388,9 @@ the pod is damaged, or `up` runs in a container, in WSL or on another system tha
 **`up --replace-mark`** goes on in these cases, and only in these: a pod that is found is refused all the same. Use it only
 if the other pod is gone for good. **Its containers may still be there, and a later `down` then removes them, with their
 data**, as they have the names that the new pod uses. If `up` fails because a name is taken, they are there: look at them
-first. The warning that names the other state directory is kept with the pod, and comes before each advice to run `down`.
+first. The warning is kept with the pod, and comes before each advice to run `down`. An `up` stops at the first name that is
+taken, so the `down` after it may leave other containers of that pod. The next `up` in any state directory therefore warns
+again, until one gets the pod up.
 
 `down` and `gc` refuse (`other_home`, exit code `1`) as well, before they remove anything, if the pod of the current state
 directory was made for an earlier worktree at the path and the one that is there now has, or may have, its pod in another
@@ -401,9 +403,9 @@ services, if they still run, go on, even from a worktree that is gone. To get ri
 2. run `down` again with the current one, or `gc` if the worktree is gone. The containers are gone by then, so it removes
    none.
 
-If the other state directory is gone for good, there is nothing to take down in step 1. Take its mark away instead: with
+If the other state directory is gone for good, there is nothing to take down in step 1. Say so instead: with
 `branchpod up --replace-mark`, which then asks for `down`, or, if the worktree is gone, with `git worktree prune` in the
-repository.
+repository. If the other pod is found after all, `down` still refuses.
 
 With a single state directory nothing is refused. If all of it is gone and the worktree is still there, `up` goes through
 with the same warning: its drive may not be mounted.
@@ -621,7 +623,8 @@ What was created, command output and service logs are kept outside the worktree,
 
 Besides, `up` writes two small files into the git directory of the worktree (`.git/worktrees/<name>`): `.branchpod`, to
 tell the worktree from a later one at the same path, and `.branchpod-home`, with the path of the state directory. `down`
-removes them.
+removes them, but leaves `.branchpod` if the next `up` has to warn of
+[a pod in another state directory](#a-pod-in-another-home). It then goes with the next pod or with the worktree.
 
 Every command must see the same state directory. `up` [refuses](#a-pod-in-another-home) a worktree with a pod in another
 one; the other commands say that there is no pod, or refuse to touch an old one. Arguments of commands and services are recorded there as they were run, so do

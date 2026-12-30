@@ -48,12 +48,30 @@ impl Setup {
     }
 
     fn configure(&self) {
+        self.configure_with(&[("app", "bp")]);
+    }
+
+    /// Two containers. An `up` stops at the first name that is taken.
+    fn configure_two(&self) {
+        self.configure_with(&[("app", "bp"), ("db", "bp-db")]);
+    }
+
+    fn configure_with(&self, commands: &[(&str, &str)]) {
+        let mut config = "version = 1\n[port.web]\nrange = [41000, 41999]\n".to_owned();
+        for (name, container) in commands {
+            config += &self.command(name, container);
+        }
+        fs::write(self.worktree.join("branchpod.toml"), config).unwrap();
+    }
+
+    fn command(&self, name: &str, container: &str) -> String {
         let script = |windows: &str, unix: &str| {
-            if cfg!(windows) {
-                json!(["cmd", "/d", "/c", windows])
+            let words = if cfg!(windows) {
+                ["cmd", "/d", "/c", windows]
             } else {
-                json!(["sh", "-c", unix])
-            }
+                ["sh", "-c", unix, "sh"]
+            };
+            json!(words.map(|word| word.replace("bp-{{", &format!("{container}-{{{{"))))
         };
         let create = script(
             "if exist ..\\bp-{{pod.id}} (echo name taken 1>&2 & exit 1) else (echo data> ..\\bp-{{pod.id}})",
@@ -64,12 +82,9 @@ impl Setup {
             "[ ! -e ../stuck ] && rm -f ../bp-{{pod.id}}",
         );
         let start = script("if exist ..\\stuck exit 1", "[ ! -e ../stuck ]");
-        let config = format!(
-            "version = 1\n[port.web]\nrange = [41000, 41999]\n\
-             [[command]]\nname = 'app'\ncreate = {create}\nstart = {start}\n\
-             destroy = {destroy}\n"
-        );
-        fs::write(self.worktree.join("branchpod.toml"), config).unwrap();
+        format!(
+            "[[command]]\nname = '{name}'\ncreate = {create}\nstart = {start}\ndestroy = {destroy}\n"
+        )
     }
 
     fn home(&self, name: &str) -> PathBuf {
@@ -200,7 +215,44 @@ impl Setup {
         let out = gc.args(["gc", "--json"]).env("BRANCHPOD_HOME", home);
         let out = out.current_dir(&self.base).output().unwrap();
         let mut document: Value = serde_json::from_slice(&out.stdout).unwrap();
-        (out.status.code().unwrap(), document["pods"][0].take())
+        let pod = document["pods"].get_mut(0).map(Value::take);
+        (out.status.code().unwrap(), pod.unwrap_or_default())
+    }
+
+    /// Does what `up` in `home` says until the pod is up. Whatever `down` it is, it has to come after a
+    /// warning if it removes a container.
+    fn follow(&self, home: &Path, other: &Path) -> Value {
+        for _ in 0..5 {
+            let (code, up) = self.json(home, &["up"]);
+            if code == 0 {
+                assert_eq!(up["outcome"], "created");
+                return up;
+            }
+            let hint = up["error"]["hint"].as_str().unwrap();
+            let (home, advice) = match up["error"]["code"].as_str().unwrap() {
+                "other_home" => (other, "take that one down"),
+                "incomplete" | "down_first" => (home, "branchpod down"),
+                code => panic!("{code}: {up:#}"),
+            };
+            let (before, _) = hint.split_once(advice).expect(hint);
+            let warned = before.contains("the mark of a") && before.contains("with their data");
+            let (_, status) = self.json(home, &["status"]);
+            if let Some(hint) = status["health"]["hint"].as_str() {
+                let (before, _) = hint.split_once("branchpod down").expect(hint);
+                assert_eq!(before.contains("the mark of a"), warned, "{hint}");
+            }
+            let there = self.containers().len();
+            let (_, down) = self.json(home, &["down"]);
+            assert_eq!(down["outcome"], "clean", "{down:#}");
+            assert!(warned || self.containers().len() == there, "{up:#}");
+        }
+        panic!("not up after five times");
+    }
+
+    /// What is left of the mark: one that does not say where its pod is.
+    fn has_a_mark_without_a_home(&self, git_dir: &Path) -> bool {
+        assert!(!git_dir.join(".branchpod-home").exists());
+        git_dir.join(".branchpod").exists()
     }
 
     fn replace_worktree(&self) {
@@ -260,10 +312,13 @@ fn warns_of_the_own_containers(hint: &str, made_over: &str) {
     let advice = advice.iter().find_map(|text| hint.find(text)).expect(hint);
     let before = &hint[..advice];
     assert!(before.contains(made_over), "{hint}");
-    assert!(
-        before.contains("remove the containers of this one, with their data"),
-        "{hint}"
-    );
+    let which = ["this one", "the earlier one"];
+    let removes = |which| {
+        before.contains(&format!(
+            "remove the containers of {which}, with their data"
+        ))
+    };
+    assert!(which.into_iter().any(removes), "{hint}");
     assert!(!hint.contains("earlier worktree"), "{hint}");
 }
 
@@ -803,7 +858,7 @@ fn a_down_after_replace_mark_is_never_advised_without_a_caution() {
 /// followed: the `down` of the second pod removes the containers of the first, so that has to be said before.
 #[test]
 fn the_home_whose_mark_was_replaced_is_told_what_the_other_down_removes() {
-    let made_over = "was made over the mark of another pod, perhaps the one of this home";
+    let made_over = "was made over the mark of an earlier one, perhaps the one of this home";
     let may_be_over = "may have been made over the one of this home";
     for (way, says) in [
         ("0.4.0", made_over),
@@ -873,8 +928,109 @@ fn the_home_whose_mark_was_replaced_is_told_what_the_other_down_removes() {
 
         assert_eq!(s.json(&b, &["down"]).1["outcome"], "clean");
         assert!(s.containers().is_empty(), "{way}: this is what it is about");
+        let left = s.has_a_mark_without_a_home(&s.git_dir());
+        assert_eq!(left, says == made_over, "{way}");
+        assert_eq!(s.json(&a, &["down"]).1["outcome"], "clean");
+        // Nobody can tell that nothing is left. That is said once.
+        let up = s.created(&a, &["up"]);
+        assert_eq!(up["warnings"].as_array().unwrap().len(), usize::from(left));
         assert_eq!(s.json(&a, &["down"]).1["outcome"], "clean");
         s.takes_over(&a, &["up"], None);
+    }
+}
+
+/// The first `down` removes only the container whose name stopped `up`. The next `up` stops at the other one,
+/// and its `down` is to come after a warning as well.
+#[test]
+fn every_down_that_removes_a_container_of_the_first_home_comes_after_a_warning() {
+    for (way, in_a) in [
+        ("0.4.0", false),
+        ("0.4.0", true),
+        ("the drive is away", false),
+        ("the drive was away", false),
+        ("the drive was away", true),
+        ("the second home has an older pod", false),
+    ] {
+        let s = Setup::new();
+        let (a, b) = (a_home(&s), s.home("home-b"));
+        let older = way == "the second home has an older pod";
+        if older {
+            // Of the first container alone.
+            s.stale_pod(&b);
+        }
+        s.configure_two();
+        s.created(&a, &["up"]);
+        assert_eq!(s.containers().len(), 2);
+        let mut args = vec!["up"];
+        if way == "0.4.0" {
+            fs::remove_file(s.git_dir().join(".branchpod-home")).unwrap();
+        } else {
+            fs::rename(&a, s.home("away")).unwrap();
+            args.push("--replace-mark");
+        }
+        let (_, up) = s.json(&b, &args);
+        let code = if older { "down_first" } else { "incomplete" };
+        assert_eq!(up["error"]["code"], code, "{way}: {up:#}");
+        assert_eq!(s.containers().len(), 2);
+        if way == "the drive was away" {
+            fs::rename(s.home("away"), &a).unwrap();
+        }
+
+        let (home, other) = if in_a { (&a, &b) } else { (&b, &a) };
+        let up = s.follow(home, other);
+        // One too many, and the pod that is up ends it.
+        assert_eq!(up["warnings"].as_array().unwrap().len(), 1, "{way}: {up:#}");
+        assert_eq!(s.containers().len(), 2);
+        assert_eq!(s.json(home, &["down"]).1["outcome"], "clean");
+        s.takes_over(home, &["up"], None);
+    }
+}
+
+/// What is left of the mark is in nobody's way.
+#[test]
+fn a_mark_that_was_left_goes_with_the_worktree() {
+    for how in ["remove", "gc and prune", "down again"] {
+        let s = Setup::new();
+        let (a, b) = (a_home(&s), s.home("home-b"));
+        s.created(&a, &["up"]);
+        fs::remove_file(s.git_dir().join(".branchpod-home")).unwrap();
+        assert_eq!(s.json(&b, &["up"]).1["error"]["code"], "incomplete");
+        let (git_dir, main) = (s.git_dir(), s.home("main"));
+        match how {
+            "remove" => {
+                assert_eq!(s.json(&b, &["down"]).1["outcome"], "clean");
+                assert!(s.has_a_mark_without_a_home(&git_dir));
+                fs::remove_file(s.worktree.join("branchpod.toml")).unwrap();
+                let path = s.worktree.to_str().unwrap();
+                git(&main, &["worktree", "remove", path]);
+            }
+            "gc and prune" => {
+                fs::remove_dir_all(&s.worktree).unwrap();
+                for outcome in [json!("clean"), Value::Null] {
+                    let (code, pod) = s.gc(&b);
+                    assert_eq!((code, &pod["outcome"]), (0, &outcome), "{pod:#}");
+                    assert!(s.has_a_mark_without_a_home(&git_dir));
+                }
+                git(&main, &["worktree", "prune"]);
+            }
+            _ => {
+                // Killed before the record of the pod was gone, and run again.
+                let pod = pod_dir(&b);
+                copy(&pod, &s.home("record"));
+                for outcome in ["clean", "clean", "no_pod"] {
+                    let (code, down) = s.json(&b, &["down"]);
+                    assert_eq!((code, &down["outcome"]), (0, &json!(outcome)));
+                    assert!(s.has_a_mark_without_a_home(&git_dir));
+                    if s.home("record").exists() {
+                        fs::rename(s.home("record"), &pod).unwrap();
+                    }
+                }
+                continue;
+            }
+        }
+        assert!(!git_dir.exists(), "{how}");
+        s.add_worktree();
+        s.takes_over(&b, &["up"], None);
     }
 }
 
@@ -977,7 +1133,18 @@ fn replace_mark_makes_way_for_the_down_that_has_to_come_first() {
     assert_eq!(s.containers(), containers);
     let (_, status) = s.json(&b, &["status"]);
     assert_eq!(status["health"]["state"], "healthy");
+    // Not gone after all.
+    fs::rename(s.home("away"), &a).unwrap();
+    s.refused_and_unchanged(&b, &["down"], &a);
+    assert_eq!(s.json(&a, &["up"]).1["outcome"], "already_up");
+    fs::rename(&a, s.home("away")).unwrap();
+    s.refused_and_unchanged(&b, &["down"], &a);
+    let (_, up) = s.json(&b, &["up", "--replace-mark"]);
+    assert_eq!(up["error"]["code"], "down_first", "{up:#}");
+
     assert_eq!(s.json(&b, &["down"]).1["outcome"], "clean");
+    // Without the option, which the user has given already.
+    s.takes_over(&b, &["up"], Some(&a));
     s.takes_over(&b, &["up"], None);
 }
 

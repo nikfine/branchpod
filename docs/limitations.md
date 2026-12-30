@@ -17,9 +17,12 @@
   - A pod that version 0.4.0 or earlier made over that of another state directory: nothing records the first one any more,
     so `down` of the second takes its containers along and says `clean`. If the message of the failed `up` was that a name is
     taken, do not run `down`: look for the pod with your other `BRANCHPOD_HOME` first.
-  - Version 0.4.0 does not look at whose mark it replaces, and its marks do not say where the pod is: `up` only warns.
+  - Version 0.4.0 does not look at whose mark it replaces, and its marks do not say where the pod is: `up` only warns. It
+    does not know that warning either: after its `down` the next `up` does not give it.
   - After `up --replace-mark` the new pod counts as the owner of the names. `up` and `status` warn before they advise `down`,
     but `down` and `gc` themselves do not ask.
+  - The warning may come once too often: after a `down` of a pod that had it and whose `up` or `down` did not finish, the next
+    `up` warns even if no other pod has left anything. Once a pod is up, its `down` ends that.
   - A state directory on a drive that is not mounted, if pods were made at its path without the drive: `up` finds that the
     pod is not there, and only warns.
   - Two systems, such as containers, that have the same path for different state directories are taken for one.

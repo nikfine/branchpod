@@ -740,7 +740,7 @@ checkouts, `clean`, `gc`, `prune` and `repair`, and go with `git worktree remove
 - Another id, or none, is another worktree: `up` refuses. So it does for a pod without one (an older version).
 - The id and the path are recorded before the file is written, and an earlier mark of the pod is removed before
   that, so no mark is left that its pod does not know. `down` removes it last but for the state, at the recorded
-  path as the worktree may be gone, and only with its own id.
+  path as the worktree may be gone, and only with its own id. The one exception is below ("The caution outlives the pod").
 - `down` leaves the files and directories of another worktree alone: what `bp` made went with the old one, and what
   is there now `bp` did not create. They count as gone (`nothing to undo`), not as left: otherwise somebody would have
   to delete their own file to get rid of the old pod. A link at the path of a recorded link is still removed, as
@@ -780,11 +780,16 @@ reserves, writes or runs anything, and again right before it writes its own; a t
 - **The caution.** Whenever `up` passes over the mark of another home, it says so and names the home: in `warnings`, and before
   each advice to run `down` (`incomplete`, `down_first`, a `down` that left something, `status`). It is kept in `pod.json`, as the
   mark is replaced by then; 0.4.0 ignores it and loses it when it rewrites the file.
+- **The caution outlives the pod** if its `up` did not finish: that stopped at the first name that was taken, so its `down`
+  removes one container of the other pod, and the next `up` stops at the next one. So `down` and `gc` then leave the mark and
+  remove only the home next to it, under the lock. For the next `up` in any home it is a mark that does not say where its pod
+  is, and gives the caution. The mark goes with a pod that came up whole, or with the worktree. The price is one caution too
+  many after both pods are gone, also if it was a `down` that did not finish: `pod.json` does not tell the two apart by then.
 - **The caution in the other direction.** The first home may still have its pod, whose mark was replaced: one of 0.4.0, or one
   whose home was out of reach during `up --replace-mark`. The `down` of the second pod, which the first home advises, then
   removes the containers of the first. The caution in the `pod.json` of the second pod tells that it is so, and every hint of
-  the first home says it before that advice. If the second pod cannot be read, or the first has no mark on record, the hint
-  says that it may be so.
+  the first home that gives this advice says it before. If the second pod cannot be read, or the first has no mark on
+  record, such a hint says that it may be so. (`up` and `exec` do not give the advice if the second pod cannot be read.)
 - **The pod of an earlier worktree.** `down` and `gc` refuse, too (`other_home`), if the mark at the worktree is that of another
   home, or may be. If the directory of the worktree is gone, the recorded git directory is looked at, where the mark may
   still be; there a mark for a pod with another id is one of a worktree elsewhere, and does not count. `exec`, `up` and
@@ -793,10 +798,11 @@ reserves, writes or runs anything, and again right before it writes its own; a t
 - **The way out for such a pod** is the end of the other one: after its `down`, with its home, there is no mark and there are no
   containers, and `down` or `gc` goes on. Until then the record does no harm to the other pod, but it keeps its ports, counts
   for `max_pods`, and services of it that still run are not stopped: a `down` in part would be one more state to explain, and
-  the way out stops them. If the other home is gone for good,
-  `up --replace-mark` takes its mark away and keeps the caution with the pod, before it answers `down_first`: otherwise `up` and
-  `down` would send the user to each other. Rejected: an option of `down` that drops a record without its commands. It would
-  leave behind whatever else they made, and nobody could tell what that is.
+  the way out stops them. If the other home is gone for good, `up --replace-mark` notes that next to its mark and keeps the
+  caution with the pod, before it answers `down_first`: otherwise `up` and `down` would send the user to each other. From then
+  on the mark gives the caution without the option, also after that `down`. If its pod is found after all, `up` and `down`
+  refuse as ever. Rejected: an option of `down` that drops a record without its commands. It would leave behind whatever else
+  they made, and nobody could tell what that is.
 - **No home recorded** (0.4.0 or earlier, a damaged file, or a home whose path is not Unicode): a caution, as nothing can be
   looked up. An `up` of a pod that is there records the home if that is missing or another one, so existing pods are
   protected after their next `up`.

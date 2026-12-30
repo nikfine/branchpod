@@ -88,7 +88,9 @@ fn eligible(meta: &PodMeta, resources: &[ResourceState]) -> Result<bool> {
         main_checkout: meta.main_checkout.clone(),
     };
     ensure!(
-        worktree::canonical(&wt.root)? == wt.root && wt.is_there() && mark.is_on(&wt)?,
+        worktree::canonical(&wt.root)? == wt.root
+            && wt.is_there()
+            && mark.is_on(&wt)? == Some(true),
         "cannot verify original worktree"
     );
     Ok(true)

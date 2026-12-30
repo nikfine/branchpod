@@ -74,9 +74,9 @@ impl Mark {
         Ok(())
     }
 
-    /// Whether `wt` has this mark.
-    pub(crate) fn is_on(&self, wt: &Worktree) -> Result<bool> {
-        self.is_in(&wt.git_dir()?.join(NAME))
+    /// Whether `wt` has this mark; `None` if it has none.
+    pub(crate) fn is_on(&self, wt: &Worktree) -> Result<Option<bool>> {
+        Ok(read(&wt.git_dir()?.join(NAME))?.map(|text| self.is(&text)))
     }
 
     /// A mark inside a missing worktree went with it. Never follow its path back into a new one.
@@ -89,6 +89,18 @@ impl Mark {
 
     /// Removes the mark; nothing to do if it is gone, or another one is in its place. Takes the [`lock`].
     pub(crate) fn remove(&self) -> Result<()> {
+        self.clear(false)
+    }
+
+    /// Instead of [`Mark::remove`] for a pod with a caution whose `up` did not finish: it stopped at the first
+    /// name that was taken, so more may be left of the other pod than its teardown has removed. Without its
+    /// home the mark is one that says nothing but that, to the next `up` in any home. A pod that is whole
+    /// takes it along in the end.
+    pub(crate) fn leave(&self) -> Result<()> {
+        self.clear(true)
+    }
+
+    fn clear(&self, only_origin: bool) -> Result<()> {
         let _lock = lock(&self.git_dir())?;
         // Of a write that was interrupted, maybe halfway. The second file is written under the lock only.
         let tmp = self.path.with_file_name(format!("{NAME}.tmp"));
@@ -96,7 +108,7 @@ impl Mark {
             let _ = fsutil::remove_file_if_exists(&tmp);
         }
         let _ = remove(&self.path.with_file_name(format!("{ORIGIN_NAME}.tmp")));
-        if self.is_in(&self.path)? {
+        if !only_origin && self.is_in(&self.path)? {
             remove(&self.path)?;
         }
         // Last: as long as the mark is there, it can be told whose it is.
@@ -165,6 +177,9 @@ struct Origin {
     pod: String,
     /// Without links, short names or another case: a link may be gone or lead elsewhere later.
     home: String,
+    /// The user has said that the pod is gone for good, see [`discard`]. That is asked once.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    given_up: bool,
 }
 
 impl Origin {
@@ -174,6 +189,7 @@ impl Origin {
             mark: mark.id.clone(),
             pod: pod.to_owned(),
             home: home_of(store).to_str()?.to_owned(),
+            given_up: false,
         })
     }
 
@@ -235,8 +251,9 @@ pub(crate) struct OtherHome {
     pub(crate) stale: Option<PathBuf>,
 }
 
-const MADE_OVER: &str = "that pod was made over the mark of another pod, perhaps the one of this home: its \
-                         teardown may remove the containers of this one, with their data. Save that first";
+const MADE_OVER: &str = "that pod was made over the mark of an earlier one, perhaps the one of this home: its \
+                         teardown may remove the containers of the earlier one, with their data. Save that \
+                         first";
 const MAY_BE_OVER: &str = "that pod may have been made over the one of this home: its teardown may then \
                            remove the containers of this one, with their data. Save that first";
 
@@ -298,7 +315,7 @@ pub(crate) fn check(git_dir: &Path, store: &Store, replace: bool) -> Result<Opti
         Ok(Some(meta)) if own || copied(&meta) => return Ok(None),
         Ok(None) if own => return Ok(None),
         Ok(Some(meta)) => (Ok(meta.worktree), meta.caution.map(|_| MADE_OVER)),
-        Err(reason) if !own && !replace => (Err(reason), None),
+        Err(reason) if !own && !replace && !origin.given_up => (Err(reason), None),
         Ok(None) | Err(_) => {
             return Ok(Some(format!(
                 "the worktree had the mark of another pod, {} in the branchpod home {}, which was not \
@@ -357,7 +374,8 @@ pub(crate) fn before_down(store: &Store, meta: &PodMeta) -> Result<(bool, Option
 }
 
 /// For `up --replace-mark` where `meta` is the pod of an earlier worktree: `down` has to come first, and
-/// would stop at the mark that is there now. So that goes, and what to think of is kept with the pod.
+/// would stop at the mark that is there now. That stays, as the `up` after it has to give the caution again,
+/// but keeps nobody off any more, unless its pod is found after all.
 pub(crate) fn discard(git_dir: &Path, store: &Store, meta: &PodMeta) -> Result<()> {
     let _lock = lock(git_dir)?;
     if let caution @ Some(_) = check(git_dir, store, true)? {
@@ -365,8 +383,11 @@ pub(crate) fn discard(git_dir: &Path, store: &Store, meta: &PodMeta) -> Result<(
             caution,
             ..meta.clone()
         })?;
-        remove(&git_dir.join(NAME))?;
-        remove(&git_dir.join(ORIGIN_NAME))?;
+        let path = git_dir.join(ORIGIN_NAME);
+        if let Some(mut origin) = Origin::read(&path)? {
+            origin.given_up = true;
+            origin.write(&path)?;
+        }
     }
     Ok(())
 }
@@ -467,6 +488,15 @@ mod tests {
             assert_eq!(left(), count, "{name} {text}");
         }
 
+        // Left without its home, any number of times, and never that of another one.
+        one.write("p", &store).unwrap();
+        fs::write(dir.join(format!("{NAME}.tmp")), "1").unwrap();
+        for mark in [&two, &one, &one] {
+            mark.leave().unwrap();
+            assert!(one.is_in(&path).unwrap());
+            assert_eq!(left(), if mark.id == "2" { 3 } else { 1 });
+        }
+
         // An older version has removed the mark alone.
         one.write("p", &store).unwrap();
         fs::remove_file(&path).unwrap();
@@ -501,6 +531,7 @@ mod tests {
             mark: "1".into(),
             pod: "p".into(),
             home: home.to_str().unwrap().into(),
+            given_up: false,
         };
         let store = Store::at(dir.path().join("home"));
         assert!(origin(dir.path().join("other").join("..").join("home")).is_of(&store));
@@ -508,22 +539,24 @@ mod tests {
     }
 
     #[test]
-    fn a_mark_is_removed_under_the_lock() {
-        let dir = tempfile::tempdir().unwrap();
-        let mark = Mark::new("p", dir.path());
-        mark.write("p", &Store::at(dir.path().join("home")))
-            .unwrap();
-        let held = lock(dir.path()).unwrap();
-        std::thread::scope(|s| {
-            let removing = s.spawn(|| mark.remove());
-            std::thread::sleep(Duration::from_millis(50));
-            assert!(mark.path.exists());
-            drop(held);
-            removing.join().unwrap().unwrap();
-        });
-        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
-        // Its git directory is gone.
-        Mark::new("p", &dir.path().join("gone")).remove().unwrap();
+    fn a_mark_is_removed_or_left_under_the_lock() {
+        for (change, left) in [(Mark::leave as fn(&Mark) -> _, 1), (Mark::remove, 0)] {
+            let dir = tempfile::tempdir().unwrap();
+            let mark = Mark::new("p", dir.path());
+            mark.write("p", &Store::at(dir.path().join("home")))
+                .unwrap();
+            let held = lock(dir.path()).unwrap();
+            std::thread::scope(|s| {
+                let changing = s.spawn(|| change(&mark));
+                std::thread::sleep(Duration::from_millis(50));
+                assert!(mark.path.exists() && mark.origin_path().exists());
+                drop(held);
+                changing.join().unwrap().unwrap();
+            });
+            assert_eq!(fs::read_dir(dir.path()).unwrap().count(), left);
+            // Its git directory is gone.
+            change(&Mark::new("p", &dir.path().join("gone"))).unwrap();
+        }
     }
 
     #[test]

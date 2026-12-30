@@ -310,10 +310,16 @@ fn same_worktree(meta: &PodMeta, wt: &Worktree) -> Result<()> {
         None => Err(down_first(
             "it was created by a version of branchpod that did not mark its worktree",
         )),
-        Some(mark) if mark.is_on(wt)? => Ok(()),
-        Some(_) => Err(down_first(
-            "the worktree does not have the mark of the pod: it is probably a new one at the same path",
-        )),
+        Some(mark) => match mark.is_on(wt)? {
+            Some(true) => Ok(()),
+            Some(false) => Err(down_first(
+                "the worktree has the mark of another pod: one that was made over this one, or in a new \
+                 worktree at the same path",
+            )),
+            None => Err(down_first(
+                "the worktree does not have the mark of the pod: it is probably a new one at the same path",
+            )),
+        },
     }
 }
 
