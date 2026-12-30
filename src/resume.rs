@@ -17,6 +17,7 @@ use anyhow::{Context, Result, anyhow, bail};
 
 use crate::config::{Config, ReadinessSpec};
 use crate::ledger::{Kind, ResourceState, Status};
+use crate::mark;
 use crate::pod::{PodMeta, Store, Unfinished};
 use crate::supervisor::{self, Launcher};
 use crate::up::{self, Item, Journal, Outcome, Report};
@@ -32,6 +33,8 @@ pub(crate) struct DownFirst {
     pub(crate) listing: Option<String>,
     /// All that is wrong is that the config is another one: the pod may well be in use.
     pub(crate) config_changed: bool,
+    /// What to think of before `bp down`, see [`before_down`].
+    pub(crate) caution: Option<String>,
 }
 
 impl fmt::Display for DownFirst {
@@ -69,6 +72,23 @@ pub(crate) fn down_first(reason: impl Into<String>) -> anyhow::Error {
         ..DownFirst::default()
     }
     .into()
+}
+
+/// For an `error` that may advise `bp down` of pod `id`: with what to think of before that. If it would hit
+/// the pod of another home, that is the error instead.
+pub(crate) fn before_down(mut error: anyhow::Error, store: &Store, id: &str) -> anyhow::Error {
+    let Some(refusal) = error.downcast_mut::<DownFirst>() else {
+        return error;
+    };
+    let look = || match store.meta(id)? {
+        Some(meta) => mark::before_down(store, &meta),
+        None => Ok((false, None)),
+    };
+    match look() {
+        Ok((_, caution)) => refusal.caution = caution,
+        Err(e) => return e,
+    }
+    error
 }
 
 /// What to do about a command of the pod.
@@ -155,6 +175,8 @@ pub(crate) fn resume(
         let text = if e.is::<Hangs>() || e.is::<supervisor::Denied>() {
             // `down` would wait for the supervisor, or not be let through either.
             format!("pod {id} is not up again")
+        } else if let Some(caution) = &report.pod.caution {
+            format!("pod {id} is not up again; before you take it down: {caution}")
         } else {
             let path = up::quote(&wt.root);
             format!("pod {id} is not up again (`branchpod down {path}` removes it)")

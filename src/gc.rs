@@ -283,6 +283,7 @@ mod tests {
                 mark: None,
                 config_hash: None,
                 plugins: BTreeMap::new(),
+                caution: None,
             })
             .unwrap();
         assert!(
@@ -306,6 +307,7 @@ mod tests {
             mark: None,
             config_hash: None,
             plugins: BTreeMap::new(),
+            caution: None,
         };
         store.write_meta(&meta).unwrap();
         let first = read_meta(&store, &id).unwrap();

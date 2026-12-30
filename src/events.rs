@@ -882,6 +882,7 @@ mod tests {
             mark: None,
             config_hash: None,
             plugins: BTreeMap::new(),
+            caution: None,
         }
     }
 

@@ -758,35 +758,52 @@ checkouts, `clean`, `gc`, `prune` and `repair`, and go with `git worktree remove
 **The mark of another home** (#152). The id of a pod depends only on the path of the worktree, so it is the same in every
 home, and so are the names of containers. A second home used to replace the mark, fail as the name was taken, advise
 `down`, and that removed the container of the first pod with its data. Now `up` looks whose mark there is before it
-reserves, writes or runs anything, and again right before it writes its own.
+reserves, writes or runs anything, and again right before it writes its own; a teardown looks before it removes anything.
 
 - **Refused** (`other_home`) if the home it names has a pod with this mark. Nothing is recorded, so no `down` is needed. The
   message names the home and never shows a `branchpod down` to copy, which would run with the wrong one. It takes precedence
   over `down_first`: a home may still have the pod of an earlier worktree at the path, and its `down` would hit the
   containers that are there now.
-- **The format.** Versions up to 0.4.0 compare the whole mark with the id, so the mark stays as it was, `pod.json` too, and
-  each version takes down the pods of the other. The home is in a file of its own, JSON with the id of the mark, the id of
-  the pod, the canonical path of the home and what identifies the directory it is in. It counts only next to the mark it
-  names: 0.4.0 leaves it behind or puts another mark next to it. It is written before the mark and removed after it.
-- **Gone** means that the pod is not in that home, or the home is not there, and that this is the place that was meant: the
-  directory around the home is the one recorded, by inode or file index and time of creation. The mark is then replaced
-  without a word, as before. The path alone would not do: without its drive, in a container or in another WSL
-  distribution there is often a directory of that name, too. For the same reason an empty home counts as unknown.
-- **Unknown** is everything else: no access, a damaged record, a path of another system, another directory around the home.
-  `up` refuses, as data could be lost, and `up --replace-mark` goes on. The option does not override a pod that is found, so
-  that an agent which adds it to every call does no harm. Rejected: an environment variable (it would stay set), and
-  deleting the mark by hand (state of ours).
-- **No home recorded** (0.4.0 or earlier, or a home whose path is not Unicode): a warning, as nothing can be looked up. If
-  `up` then fails midway, the hint has it before the advice to run `down`. An `up` of a pod that is there records the home if
-  that is missing or another one, so existing pods are protected after their next `up`.
-- **One home under two spellings** is one: links, short names, case and relative paths are resolved before the path is
-  recorded, and the directories are compared, not just the paths. With one home nothing is refused, also after its
-  state was lost or the worktree was moved, and nothing is said, unless the lost state was of 0.4.0. The price: the same
-  path in two systems is taken for one home.
+- **The format.** Versions up to 0.4.0 compare the whole mark with the id, so the mark stays as it was, and each version
+  takes down the pods of the other. The home is in a file of its own, JSON with the id of the mark, the id of the pod and
+  the canonical path of the home. It counts only next to the mark it names: 0.4.0 leaves it behind or puts another mark next
+  to it. It is written before the mark and removed after it. A few KB of it are read at most.
+- **Gone** means only that the home is there, has its `pods/`, and does not have this pod. A home that ever had a pod keeps
+  that directory, and other commands do not create it, so a bare mount point is not taken for the home.
+- **Unknown** is everything else: a home that is not there, no access, a damaged `pod.json`, a path of another system. `up`
+  refuses, as data could be lost, and `up --replace-mark` goes on. So a home that was really deleted costs one more option.
+  Rejected: to tell a deleted home from one that is out of reach by the identity of the directory around it (inode, time of
+  creation). Not every file system has these, and a wrong guess costs data. Also rejected: an environment variable (it would
+  stay set), and deleting the mark by hand (state of ours).
+- **The option** does not override a pod that is found. It is not harmless for one that is only out of reach: the pods share
+  the names, so `down` of the new one removes the containers of the other. An agent must not add it by itself.
+- **The caution.** Whenever `up` passes over the mark of another home, it says so and names the home: in `warnings`, and before
+  each advice to run `down` (`incomplete`, `down_first`, a `down` that left something, `status`). It is kept in `pod.json`, as the
+  mark is replaced by then; 0.4.0 ignores it and loses it when it rewrites the file.
+- **The pod of an earlier worktree.** `down` and `gc` refuse, too (`other_home`), if the mark at the worktree is that of another
+  home, or may be. If the directory of the worktree is gone, the recorded git directory is looked at, where the mark may
+  still be; there a mark for a pod with another id is one of a worktree elsewhere, and does not count. `exec`, `up` and
+  `status` do not advise `down` then.
+- **The way out for such a pod** is the end of the other one: after its `down`, with its home, there is no mark and there are no
+  containers, and `down` or `gc` goes on. Until then the record does no harm. If the other home is gone for good,
+  `up --replace-mark` takes its mark away and keeps the caution with the pod, before it answers `down_first`: otherwise `up` and
+  `down` would send the user to each other. Rejected: an option of `down` that drops a record without its commands. It would
+  leave behind whatever else they made, and nobody could tell what that is.
+- **No home recorded** (0.4.0 or earlier, a damaged file, or a home whose path is not Unicode): a caution, as nothing can be
+  looked up. An `up` of a pod that is there records the home if that is missing or another one, so existing pods are
+  protected after their next `up`.
+- **One home** has nothing refused, also after its state was lost or the worktree or the home was moved: a pod of this home with
+  the mark is looked for first, whatever its id. One home under two spellings is one: links, short names, case and relative
+  paths are resolved before the path is recorded, and the directories are compared, not just the paths. If the home has no
+  `pods/` any more, there is the same caution, as its drive may not be mounted. The price: the same path in two systems is
+  taken for one home.
+- **A copy of a main checkout** has the mark in its `.git`. If the mark is still where the pod recorded it, and that is another
+  file, the copy may have a pod of its own: with another path it has another id.
 - **Two `up` with different homes at once.** The pod lock is in the home, so there is another one around looking and
   writing: on the git directory itself on Unix, on a file in it that the system deletes with its handle on Windows. The
   second one then finds the mark of the first and is refused. Without support by the file system there is no lock: that is no
   reason to refuse `up`.
+  `down` takes the lock to remove a mark, so that it cannot remove what another home writes at that moment.
 - **What cannot be mended:** a second pod that an older version made over the first. Its home does not know of the other, and
   the mark of that is overwritten. `down` cannot warn, and a warning at every `down` would be noise.
 - Rejected: other names per home (`pod.id` is public and in labels), and a registry of homes (one more place for state, and
@@ -1004,7 +1021,7 @@ The documents are in [commands.md](../commands.md#json). The rules behind them:
   | `config_invalid` | correct the configuration |
   | `limit_reached` | free capacity before creating a new pod (exit 6) |
   | `down_first` | `down`, then `up`: refused, nothing was created |
-  | `other_home` | use the home that has the pod, no `down` in this one: refused, nothing was created |
+  | `other_home` | use the home that has the pod, no `down` in this one: refused, nothing was created or removed |
   | `incomplete` | fix the cause, then `down`, then `up`: stopped midway |
   | `failed` | read the message; also for a supervisor that hangs, as `down` would wait for it and is not needed, or that denies access |
 
@@ -1102,8 +1119,8 @@ The [Orca plugin](../../integrations/orca/README.md) (#28) set these rules, whic
 - Without `events` it still works, looking at the pods when asked.
 - An editor may keep variables of the user's shell from its plugins. With another `BRANCHPOD_HOME` or another Docker a
   `down` can hit what belongs to another pod, as the pods of a worktree have the same id in every home. So both can be set
-  for the plugin, and it runs nothing while a setting is wrong. `up` refuses a worktree with a pod in another home (see
-  "The mark"), but not one that uses another Docker.
+  for the plugin, and it runs nothing while a setting is wrong. `up` and `down` refuse a worktree with a pod in another home
+  (see "The mark"), but not one that uses another Docker.
 - `tests/recorded.rs` holds this build to the documents that the tests of the plugin play.
 
 ## Implementation

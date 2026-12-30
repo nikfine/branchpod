@@ -51,19 +51,6 @@ pub(crate) fn file_identity(f: &fs::File) -> io::Result<(u32, u32, u32)> {
     ))
 }
 
-/// Tells the directory `dir` from any other that is at its path at another time or on another system, and
-/// stays the same after a reboot.
-pub(crate) fn place(dir: &Path) -> io::Result<String> {
-    let id = identity(dir)?;
-    // Without the number of the device, which may be another one after each boot.
-    #[cfg(unix)]
-    let id = id.1;
-    // Inode numbers alone repeat: the root of every ext4 drive has the same.
-    let created = dir.symlink_metadata()?.created().ok();
-    let created = created.and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok());
-    Ok(format!("{id:?} {}", created.unwrap_or_default().as_nanos()))
-}
-
 /// Takes the lock of the directory `dir` until the file is dropped; `None` if somebody else has it.
 /// Leaves nothing behind.
 #[cfg(unix)]

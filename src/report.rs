@@ -33,7 +33,7 @@ pub(crate) enum Code {
     LimitReached,
     /// `up` refused, and nothing was created: `down`, then `up`.
     DownFirst,
-    /// `up` refused, and nothing was created: use the home that has the pod.
+    /// `up` or a teardown refused, and nothing was touched: use the home that has the pod.
     OtherHome,
     /// `up` stopped midway: fix the cause, then `down`, then `up`.
     Incomplete,
@@ -63,6 +63,11 @@ impl Code {
     }
 }
 
+/// What goes before the advice to run `bp down`.
+pub(crate) fn caution(text: Option<&String>) -> String {
+    text.map(|text| format!("{text}\n")).unwrap_or_default()
+}
+
 /// The `error` of a document.
 #[derive(Debug, Serialize)]
 pub(crate) struct Failure {
@@ -90,7 +95,7 @@ impl Failure {
             } else {
                 format!("{error:#}")
             },
-            hint: None,
+            hint: error.downcast_ref().and_then(stale),
         }
     }
 
@@ -105,19 +110,21 @@ impl Failure {
                 format!("free capacity or take an unused pod down: branchpod down <path>\n{again}")
             }
             Code::DownFirst => {
-                let cost = match error.downcast_ref::<resume::DownFirst>() {
+                let refusal = error.downcast_ref::<resume::DownFirst>();
+                let cost = match refusal {
                     Some(refusal) if refusal.config_changed => {
                         " (this deletes edited copies and whatever its commands created)"
                     }
                     _ => "",
                 };
-                format!("take the pod down first{cost}: branchpod down {path}\n{again}")
+                let caution = caution(refusal.and_then(|refusal| refusal.caution.as_ref()));
+                format!("{caution}take the pod down first{cost}: branchpod down {path}\n{again}")
             }
             Code::OtherHome => {
                 // No `branchpod down` to copy: it would run with the home that is set now.
                 let other = error.downcast_ref::<OtherHome>();
                 let home = other.map(|o| up::quote(&o.home)).unwrap_or_default();
-                if other.is_some_and(OtherHome::is_certain) {
+                if other.is_some_and(|other| other.found.is_ok()) {
                     format!(
                         "to use that pod, set BRANCHPOD_HOME to {home} and run it again\n\
                          for a pod in this home instead, first take that one down with BRANCHPOD_HOME set \
@@ -133,8 +140,7 @@ impl Failure {
             }
             Code::Incomplete => {
                 let failed = error.downcast_ref::<up::Failed>();
-                let caution = failed.and_then(|failed| failed.caution);
-                let caution = caution.map(|text| format!("{text}\n")).unwrap_or_default();
+                let caution = caution(failed.and_then(|failed| failed.caution.as_ref()));
                 let cause = match failed {
                     Some(failed) if failed.error.is::<supervisor::Denied>() => format!(
                         "run both commands {}: first take the pod down",
@@ -161,6 +167,32 @@ impl Failure {
             ..failure
         }
     }
+}
+
+/// What to do about a pod of this home that is not taken down because of the other one. `None` if that
+/// was not about to be done.
+pub(crate) fn stale(other: &OtherHome) -> Option<String> {
+    let root = other.stale.as_ref()?;
+    let (home, path) = (up::quote(&other.home), up::quote(root));
+    // Here as well no `branchpod down` to copy.
+    let left = format!(
+        "leave the pod of this home as it is: it is of an earlier worktree, and its teardown could remove \
+         the containers of the other pod\n\
+         once that one was taken down, with BRANCHPOD_HOME set to {home}, the pod of this home can be, too"
+    );
+    Some(if other.found.is_ok() {
+        left
+    } else if root.exists() {
+        format!(
+            "{left}\nif that home is gone for good, take its mark away first: \
+             branchpod up --replace-mark {path}"
+        )
+    } else {
+        format!(
+            "{left}\nif that home is gone for good, take its mark away first: \
+             run `git worktree prune` in the repository"
+        )
+    })
 }
 
 /// The `pod` of a document.

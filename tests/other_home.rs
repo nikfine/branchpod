@@ -20,7 +20,8 @@ struct Setup {
 }
 
 impl Setup {
-    /// The command fails if its "container" is there already, as `docker run --name` does.
+    /// The command fails if its "container" is there already, as `docker run --name` does. It can be
+    /// neither started nor destroyed while there is a file `stuck`.
     fn new() -> Setup {
         let tmp = tempfile::tempdir().unwrap();
         let base = dunce::canonicalize(tmp.path()).unwrap();
@@ -43,6 +44,10 @@ impl Setup {
         let main = self.base.join("main");
         let path = self.worktree.to_str().unwrap();
         git(&main, &["worktree", "add", "-q", "--detach", path]);
+        self.configure();
+    }
+
+    fn configure(&self) {
         let script = |windows: &str, unix: &str| {
             if cfg!(windows) {
                 json!(["cmd", "/d", "/c", windows])
@@ -55,12 +60,14 @@ impl Setup {
             "if [ -e ../bp-{{pod.id}} ]; then echo name taken >&2; exit 1; fi; echo data > ../bp-{{pod.id}}",
         );
         let destroy = script(
-            "if exist ..\\bp-{{pod.id}} del ..\\bp-{{pod.id}}",
-            "rm -f ../bp-{{pod.id}}",
+            "if exist ..\\stuck (exit 1) else if exist ..\\bp-{{pod.id}} del ..\\bp-{{pod.id}}",
+            "[ ! -e ../stuck ] && rm -f ../bp-{{pod.id}}",
         );
+        let start = script("if exist ..\\stuck exit 1", "[ ! -e ../stuck ]");
         let config = format!(
             "version = 1\n[port.web]\nrange = [41000, 41999]\n\
-             [[command]]\nname = 'app'\ncreate = {create}\ndestroy = {destroy}\n"
+             [[command]]\nname = 'app'\ncreate = {create}\nstart = {start}\n\
+             destroy = {destroy}\n"
         );
         fs::write(self.worktree.join("branchpod.toml"), config).unwrap();
     }
@@ -117,15 +124,81 @@ impl Setup {
         (message, hint)
     }
 
-    /// Without a word about the pod that was there before; and leaves nothing.
-    fn takes_over(&self, home: &Path, args: &[&str]) {
+    /// Refused, whatever the command, with its hint; neither the pods nor the worktree have changed.
+    fn refused_and_unchanged(&self, home: &Path, args: &[&str], other: &Path) -> String {
+        let state = || {
+            let mut all = contents(&self.base);
+            // Locks and logs of the commands themselves.
+            all.retain(|path, _| {
+                let own = |name: &str| path.starts_with(home.join(name));
+                !own("runs") && !own("locks") && !own("reservations") && !own("failures")
+            });
+            all
+        };
+        let before = state();
+        let (code, document) = self.json(home, args);
+        let error = &document["error"];
+        assert_eq!(
+            (code, &error["code"]),
+            (1, &json!("other_home")),
+            "{document:#}"
+        );
+        let text = |key: &str| error[key].as_str().unwrap().to_owned();
+        let other = other.to_str().unwrap();
+        assert!(text("message").contains(other) && text("hint").contains(other));
+        assert!(!text("hint").contains("branchpod down"), "{document:#}");
+        let after = state();
+        let changed: Vec<_> = after
+            .iter()
+            .filter(|(k, v)| before.get(*k) != Some(v))
+            .collect();
+        assert!(
+            changed.is_empty() && after.len() == before.len(),
+            "{changed:?}"
+        );
+        text("hint")
+    }
+
+    /// Leaves nothing. If `other` may still have the pod that was there before, that is said once;
+    /// otherwise there is no word about it.
+    fn takes_over(&self, home: &Path, args: &[&str], other: Option<&Path>) {
         let up = self.created(home, args);
-        assert_eq!(up["warnings"], json!([]));
-        assert_eq!(self.json(home, &["up"]).1["outcome"], "already_up");
+        match other {
+            Some(other) => {
+                assert_eq!(up["warnings"].as_array().unwrap().len(), 1, "{up:#}");
+                warns_of(&up["warnings"][0], other);
+            }
+            None => assert_eq!(up["warnings"], json!([])),
+        }
+        let (_, up) = self.json(home, &["up"]);
+        assert_eq!(
+            (&up["outcome"], &up["warnings"]),
+            (&json!("already_up"), &json!([]))
+        );
         assert_eq!(self.json(home, &["down"]).1["outcome"], "clean");
         let left: Vec<_> = contents(&self.git_dir()).into_keys().collect();
         let ours = |path: &&PathBuf| path.to_str().unwrap().contains(".branchpod");
         assert_eq!(left.iter().find(ours), None);
+    }
+
+    /// Its worktree was removed without `down`, with its containers, and there is another one at the path.
+    fn stale_pod(&self, home: &Path) {
+        self.created(home, &["up"]);
+        self.remove_containers();
+        self.replace_worktree();
+    }
+
+    fn replace_worktree(&self) {
+        let path = self.worktree.to_str().unwrap();
+        git(&self.home("main"), &["worktree", "remove", "--force", path]);
+        self.add_worktree();
+    }
+
+    fn move_worktree(&mut self) {
+        let new = self.home("moved");
+        let (from, to) = (self.worktree.to_str().unwrap(), new.to_str().unwrap());
+        git(&self.home("main"), &["worktree", "move", from, to]);
+        self.worktree = new;
     }
 
     /// The stand-ins for containers.
@@ -144,6 +217,25 @@ impl Setup {
 
 fn a_home(s: &Setup) -> PathBuf {
     s.home("home-a")
+}
+
+fn pod_dir(home: &Path) -> PathBuf {
+    let mut pods = fs::read_dir(home.join("pods")).unwrap();
+    pods.next().unwrap().unwrap().path()
+}
+
+/// `text` says that `home` may still have the pod whose mark was passed over.
+fn warns_of(text: &Value, home: &Path) {
+    let text = text.as_str().unwrap();
+    assert!(text.contains("had the mark of another pod"), "{text}");
+    assert!(text.contains(home.to_str().unwrap()), "{text}");
+}
+
+/// The same, before it advises `down`.
+fn warns_before_down(hint: &Value, home: &Path) {
+    let text = hint.as_str().unwrap();
+    let (before, _) = text.split_once("branchpod down").expect(text);
+    warns_of(&json!(before), home);
 }
 
 /// Everything below `dir`.
@@ -213,37 +305,24 @@ fn a_worktree_with_a_pod_in_another_home_is_refused_and_nothing_is_lost() {
     assert!(s.containers().is_empty());
 
     // The other home may have it now, and nothing is said about the first.
-    s.takes_over(&b, &["up"]);
+    s.takes_over(&b, &["up"], None);
 }
 
+/// The home is there, and does not have the pod.
 #[test]
-fn a_home_or_a_pod_that_is_gone_does_not_keep_the_worktree() {
-    for gone in ["home", "home, but used since", "pod"] {
-        let s = Setup::new();
-        let (a, b) = (s.home("home-a"), s.home("home-b"));
-        s.created(&a, &["up"]);
-        s.remove_containers();
-        if gone == "pod" {
-            fs::remove_dir_all(a.join("pods")).unwrap();
-        } else {
-            fs::remove_dir_all(&a).unwrap();
-        }
-        if gone.contains("used") {
-            assert_eq!(s.json(&a, &["status"]).1["pod"], Value::Null);
-            assert!(a.exists());
-        }
-        s.takes_over(&b, &["up"]);
-    }
+fn a_pod_that_is_gone_does_not_keep_the_worktree() {
+    let s = Setup::new();
+    let (a, b) = (a_home(&s), s.home("home-b"));
+    s.created(&a, &["up"]);
+    s.remove_containers();
+    fs::remove_dir_all(pod_dir(&a)).unwrap();
+    s.takes_over(&b, &["up"], Some(&a));
 }
 
 /// The user has to say that the pod is gone. One that is found is never passed over.
 #[test]
 fn a_home_that_cannot_be_judged_keeps_the_worktree_until_the_user_says_otherwise() {
     type Break = fn(&Setup, &Path);
-    let pod_dir = |a: &Path| {
-        let mut pods = fs::read_dir(a.join("pods")).unwrap();
-        pods.next().unwrap().unwrap().path()
-    };
     let of_another_system = if cfg!(windows) {
         "/home/u/bp"
     } else {
@@ -258,11 +337,27 @@ fn a_home_that_cannot_be_judged_keeps_the_worktree_until_the_user_says_otherwise
         fs::rename(a, s.home("away")).unwrap();
         fs::create_dir(a).unwrap();
     };
+    let deleted: Break = |_, a| fs::remove_dir_all(a).unwrap();
+    // Any command writes its log there.
+    let used_since: Break = |s, a| {
+        fs::remove_dir_all(a).unwrap();
+        assert_eq!(s.json(a, &["status"]).1["pod"], Value::Null);
+        assert!(a.exists());
+    };
+    let copy_deleted: Break = |s, a| {
+        fs::rename(a, s.home("away")).unwrap();
+        copy(&s.home("away"), a);
+        assert_eq!(s.json(a, &["up"]).1["outcome"], "already_up");
+        fs::remove_dir_all(a).unwrap();
+    };
     let nothing: Break = |_, _| {};
     for (what, change) in [
         ("not mounted", not_mounted),
         ("another drive", another_drive),
         ("not mounted at the home", not_mounted_at_the_home),
+        ("deleted", deleted),
+        ("used since", used_since),
+        ("a copy that was deleted", copy_deleted),
         ("damaged", nothing),
         ("without pod.json", nothing),
         ("another system", nothing),
@@ -293,7 +388,7 @@ fn a_home_that_cannot_be_judged_keeps_the_worktree_until_the_user_says_otherwise
         assert!(hint.contains("branchpod up --replace-mark "), "{hint}");
         assert!(contents(&s.git_dir()) == before, "{what}");
         assert!(s.containers().is_empty(), "{what}");
-        s.takes_over(&b, &["up", "--replace-mark"]);
+        s.takes_over(&b, &["up", "--replace-mark"], Some(&other));
     }
 }
 
@@ -316,13 +411,22 @@ fn a_mark_without_a_home_is_replaced_with_a_warning() {
     warned(&json!(hint.lines().next()));
 
     // Or it has put its mark in the place of one of this version, whose home then says nothing.
-    for replaced in [false, true] {
+    // The same for a file that is damaged, or much too long, of which only the start is read.
+    for what in ["none", "of another mark", "damaged", "too long"] {
         let s = Setup::new();
         s.created(a_home(&s), &["up"]);
-        if replaced {
-            fs::write(s.git_dir().join(".branchpod"), "0123456789abcdef\n").unwrap();
-        } else {
-            fs::remove_file(s.git_dir().join(".branchpod-home")).unwrap();
+        let origin = s.git_dir().join(".branchpod-home");
+        match what {
+            "none" => fs::remove_file(origin).unwrap(),
+            "of another mark" => {
+                fs::write(s.git_dir().join(".branchpod"), "0123456789abcdef\n").unwrap();
+            }
+            "damaged" => fs::write(origin, "{").unwrap(),
+            _ => {
+                let text = " ".repeat(1 << 20) + &fs::read_to_string(&origin).unwrap();
+                serde_json::from_str::<Value>(&text).unwrap();
+                fs::write(origin, text).unwrap();
+            }
         }
         s.remove_containers();
         let up = s.created(s.home("home-b"), &["up"]);
@@ -352,7 +456,7 @@ fn version_0_4_0_can_read_the_mark() {
     assert_eq!(s.json(a_home(&s), &["down"]).0, 0);
     assert!(!stale.exists() && !mark.exists());
     fs::write(&stale, left).unwrap();
-    s.takes_over(&s.home("home-b"), &["up"]);
+    s.takes_over(&s.home("home-b"), &["up"], None);
     assert!(!stale.exists());
 }
 
@@ -400,10 +504,7 @@ fn another_spelling_of_the_home_is_the_same_home() {
             assert!(cfg!(target_os = "linux") && spelled == "case");
             continue;
         }
-        let (old, new) = (s.worktree.clone(), s.home("moved"));
-        let (from, to) = (old.to_str().unwrap(), new.to_str().unwrap());
-        git(&s.home("main"), &["worktree", "move", from, to]);
-        s.worktree = new;
+        s.move_worktree();
         let up = s.created(&other, &["up"]);
         assert_eq!(up["warnings"], json!([]), "{spelled}");
         assert_eq!(s.json(&home, &["down"]).1["outcome"], "clean");
@@ -425,24 +526,331 @@ fn a_home_is_recorded_without_the_links_that_lead_to_it() {
     s.refused(s.home("home-b"), &["up"], &home);
 }
 
-/// This home has a pod of an earlier worktree at the path. Its `down` would remove what is there now.
+/// The home itself was moved as well, or version 0.4.0 made the pod.
 #[test]
-fn down_is_not_advised_if_the_worktree_belongs_to_another_home() {
+fn a_worktree_that_was_moved_is_known_to_the_home_with_its_pod() {
+    for moved_home in [true, false] {
+        let mut s = Setup::new();
+        fs::create_dir(s.home("drive")).unwrap();
+        let old = s.home("drive").join("home");
+        s.created(&old, &["up"]);
+        let home = if moved_home {
+            fs::rename(&old, s.home("home")).unwrap();
+            fs::remove_dir(s.home("drive")).unwrap();
+            s.home("home")
+        } else {
+            fs::remove_file(s.git_dir().join(".branchpod-home")).unwrap();
+            old
+        };
+        s.move_worktree();
+        assert_eq!(s.created(&home, &["up"])["warnings"], json!([]));
+    }
+}
+
+fn copy(from: &Path, to: &Path) {
+    fs::create_dir(to).unwrap();
+    for (path, bytes) in contents(from) {
+        let copied = to.join(path.strip_prefix(from).unwrap());
+        if path.is_dir() {
+            fs::create_dir_all(copied).unwrap();
+        } else {
+            fs::create_dir_all(copied.parent().unwrap()).unwrap();
+            fs::write(copied, bytes).unwrap();
+        }
+    }
+}
+
+/// With its `.git`, and so with the mark. The pods have different ids. One that was moved has it, too, but
+/// then there is no other.
+#[test]
+fn a_copy_of_a_main_checkout_does_not_have_the_pod() {
+    let mut s = Setup::new();
+    let (a, b, main) = (a_home(&s), s.home("home-b"), s.home("main"));
+    s.worktree = main.clone();
+    s.configure();
+    s.created(&a, &["up"]);
+    s.worktree = s.home("copy");
+    copy(&main, &s.worktree);
+    assert_eq!(s.created(&b, &["up"])["warnings"], json!([]));
+    assert_eq!(s.json(&b, &["down"]).1["outcome"], "clean");
+    assert_eq!(s.containers().len(), 1);
+
+    s.worktree = main.clone();
+    assert_eq!(s.json(&a, &["up"]).1["outcome"], "already_up");
+    s.worktree = s.home("main-moved");
+    fs::rename(&main, &s.worktree).unwrap();
+    s.refused(&b, &["up"], &a);
+}
+
+/// The state of a single home is lost: `up` goes on without the option. If nothing at all is left of it,
+/// its drive may just not be mounted.
+#[test]
+fn a_lost_state_is_no_reason_to_refuse_in_the_same_home() {
+    let s = Setup::new();
+    let home = a_home(&s);
+    s.created(&home, &["up"]);
+    s.remove_containers();
+    fs::remove_dir_all(pod_dir(&home)).unwrap();
+    assert_eq!(s.created(&home, &["up"])["warnings"], json!([]));
+
+    let containers = s.containers();
+    fs::rename(&home, s.home("away")).unwrap();
+    let (_, up) = s.json(&home, &["up"]);
+    assert_eq!(up["error"]["code"], "incomplete", "{up:#}");
+    warns_before_down(&up["error"]["hint"], &home);
+    assert_eq!(s.containers(), containers);
+    // Without it nobody would be asked to think of anything.
+    fs::remove_dir_all(&home).unwrap();
+    fs::rename(s.home("away"), &home).unwrap();
+}
+
+/// A home that has the pod of an earlier worktree at the path: its `down` would remove what is there now.
+/// Whatever it says is followed, and in the end both homes are empty.
+#[test]
+fn a_pod_of_an_earlier_worktree_does_not_take_the_containers_of_another_home_along() {
     let s = Setup::new();
     let (a, b) = (a_home(&s), s.home("home-b"));
-    s.created(&b, &["up"]);
-    s.remove_containers();
-    let path = s.worktree.to_str().unwrap();
-    git(&s.home("main"), &["worktree", "remove", "--force", path]);
-    s.add_worktree();
+    s.stale_pod(&b);
     let (_, up) = s.json(&b, &["up"]);
     assert_eq!(up["error"]["code"], "down_first");
     s.created(&a, &["up"]);
-    let (code, up) = s.json(&b, &["up"]);
-    let error = &up["error"];
-    assert_eq!((code, &error["code"]), (1, &json!("other_home")), "{up:#}");
-    assert!(!error["hint"].as_str().unwrap().contains("branchpod down"));
+    let (containers, pod) = (s.containers(), contents(&pod_dir(&b)));
+
+    for args in [["up"], ["down"]] {
+        s.refused_and_unchanged(&b, &args, &a);
+    }
+    let exec = |home: &Path| {
+        let mut exec = s.bp(home, &["exec"]);
+        let out = exec.args(["--", "git", "--version"]).output().unwrap();
+        (out.status.success(), String::from_utf8(out.stderr).unwrap())
+    };
+    let (ran, text) = exec(&b);
+    assert!(!ran && text.contains(a.to_str().unwrap()), "{text}");
+    assert!(!text.contains("branchpod down"), "{text}");
+    assert!(contents(&pod_dir(&b)) == pod, "something has changed");
+    assert_eq!(s.containers(), containers);
+    assert!(exec(&a).0);
+
+    // As it is told: first the other one, with its home.
+    assert_eq!(s.json(&a, &["down"]).1["outcome"], "clean");
+    assert_eq!(s.json(&b, &["down"]).1["outcome"], "clean");
+    s.takes_over(&b, &["up"], None);
+}
+
+/// Of a pod of that kind that is not whole, `status` would advise `down`.
+#[test]
+fn status_does_not_advise_a_down_that_hits_another_home() {
+    let s = Setup::new();
+    let (a, b) = (a_home(&s), s.home("home-b"));
+    s.created(&a, &["up"]);
+    fs::rename(&a, s.home("away")).unwrap();
+    fs::remove_file(s.git_dir().join(".branchpod")).unwrap();
+    let (_, up) = s.json(&b, &["up"]);
+    assert_eq!(up["error"]["code"], "incomplete");
+    let hint = |home: &Path| {
+        let (code, status) = s.json(home, &["status"]);
+        assert_eq!(code, 4, "{status:#}");
+        status["health"]["hint"].as_str().unwrap().to_owned()
+    };
+    assert!(hint(&b).contains("`branchpod down "));
+    s.remove_containers();
+    s.replace_worktree();
+    s.created(&a, &["up"]);
+    let text = hint(&b);
+    assert!(text.contains(a.to_str().unwrap()), "{text}");
+    assert!(!text.contains("branchpod down"), "{text}");
+    // The next one here is of a version that does not say where it is.
+    fs::remove_file(s.git_dir().join(".branchpod-home")).unwrap();
+    let text = hint(&b);
+    let (before, _) = text.split_once("branchpod down").unwrap();
+    assert!(
+        before.contains("If you use another BRANCHPOD_HOME"),
+        "{text}"
+    );
+}
+
+/// `gc` and `down` when the directory is gone, but not what git has of it.
+#[test]
+fn a_missing_worktree_is_left_to_the_home_whose_pod_came_last() {
+    let s = Setup::new();
+    let (a, b) = (a_home(&s), s.home("home-b"));
+    s.stale_pod(&b);
+    s.created(&a, &["up"]);
+    let containers = s.containers();
+    fs::remove_dir_all(&s.worktree).unwrap();
+    let gc = |home: &Path| {
+        let mut gc = Command::new(env!("CARGO_BIN_EXE_branchpod"));
+        let out = gc.args(["gc", "--json"]).env("BRANCHPOD_HOME", home);
+        let out = out.current_dir(&s.base).output().unwrap();
+        let mut document: Value = serde_json::from_slice(&out.stdout).unwrap();
+        (out.status.code().unwrap(), document["pods"][0].take())
+    };
+    let (code, pod) = gc(&b);
+    assert_eq!((code, &pod["outcome"]), (1, &json!("failed")), "{pod:#}");
+    let error = &pod["error"];
+    assert_eq!(error["code"], "other_home");
+    let hint = error["hint"].as_str().unwrap();
+    assert!(hint.contains(a.to_str().unwrap()), "{hint}");
+    assert!(!hint.contains("branchpod down"), "{hint}");
+    s.refused_and_unchanged(&b, &["down"], &a);
+    assert_eq!(s.containers(), containers);
+
+    for home in [&a, &b] {
+        let (code, pod) = gc(home);
+        assert_eq!((code, &pod["outcome"]), (0, &json!("clean")), "{pod:#}");
+    }
+    assert!(s.containers().is_empty());
+}
+
+/// The git directory of a worktree that is gone goes to one with the same name elsewhere, whose
+/// containers have other names.
+#[test]
+fn gc_does_not_mind_the_pod_of_a_worktree_at_another_path() {
+    let mut s = Setup::new();
+    let (a, b) = (a_home(&s), s.home("home-b"));
+    s.created(&b, &["up"]);
+    let old = s.containers();
+    let path = s.worktree.to_str().unwrap();
+    git(&s.home("main"), &["worktree", "remove", "--force", path]);
+    fs::create_dir(s.home("elsewhere")).unwrap();
+    s.worktree = s.home("elsewhere").join(s.worktree.file_name().unwrap());
+    s.add_worktree();
+    s.created(&a, &["up"]);
+    let mut gc = Command::new(env!("CARGO_BIN_EXE_branchpod"));
+    let gc = gc.arg("gc").env("BRANCHPOD_HOME", &b);
+    let out = gc.current_dir(&s.base).output().unwrap();
+    assert!(out.status.success(), "{out:?}");
+    assert!(!old[0].exists());
     assert_eq!(s.json(&a, &["up"]).1["outcome"], "already_up");
+}
+
+/// The drive with the home is away. Its containers are not, so their names are taken: whoever is told to
+/// run `down` is told of that home each time, before.
+#[test]
+fn a_down_after_replace_mark_is_never_advised_without_a_caution() {
+    let s = Setup::new();
+    let drive = s.home("drive");
+    fs::create_dir(&drive).unwrap();
+    let (a, b) = (drive.join("home-a"), s.home("home-b"));
+    s.created(&a, &["up"]);
+    let containers = s.containers();
+    fs::rename(&drive, s.home("away")).unwrap();
+    s.refused(&b, &["up"], &a);
+
+    let (_, up) = s.json(&b, &["up", "--replace-mark"]);
+    assert_eq!(up["error"]["code"], "incomplete", "{up:#}");
+    warns_before_down(&up["error"]["hint"], &a);
+    let later = || {
+        for args in [&["up"][..], &["up", "--replace-mark"]] {
+            let (_, up) = s.json(&b, args);
+            assert_eq!(up["error"]["code"], "down_first", "{up:#}");
+            warns_before_down(&up["error"]["hint"], &a);
+        }
+        let (code, status) = s.json(&b, &["status"]);
+        assert_eq!(code, 4);
+        warns_before_down(&status["health"]["hint"], &a);
+    };
+    later();
+
+    // As if it was killed before it recorded anything: the next one starts anew.
+    fs::remove_file(pod_dir(&b).join("ledger.jsonl")).unwrap();
+    let (_, up) = s.json(&b, &["up"]);
+    assert_eq!(up["error"]["code"], "incomplete", "{up:#}");
+    warns_before_down(&up["error"]["hint"], &a);
+    later();
+    assert_eq!(s.containers(), containers);
+
+    fs::write(s.home("stuck"), "").unwrap();
+    let (code, down) = s.json(&b, &["down"]);
+    assert_eq!((code, &down["outcome"]), (3, &json!("left")));
+    warns_before_down(&down["hint"], &a);
+
+    // The drive is back: now it is the other home whose `down` would hit the pod of somebody else.
+    fs::rename(s.home("away"), &drive).unwrap();
+    s.refused_and_unchanged(&a, &["down"], &b);
+}
+
+/// The pod is whole, and only later something is wrong.
+#[test]
+fn the_caution_stays_with_a_pod_that_is_up() {
+    let s = Setup::new();
+    let (a, b) = (a_home(&s), s.home("home-b"));
+    s.created(&a, &["up"]);
+    s.remove_containers();
+    fs::remove_dir_all(&a).unwrap();
+    s.created(&b, &["up", "--replace-mark"]);
+    let (code, status) = s.json(&b, &["status"]);
+    assert_eq!((code, &status["health"]["hint"]), (0, &Value::Null));
+
+    fs::write(s.home("stuck"), "").unwrap();
+    let (_, up) = s.json(&b, &["up"]);
+    let message = &up["error"]["message"];
+    assert!(message.as_str().unwrap().contains("not up again"));
+    assert!(!message.as_str().unwrap().contains("branchpod down"));
+    warns_of(message, &a);
+
+    let config = s.worktree.join("branchpod.toml");
+    let text = fs::read_to_string(&config).unwrap();
+    fs::write(&config, text.replace("41999", "41998")).unwrap();
+    let (_, up) = s.json(&b, &["up"]);
+    assert_eq!(up["error"]["code"], "down_first");
+    warns_before_down(&up["error"]["hint"], &a);
+}
+
+/// Both at once: this home has a pod of an earlier worktree, and the other one cannot be judged.
+#[test]
+fn replace_mark_makes_way_for_the_down_that_has_to_come_first() {
+    let s = Setup::new();
+    let (a, b) = (a_home(&s), s.home("home-b"));
+    s.stale_pod(&b);
+    s.created(&a, &["up"]);
+    let containers = s.containers();
+    s.refused_and_unchanged(&b, &["up", "--replace-mark"], &a);
+    fs::rename(&a, s.home("away")).unwrap();
+
+    s.refused_and_unchanged(&b, &["up"], &a);
+    let hint = s.refused_and_unchanged(&b, &["down"], &a);
+    assert!(hint.contains("branchpod up --replace-mark "), "{hint}");
+    let (_, up) = s.json(&b, &["up", "--replace-mark"]);
+    assert_eq!(up["error"]["code"], "down_first", "{up:#}");
+    warns_before_down(&up["error"]["hint"], &a);
+    assert_eq!(s.containers(), containers);
+    let (_, status) = s.json(&b, &["status"]);
+    assert_eq!(status["health"]["state"], "healthy");
+    assert_eq!(s.json(&b, &["down"]).1["outcome"], "clean");
+    s.takes_over(&b, &["up"], None);
+}
+
+/// This home has the pod of an earlier worktree, and version 0.4.0 made the one that is there now.
+#[test]
+fn down_first_warns_of_a_mark_without_a_home() {
+    let s = Setup::new();
+    let (a, b) = (a_home(&s), s.home("home-b"));
+    s.stale_pod(&b);
+    s.created(&a, &["up"]);
+    fs::remove_file(s.git_dir().join(".branchpod-home")).unwrap();
+    let (_, up) = s.json(&b, &["up"]);
+    assert_eq!(up["error"]["code"], "down_first");
+    let hint = up["error"]["hint"].as_str().unwrap();
+    let (before, _) = hint.split_once("branchpod down").unwrap();
+    assert!(
+        before.contains("If you use another BRANCHPOD_HOME"),
+        "{hint}"
+    );
+}
+
+/// Not even what an earlier `down` could not remove.
+#[test]
+fn nothing_is_touched_before_the_mark_is_looked_at() {
+    let s = Setup::new();
+    let (a, b) = (a_home(&s), s.home("home-b"));
+    s.created(&a, &["up"]);
+    let id = pod_dir(&a).file_name().unwrap().to_owned();
+    let outputs = b.join("pods").join(id).join("outputs");
+    fs::create_dir_all(&outputs).unwrap();
+    fs::write(outputs.join("app"), "x").unwrap();
+    s.refused(&b, &["up"], &a);
+    assert!(outputs.join("app").exists());
 }
 
 /// Each home has locks of its own.

@@ -10,14 +10,14 @@
 
 use std::fmt;
 use std::fs::{self, File};
-use std::io;
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 
-use crate::pod::{self, PodMeta, Store};
+use crate::pod::{PodMeta, Store};
 use crate::worktree::{self, Worktree};
 use crate::{control, fsutil};
 
@@ -27,12 +27,11 @@ const NAME: &str = ".branchpod";
 /// A file of its own: versions up to 0.4.0 compare the whole mark with the id.
 const ORIGIN_NAME: &str = ".branchpod-home";
 
+/// More than any path needs. What is longer is not ours, and is not read to its end.
+const MAX_LEN: u64 = 64 << 10;
+
 /// For another `bp up` to judge and write a mark.
 const LOCK_WAIT: Duration = Duration::from_secs(10);
-
-const NO_ORIGIN: &str = "the worktree had the mark of another pod, which does not say in which \
-                         branchpod home that is. If you use another BRANCHPOD_HOME as well, look for \
-                         the pod there first: a teardown in this home may remove its containers";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Mark {
@@ -59,40 +58,25 @@ impl Mark {
     }
 
     /// Records the home of a pod that is up already: a version up to 0.4.0 did not, and a home may have
-    /// been moved since. It is there for other homes only, so this is no reason to fail.
-    pub(crate) fn renew_origin(&self, pod: &str, store: &Store) {
-        let Some(origin) = Origin::new(self, pod, store) else {
-            return;
-        };
+    /// been moved since.
+    pub(crate) fn renew_origin(&self, pod: &str, store: &Store) -> Result<()> {
         let path = self.origin_path();
-        let renew = || -> Result<()> {
-            if Origin::read(&path)?.as_ref() == Some(&origin) {
-                return Ok(());
-            }
-            let _lock = lock(path.parent().context("no git directory")?)?;
-            if self.is_in(&self.path)? {
-                origin.write(&path)?;
-            }
-            Ok(())
+        let Some(origin) = Origin::new(self, pod, store) else {
+            return Ok(());
         };
-        if let Err(e) = renew() {
-            tracing::debug!(error = format!("{e:#}"), "home not recorded with the mark");
+        if Origin::read(&path)?.as_ref() == Some(&origin) {
+            return Ok(());
         }
+        let _lock = lock(&self.git_dir())?;
+        if self.is_in(&self.path)? {
+            origin.write(&path)?;
+        }
+        Ok(())
     }
 
     /// Whether `wt` has this mark.
     pub(crate) fn is_on(&self, wt: &Worktree) -> Result<bool> {
         self.is_in(&wt.git_dir()?.join(NAME))
-    }
-
-    /// Whether `root`, where the marked worktree was, is the root of another one now. `false` if that
-    /// is not certain, as for what a `git worktree remove` that failed halfway left.
-    pub(crate) fn is_replaced_at(&self, root: &Path) -> bool {
-        let wt = Worktree {
-            root: root.to_path_buf(),
-            main_checkout: None,
-        };
-        wt.is_there() && self.is_on(&wt).is_ok_and(|on| !on)
     }
 
     /// A mark inside a missing worktree went with it. Never follow its path back into a new one.
@@ -103,18 +87,15 @@ impl Mark {
             .any(|p| dunce::simplified(p) == dunce::simplified(root))
     }
 
-    /// Removes the mark; nothing to do if it is gone, or another one is in its place.
+    /// Removes the mark; nothing to do if it is gone, or another one is in its place. Takes the [`lock`].
     pub(crate) fn remove(&self) -> Result<()> {
-        // Of a write that was interrupted, maybe halfway.
+        let _lock = lock(&self.git_dir())?;
+        // Of a write that was interrupted, maybe halfway. The second file is written under the lock only.
         let tmp = self.path.with_file_name(format!("{NAME}.tmp"));
         if fs::read(&tmp).is_ok_and(|text| self.id.as_bytes().starts_with(text.trim_ascii())) {
             let _ = fsutil::remove_file_if_exists(&tmp);
         }
-        let tmp = self.path.with_file_name(format!("{ORIGIN_NAME}.tmp"));
-        let start = Origin::start(&self.id);
-        if fs::read(&tmp).is_ok_and(|text| start.starts_with(&text) || text.starts_with(&start)) {
-            let _ = fsutil::remove_file_if_exists(&tmp);
-        }
+        let _ = remove(&self.path.with_file_name(format!("{ORIGIN_NAME}.tmp")));
         if self.is_in(&self.path)? {
             remove(&self.path)?;
         }
@@ -126,12 +107,22 @@ impl Mark {
         Ok(())
     }
 
+    fn git_dir(&self) -> PathBuf {
+        self.path.with_file_name("")
+    }
+
     fn origin_path(&self) -> PathBuf {
         self.path.with_file_name(ORIGIN_NAME)
     }
 
     fn is_in(&self, path: &Path) -> Result<bool> {
         Ok(read(path)?.is_some_and(|text| self.is(&text)))
+    }
+
+    /// Whether the mark is where it was written, and the same one at `path` came there with a copy.
+    fn is_copied_to(&self, path: &Path) -> bool {
+        self.is_in(&self.path).is_ok_and(|on| on)
+            && matches!((fsutil::identity(&self.path), fsutil::identity(path)), (Ok(a), Ok(b)) if a != b)
     }
 
     fn is(&self, text: &[u8]) -> bool {
@@ -141,7 +132,12 @@ impl Mark {
 
 /// `None` if there is no such file.
 fn read(path: &Path) -> Result<Option<Vec<u8>>> {
-    match fsutil::retry(|| fs::read(path)) {
+    let start = || {
+        let mut text = Vec::new();
+        File::open(path)?.take(MAX_LEN).read_to_end(&mut text)?;
+        Ok(text)
+    };
+    match fsutil::retry(start) {
         Ok(text) => Ok(Some(text)),
         Err(e) => match e.kind() {
             // On Unix, a file in place of one of its directories is an error of its own.
@@ -165,41 +161,20 @@ fn remove(path: &Path) -> Result<()> {
 /// only next to the mark that it names.
 #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
 struct Origin {
-    /// Has to stay the first field, see [`Origin::start`].
     mark: String,
     pod: String,
     /// Without links, short names or another case: a link may be gone or lead elsewhere later.
     home: String,
-    /// [`fsutil::place`] of the directory that the home is in. Tells a home that was deleted from one that
-    /// cannot be seen: its drive is not mounted, or this is a container or another system.
-    #[serde(default)]
-    place: Option<String>,
-}
-
-/// What has become of the pod of a mark.
-enum Found {
-    /// With the worktree that it is recorded for.
-    Pod(PathBuf),
-    Gone,
-    /// It cannot be told, and why.
-    Unknown(String),
 }
 
 impl Origin {
     /// `None` if the path of the home is not Unicode. The mark is then like that of an older version.
     fn new(mark: &Mark, pod: &str, store: &Store) -> Option<Origin> {
-        let home = home_of(store);
         Some(Origin {
             mark: mark.id.clone(),
             pod: pod.to_owned(),
-            home: home.to_str()?.to_owned(),
-            place: place_of(&home),
+            home: home_of(store).to_str()?.to_owned(),
         })
-    }
-
-    /// How the file for this mark begins.
-    fn start(mark: &str) -> Vec<u8> {
-        format!("{{\"mark\":\"{mark}\"").into_bytes()
     }
 
     /// `None` also for one that makes no sense.
@@ -218,41 +193,25 @@ impl Origin {
         home == own || fsutil::identity(&own).is_ok_and(same)
     }
 
-    /// Looks for the pod. Only reads, and takes no lock of that home.
-    fn look(&self) -> Found {
-        let home = Path::new(&self.home);
-        if !home.is_absolute() {
-            return Found::Unknown("that is a path of another system".into());
+    /// The pod, `None` if it is gone, or why that cannot be told. Only reads, and takes no lock of that home.
+    fn look(&self) -> Result<Option<PodMeta>, String> {
+        let store = Store::of(Path::new(&self.home));
+        if let Some(meta) = store.meta(&self.pod).map_err(|e| format!("{e:#}"))? {
+            let is_it = meta.mark.as_ref().is_some_and(|m| m.id == self.mark);
+            return Ok(is_it.then_some(meta));
         }
-        if !pod::valid_id(&self.pod) {
-            return Found::Unknown(format!("{:?} is not the id of a pod", self.pod));
-        }
-        let store = Store::of(home);
-        match store.meta(&self.pod) {
-            Ok(Some(meta)) if meta.mark.as_ref().is_some_and(|m| m.id == self.mark) => {
-                return Found::Pod(meta.worktree);
+        // A home that had a pod keeps this directory. Without it, that may be anything.
+        match fs::read_dir(store.home().join("pods")) {
+            Ok(_) if store.ledger_path(&self.pod).exists() => {
+                Err("it has a ledger, but no pod.json".into())
             }
-            Ok(Some(_)) => {}
-            // Something may still be recorded.
-            Ok(None) => match store.ledger_path(&self.pod).try_exists() {
-                Ok(false) => {}
-                Ok(true) => return Found::Unknown("it has a ledger, but no pod.json".into()),
-                Err(e) => return Found::Unknown(e.to_string()),
-            },
-            Err(e) => return Found::Unknown(format!("{e:#}")),
-        }
-        // Not there, provided that this is the place that was meant.
-        if self.place.is_none() || place_of(home) != self.place {
-            let reason = "the home is not where it was. Its drive may not be mounted, or this may be a \
-                          container or another system";
-            return Found::Unknown(reason.into());
-        }
-        match fs::read_dir(home).map(|mut entries| entries.next().is_none()) {
-            // The directory that a drive is mounted at is there without the drive, too.
-            Ok(true) => Found::Unknown("the home is empty. Its drive may not be mounted".into()),
-            Ok(false) => Found::Gone,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => Found::Gone,
-            Err(e) => Found::Unknown(e.to_string()),
+            Ok(_) => Ok(None),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Err(
+                "there are no pods at that path. The home may have been deleted or moved, its drive may \
+                 not be mounted, or this may be a container or another system"
+                    .into(),
+            ),
+            Err(e) => Err(e.to_string()),
         }
     }
 }
@@ -261,24 +220,16 @@ fn home_of(store: &Store) -> PathBuf {
     worktree::canonical(store.home()).unwrap_or_else(|_| store.home().to_path_buf())
 }
 
-fn place_of(home: &Path) -> Option<String> {
-    fsutil::place(home.parent()?).ok()
-}
-
-/// The worktree has the mark of a pod in another home, and `up` leaves both alone.
+/// The worktree has the mark of a pod in another home, and `bp` leaves both alone.
 #[derive(Debug)]
 pub(crate) struct OtherHome {
     pub(crate) home: PathBuf,
     pod: String,
-    /// The worktree that the pod is recorded for, or why it cannot be told whether there is one.
-    found: Result<PathBuf, String>,
-}
-
-impl OtherHome {
-    /// Whether the pod is there. Otherwise the user may know better.
-    pub(crate) fn is_certain(&self) -> bool {
-        self.found.is_ok()
-    }
+    /// The worktree that the pod is recorded for, or why it cannot be told whether there is one: the user
+    /// may know better.
+    pub(crate) found: Result<PathBuf, String>,
+    /// Where this home has a pod of an earlier worktree, if it was about to be taken down.
+    pub(crate) stale: Option<PathBuf>,
 }
 
 impl fmt::Display for OtherHome {
@@ -301,44 +252,97 @@ impl fmt::Display for OtherHome {
 
 impl std::error::Error for OtherHome {}
 
-/// Whether pod `pod` of `store` can have the worktree with this git directory. Fails with [`OtherHome`] if
-/// its mark is that of a pod in another home, or may be; with `replace` only in the first case.
+/// Whether a pod of `store` can have the worktree with this git directory. Fails with [`OtherHome`] if its
+/// mark is that of a pod in another home, or may be; with `replace` only in the first case.
 ///
-/// Returns what to warn of if it has a mark that does not say where its pod is.
-pub(crate) fn check(
-    git_dir: &Path,
-    store: &Store,
-    pod: &str,
-    replace: bool,
-) -> Result<Option<&'static str>> {
-    let Some(text) = read(&git_dir.join(NAME))? else {
+/// Returns what to think of before `bp down` if the mark is passed over and that pod may have left
+/// something. With one home that is so only if everything in it is gone.
+pub(crate) fn check(git_dir: &Path, store: &Store, replace: bool) -> Result<Option<String>> {
+    let path = git_dir.join(NAME);
+    let Some(text) = read(&path)? else {
         return Ok(None);
     };
+    // Whatever its id: the worktree may have been moved. And before the origin, as the home may be, too.
     let has_it = |meta: &PodMeta| meta.mark.as_ref().is_some_and(|mark| mark.is(&text));
-    if store.meta(pod)?.is_some_and(|meta| has_it(&meta)) {
+    if store.list().is_ok_and(|pods| pods.iter().any(has_it)) {
         return Ok(None);
     }
     let origin = Origin::read(&git_dir.join(ORIGIN_NAME))?;
     let Some(origin) = origin.filter(|o| o.mark.as_bytes() == text.trim_ascii()) else {
-        // A worktree that was moved has the mark of a pod with another id.
-        let ours = store.list().is_ok_and(|pods| pods.iter().any(has_it));
-        return Ok((!ours).then_some(NO_ORIGIN));
+        let caution = "the worktree had the mark of another pod, which does not say in which branchpod \
+                       home that is. If you use another BRANCHPOD_HOME as well, look for the pod there \
+                       first: a teardown in this home may remove its containers, with their data";
+        return Ok(Some(caution.into()));
     };
-    if origin.is_of(store) {
-        return Ok(None);
-    }
+    let own = origin.is_of(store);
+    let copied = |meta: &PodMeta| meta.mark.as_ref().is_some_and(|m| m.is_copied_to(&path));
     let found = match origin.look() {
-        Found::Gone => return Ok(None),
-        Found::Unknown(_) if replace => return Ok(None),
-        Found::Unknown(reason) => Err(reason),
-        Found::Pod(worktree) => Ok(worktree),
+        Ok(Some(meta)) if own || copied(&meta) => return Ok(None),
+        Ok(None) if own => return Ok(None),
+        Ok(Some(meta)) => Ok(meta.worktree),
+        Err(reason) if !own && !replace => Err(reason),
+        Ok(None) | Err(_) => {
+            return Ok(Some(format!(
+                "the worktree had the mark of another pod, {} in the branchpod home {}, which was not \
+                 found there. Look for its containers first: a teardown in this home may remove them, \
+                 with their data",
+                origin.pod, origin.home
+            )));
+        }
     };
     Err(OtherHome {
         home: origin.home.into(),
         pod: origin.pod,
         found,
+        stale: None,
     }
     .into())
+}
+
+/// Before pod `meta` is taken down, or somebody is told to do that. Fails with [`OtherHome`] if it is of an
+/// earlier worktree and there is, or may be, a pod in another home now: its containers have the same names.
+///
+/// Returns whether the worktree is another one now (`false` if that is not certain, as for what a `git
+/// worktree remove` that failed halfway left), and what the user has to think of first.
+pub(crate) fn before_down(store: &Store, meta: &PodMeta) -> Result<(bool, Option<String>)> {
+    let wt = Worktree {
+        root: meta.worktree.clone(),
+        main_checkout: None,
+    };
+    let there = wt.is_there();
+    let git_dir = match &meta.mark {
+        _ if there => wt.git_dir()?,
+        // That of a worktree that is gone may still be there.
+        Some(mark) => mark.git_dir(),
+        None => return Ok((false, None)),
+    };
+    let mut checked = check(&git_dir, store, false);
+    if let Err(Some(other)) = checked.as_mut().map_err(|e| e.downcast_mut::<OtherHome>()) {
+        if !there && other.pod != meta.id {
+            // By now the git directory is that of a worktree at another path.
+            return Ok((false, meta.caution.clone()));
+        }
+        other.stale = Some(meta.worktree.clone());
+    }
+    let caution = checked?.or_else(|| meta.caution.clone());
+    let mark = meta.mark.as_ref().filter(|_| there);
+    let replaced = mark.is_some_and(|m| m.is_in(&git_dir.join(NAME)).is_ok_and(|on| !on));
+    Ok((replaced, caution))
+}
+
+/// For `up --replace-mark` where `meta` is the pod of an earlier worktree: `down` has to come first, and
+/// would stop at the mark that is there now. So that goes, and what to think of is kept with the pod.
+pub(crate) fn discard(git_dir: &Path, store: &Store, meta: &PodMeta) -> Result<()> {
+    let _lock = lock(git_dir)?;
+    if let caution @ Some(_) = check(git_dir, store, true)? {
+        store.write_meta(&PodMeta {
+            caution,
+            ..meta.clone()
+        })?;
+        remove(&git_dir.join(NAME))?;
+        remove(&git_dir.join(ORIGIN_NAME))?;
+    }
+    Ok(())
 }
 
 /// Keeps every other `bp`, whatever its home, from judging and writing the mark in `git_dir` meanwhile:
@@ -355,17 +359,15 @@ pub(crate) fn lock(git_dir: &Path) -> Result<Option<File>> {
                 "cannot lock {}: another branchpod is at work there, or it cannot be written to",
                 git_dir.display()
             ),
-            Err(e) => {
-                let error = e.to_string();
-                tracing::debug!(error, "the git directory cannot be locked");
-                return Ok(None);
-            }
+            Err(_) => return Ok(None),
         }
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use serde_json::json;
+
     use super::*;
     use crate::test_support::git_ok;
 
@@ -379,21 +381,26 @@ mod tests {
         let git = root.join(".git");
         let store = Store::at(outer.join("home"));
         let (mark, other) = (Mark::new("a", &git), Mark::new("b", &git));
-        assert!(mark.is_replaced_at(&root), "no mark");
+        let replaced = |mark: &Mark, root: &Path| {
+            let meta = json!({ "v": 1, "id": "p", "worktree": root, "mark": mark });
+            let meta = serde_json::from_value(meta).unwrap();
+            before_down(&store, &meta).unwrap().0
+        };
+        assert!(replaced(&mark, &root), "no mark");
         mark.write("a", &store).unwrap();
-        assert!(!mark.is_replaced_at(&root));
-        assert!(other.is_replaced_at(&root), "another mark");
+        assert!(!replaced(&mark, &root));
+        assert!(replaced(&other, &root), "another mark");
 
         // Without a git directory of its own it is not told, whatever is around it.
         git_ok(&outer, &["init", "-q"]);
         fs::remove_dir_all(&git).unwrap();
-        assert!(!mark.is_replaced_at(&root), "no .git");
+        assert!(!replaced(&mark, &root), "no .git");
         fs::create_dir(&git).unwrap();
-        assert!(!mark.is_replaced_at(&root), "an empty .git");
+        assert!(!replaced(&mark, &root), "an empty .git");
         fs::remove_dir(&git).unwrap();
         fs::write(&git, "gitdir: nowhere\n").unwrap();
-        assert!(!mark.is_replaced_at(&root), ".git leads nowhere");
-        assert!(!mark.is_replaced_at(&outer.join("gone")));
+        assert!(!replaced(&mark, &root), ".git leads nowhere");
+        assert!(!replaced(&mark, &outer.join("gone")));
     }
 
     #[test]
@@ -426,8 +433,6 @@ mod tests {
             (NAME, "2\n", 1),
             (ORIGIN_NAME, "", 0),
             (ORIGIN_NAME, r#"{"ma"#, 0),
-            (ORIGIN_NAME, r#"{"mark":"1","po"#, 0),
-            (ORIGIN_NAME, r#"{"mark":"2","po"#, 1),
         ] {
             one.write("p", &store).unwrap();
             fs::write(dir.join(format!("{name}.tmp")), text).unwrap();
@@ -437,7 +442,6 @@ mod tests {
         }
 
         // An older version has removed the mark alone.
-        fs::remove_file(dir.join(format!("{ORIGIN_NAME}.tmp"))).unwrap();
         one.write("p", &store).unwrap();
         fs::remove_file(&path).unwrap();
         two.remove().unwrap();
@@ -447,6 +451,53 @@ mod tests {
 
         // The git directory is gone.
         Mark::new("p", &dir.join("gone")).remove().unwrap();
+    }
+
+    /// Killed in between, the mark would be there without its home.
+    #[test]
+    fn a_mark_is_not_written_without_its_home() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::at(dir.path().join("home"));
+        fs::create_dir(dir.path().join(ORIGIN_NAME)).unwrap();
+        let mark = Mark::new("p", dir.path());
+        mark.write("p", &store).unwrap_err();
+        assert!(!dir.path().join(NAME).exists());
+    }
+
+    /// Where the file system tells more than the path does.
+    #[test]
+    fn homes_are_compared_by_what_they_are() {
+        let dir = tempfile::tempdir().unwrap();
+        for name in ["home", "other"] {
+            fs::create_dir(dir.path().join(name)).unwrap();
+        }
+        let origin = |home: PathBuf| Origin {
+            mark: "1".into(),
+            pod: "p".into(),
+            home: home.to_str().unwrap().into(),
+        };
+        let store = Store::at(dir.path().join("home"));
+        assert!(origin(dir.path().join("other").join("..").join("home")).is_of(&store));
+        assert!(!origin(dir.path().join("other")).is_of(&store));
+    }
+
+    #[test]
+    fn a_mark_is_removed_under_the_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let mark = Mark::new("p", dir.path());
+        mark.write("p", &Store::at(dir.path().join("home")))
+            .unwrap();
+        let held = lock(dir.path()).unwrap();
+        std::thread::scope(|s| {
+            let removing = s.spawn(|| mark.remove());
+            std::thread::sleep(Duration::from_millis(50));
+            assert!(mark.path.exists());
+            drop(held);
+            removing.join().unwrap().unwrap();
+        });
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
+        // Its git directory is gone.
+        Mark::new("p", &dir.path().join("gone")).remove().unwrap();
     }
 
     #[test]

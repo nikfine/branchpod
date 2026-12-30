@@ -79,8 +79,9 @@ enum Cmd {
         /// Worktree path; defaults to the current directory.
         path: Option<OsString>,
         /// Create the pod although the worktree has the mark of one in another branchpod home that cannot
-        /// be looked at from here. Only if that home is gone for good. A pod that is found there is
-        /// refused all the same.
+        /// be looked at from here. Only if that home is gone for good: containers of its pod may still be
+        /// there, and a later `branchpod down` then removes them, with their data. A pod that is found
+        /// there is refused all the same.
         #[arg(long)]
         replace_mark: bool,
         /// Print one JSON document at the end; the progress goes to stderr.

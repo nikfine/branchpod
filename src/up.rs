@@ -84,7 +84,7 @@ pub(crate) struct Failed {
     /// if the ledger could not be read back.
     pub(crate) recorded: Option<Vec<ResourceState>>,
     /// What to think of before `bp down`.
-    pub(crate) caution: Option<&'static str>,
+    pub(crate) caution: Option<String>,
 }
 
 impl fmt::Display for Failed {
@@ -188,15 +188,18 @@ fn up_locked(
         let resumed = resume::resume(store, wt, config, launcher, &id, &existing, &mut on_item);
         let report = match resumed {
             Err(e) if e.is::<resume::DownFirst>() => {
-                // The pod may be that of an earlier worktree at this path, and the one that is here now
-                // have a pod in another home: `down` here could remove its containers.
-                mark::check(&wt.git_dir()?, store, &id, replace_mark)?;
-                return Err(e);
+                if replace_mark && let Some(meta) = store.meta(&id)? {
+                    mark::discard(&wt.git_dir()?, store, &meta)?;
+                }
+                return Err(resume::before_down(e, store, &id));
             }
             resumed => resumed?,
         };
-        if let Some(mark) = &report.pod.mark {
-            mark.renew_origin(&id, store);
+        // It is there for other homes only, so this is no reason to fail.
+        if let Some(mark) = &report.pod.mark
+            && let Err(e) = mark.renew_origin(&id, store)
+        {
+            tracing::debug!(error = format!("{e:#}"), "home not recorded with the mark");
         }
         return Ok(Report {
             resources: recorded(store, &id),
@@ -205,7 +208,7 @@ fn up_locked(
     }
     // Before anything is touched, and again when the mark is written.
     let git_dir = wt.git_dir()?;
-    mark::check(&git_dir, store, &id, replace_mark)?;
+    mark::check(&git_dir, store, replace_mark)?;
     // Left when an earlier `down` could not remove the pod's state: no `destroy` needs it any more,
     // it may hold secrets, and it must not pass for the output of a command of this run.
     commands::remove_outputs(&store.pod_dir(&id))?;
@@ -218,12 +221,16 @@ fn up_locked(
 
     let _reservation = crate::admission::reserve(store, &id, &wt.root, config)?;
 
+    // Of an `up` that recorded nothing, or a `down` that could not remove it.
+    let old = store.meta(&id)?;
+    if let Some(mark) = old.as_ref().and_then(|old| old.mark.as_ref()) {
+        mark.remove()?;
+    }
     // An `up` with another home may have come this far at the same time.
     let marking = mark::lock(&git_dir)?;
-    let caution = mark::check(&git_dir, store, &id, replace_mark)?;
-    if let Some(old) = store.meta(&id)?.and_then(|meta| meta.mark) {
-        old.remove()?;
-    }
+    let caution = mark::check(&git_dir, store, replace_mark)?;
+    // The mark of that other pod has been replaced already.
+    let caution = caution.or_else(|| old?.caution);
     let mark = Mark::new(&id, &git_dir);
     let meta = PodMeta {
         v: META_VERSION,
@@ -234,13 +241,14 @@ fn up_locked(
         mark: Some(mark.clone()),
         config_hash: Some(config.hash.clone()),
         plugins: config.plugins(),
+        caution: caution.clone(),
     };
     store.write_meta(&meta.with(Some(pod::Unfinished::Up)))?;
     mark.write(&id, store)?;
     drop(marking);
 
     let mut journal = Journal::open(store, &id)?;
-    let mut warnings: Vec<String> = caution.into_iter().map(String::from).collect();
+    let mut warnings: Vec<String> = caution.clone().into_iter().collect();
     let result = provision(
         store,
         &id,
