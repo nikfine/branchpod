@@ -3,6 +3,7 @@
 //! Public API, described in `docs/commands.md`. Everything here is listed field by field: what `bp`
 //! records for itself must not become public because somebody added it to a record.
 
+use std::fmt;
 use std::path::Path;
 
 use serde::{Serialize, Serializer};
@@ -11,6 +12,7 @@ use serde_json::{Value, json};
 use crate::down::{self, Step};
 use crate::files::EntryType;
 use crate::ledger::{Kind, ResourceState, Status};
+use crate::mark::{self, OtherHome};
 use crate::pod::{PodMeta, Unfinished};
 use crate::proc::ProcId;
 use crate::{commands, config, files, ports, resume, services, supervisor, up, worktree};
@@ -32,6 +34,8 @@ pub(crate) enum Code {
     LimitReached,
     /// `up` refused, and nothing was created: `down`, then `up`.
     DownFirst,
+    /// `up` or a teardown refused, and nothing was touched: use the home that has the pod.
+    OtherHome,
     /// `up` stopped midway: fix the cause, then `down`, then `up`.
     Incomplete,
     /// Read the message.
@@ -46,6 +50,8 @@ impl Code {
             Code::LimitReached
         } else if error.is::<resume::DownFirst>() {
             Code::DownFirst
+        } else if error.is::<OtherHome>() {
+            Code::OtherHome
         } else if error.is::<worktree::NotAWorktree>() {
             Code::NotAWorktree
         } else if error.is::<config::Missing>() {
@@ -56,6 +62,11 @@ impl Code {
             Code::Failed
         }
     }
+}
+
+/// What goes before the advice to run `bp down`.
+pub(crate) fn caution(text: Option<impl fmt::Display>) -> String {
+    text.map(|text| format!("{text}\n")).unwrap_or_default()
 }
 
 /// The `error` of a document.
@@ -85,7 +96,13 @@ impl Failure {
             } else {
                 format!("{error:#}")
             },
-            hint: None,
+            hint: if error.is::<mark::Unread>() {
+                let hint = "fix the cause and run it again: without the mark it cannot be told whether the \
+                            containers are those of a pod in another branchpod home";
+                Some(hint.to_owned())
+            } else {
+                error.downcast_ref().and_then(stale)
+            },
         }
     }
 
@@ -100,23 +117,46 @@ impl Failure {
                 format!("free capacity or take an unused pod down: branchpod down <path>\n{again}")
             }
             Code::DownFirst => {
-                let cost = match error.downcast_ref::<resume::DownFirst>() {
+                let refusal = error.downcast_ref::<resume::DownFirst>();
+                let cost = match refusal {
                     Some(refusal) if refusal.config_changed => {
                         " (this deletes edited copies and whatever its commands created)"
                     }
                     _ => "",
                 };
-                format!("take the pod down first{cost}: branchpod down {path}\n{again}")
+                let caution = caution(refusal.and_then(|refusal| refusal.caution.as_ref()));
+                format!("{caution}take the pod down first{cost}: branchpod down {path}\n{again}")
+            }
+            Code::OtherHome => {
+                // No `branchpod down` to copy: it would run with the home that is set now.
+                let other = error.downcast_ref::<OtherHome>();
+                let home = other.map(|o| up::quote(&o.home)).unwrap_or_default();
+                if other.is_some_and(|other| other.found.is_ok()) {
+                    let caution = caution(other.and_then(|other| other.caution));
+                    format!(
+                        "to use that pod, set BRANCHPOD_HOME to {home} and run it again\n\
+                         {caution}for a pod in this home instead, first take that one down with \
+                         BRANCHPOD_HOME set like that (this deletes edited copies and whatever its commands created)"
+                    )
+                } else {
+                    format!(
+                        "if that home still exists, use it from where it can be read, with BRANCHPOD_HOME \
+                         set to {home}\n\
+                         if it is gone for good, make a new pod here: branchpod up --replace-mark {path}"
+                    )
+                }
             }
             Code::Incomplete => {
-                let cause = match error.downcast_ref::<up::Failed>() {
+                let failed = error.downcast_ref::<up::Failed>();
+                let caution = caution(failed.and_then(|failed| failed.caution.as_ref()));
+                let cause = match failed {
                     Some(failed) if failed.error.is::<supervisor::Denied>() => format!(
                         "run both commands {}: first take the pod down",
                         supervisor::ELSEWHERE
                     ),
                     _ => "fix the cause and take the pod down".to_owned(),
                 };
-                format!("{cause}: branchpod down {path}\n{again}")
+                format!("{caution}{cause}: branchpod down {path}\n{again}")
             }
             // Running it again here would change nothing in these two cases.
             Code::NotAWorktree => "pass the path of a linked worktree instead".to_owned(),
@@ -135,6 +175,39 @@ impl Failure {
             ..failure
         }
     }
+}
+
+/// What to do about a pod of this home that is not taken down because of the other one. `None` if that
+/// was not about to be done.
+pub(crate) fn stale(other: &OtherHome) -> Option<String> {
+    let root = other.stale.as_ref()?;
+    let (home, path) = (up::quote(&other.home), up::quote(root));
+    let earlier = match other.caution {
+        // Not certain: 0.4.0 does not keep the caution.
+        None => "it is probably of an earlier worktree, and ",
+        Some(_) => "",
+    };
+    let caution = caution(other.caution);
+    // Here as well no `branchpod down` to copy.
+    let left = format!(
+        "leave the pod of this home as it is: {earlier}its teardown could remove the containers of the \
+         other pod\n\
+         {caution}once that one was taken down, with BRANCHPOD_HOME set to {home}, the pod of this home \
+         can be, too"
+    );
+    Some(if other.found.is_ok() {
+        left
+    } else if root.exists() {
+        format!(
+            "{left}\nif that home is gone for good, take its mark away first: \
+             branchpod up --replace-mark {path}"
+        )
+    } else {
+        format!(
+            "{left}\nif that home is gone for good, take its mark away first: \
+             run `git worktree prune` in the repository"
+        )
+    })
 }
 
 /// The `pod` of a document.
@@ -402,6 +475,7 @@ mod tests {
             error: anyhow!("boom"),
             pod: "p".into(),
             recorded: None,
+            caution: None,
         };
         for (error, code, name) in [
             (anyhow!("x"), Code::Failed, "failed"),
@@ -445,6 +519,7 @@ mod tests {
             error: anyhow!("boom"),
             pod: "p".into(),
             recorded: None,
+            caution: None,
         };
         let failure = Failure::of_up(&failed.into(), root);
         assert_eq!(failure.message, "boom");
@@ -458,6 +533,7 @@ mod tests {
             error: denied.context("service \"web\""),
             pod: "p".into(),
             recorded: None,
+            caution: None,
         };
         assert_eq!(
             hint(failed.into()),

@@ -32,12 +32,21 @@ const EXIT_LIMIT: u8 = 6;
 
 /// Ends a command that failed with `error`.
 pub fn fail(error: &anyhow::Error, json: bool) -> ExitCode {
-    runlog::error(crate::report::Code::of(error));
-    notice(format_args!("{error:#}"));
+    let failure = Failure::new(error);
+    runlog::error(failure.code);
+    explain(error, &failure);
     if json {
-        document(&json!({ "schema": SCHEMA, "error": Failure::new(error) }));
+        document(&json!({ "schema": SCHEMA, "error": failure }));
     }
     ExitCode::FAILURE
+}
+
+/// `error` and what to do about it, on stderr.
+fn explain(error: &anyhow::Error, failure: &Failure) {
+    notice(format_args!("{error:#}"));
+    for line in failure.hint.iter().flat_map(|hint| hint.lines()) {
+        notice(format_args!("{line}"));
+    }
 }
 
 /// `bp config`.
@@ -157,7 +166,7 @@ pub fn doctor(path: Option<&OsStr>, json: bool) -> Result<ExitCode> {
 
 /// `bp up`. Prints each resource as soon as it is done. Nothing here may panic because nobody reads the
 /// output any more: that would end `up` halfway.
-pub fn up(path: Option<&OsStr>, json: bool) -> Result<ExitCode> {
+pub fn up(path: Option<&OsStr>, replace_mark: bool, json: bool) -> Result<ExitCode> {
     let _command = tracing::info_span!("up").entered();
     let wt = worktree::Worktree::resolve(path)?;
     let id = pod::pod_id(&wt.root);
@@ -165,7 +174,7 @@ pub fn up(path: Option<&OsStr>, json: bool) -> Result<ExitCode> {
     say(json, format_args!("pod {id} ({})", wt.root.display()));
     runlog::pod(&id);
     let mut outbox = Outbox::default();
-    let result = bring_up(&wt, json, &mut outbox);
+    let result = bring_up(&wt, replace_mark, json, &mut outbox);
 
     let pod = Pod {
         id: &id,
@@ -200,10 +209,7 @@ pub fn up(path: Option<&OsStr>, json: bool) -> Result<ExitCode> {
             let refused = e.downcast_ref::<crate::admission::Refused>();
             let failure = Failure::of_up(&e, &wt.root);
             runlog::error(failure.code);
-            notice(format_args!("{e:#}"));
-            for line in failure.hint.iter().flat_map(|hint| hint.lines()) {
-                notice(format_args!("{line}"));
-            }
+            explain(&e, &failure);
             if json {
                 let recorded = match e.downcast_ref::<up::Failed>() {
                     Some(failed) => failed.recorded.clone(),
@@ -234,7 +240,12 @@ pub fn up(path: Option<&OsStr>, json: bool) -> Result<ExitCode> {
     Ok(code)
 }
 
-fn bring_up(wt: &worktree::Worktree, json: bool, outbox: &mut Outbox) -> Result<up::Report> {
+fn bring_up(
+    wt: &worktree::Worktree,
+    replace_mark: bool,
+    json: bool,
+    outbox: &mut Outbox,
+) -> Result<up::Report> {
     let config = config::Config::load(&wt.root, wt.main_checkout.as_deref())?;
     let store = pod::Store::open()?;
     let launcher = supervisor::Launcher::current_exe()?;
@@ -244,6 +255,7 @@ fn bring_up(wt: &worktree::Worktree, json: bool, outbox: &mut Outbox) -> Result<
         wt,
         &config,
         &launcher,
+        replace_mark,
         outbox,
         |holder| match holder {
             Some(holder) => notice(format_args!("waiting for {holder} to finish")),
@@ -341,7 +353,7 @@ pub fn status(path: Option<&OsStr>, json: bool) -> Result<ExitCode> {
         None => None,
     };
     let path = target.to_string_lossy();
-    let Some(report) = report else {
+    let Some(mut report) = report else {
         if json {
             print_document(&json!({
                 "schema": SCHEMA, "path": path, "pod": null, "resources": [], "health": null,
@@ -352,6 +364,7 @@ pub fn status(path: Option<&OsStr>, json: bool) -> Result<ExitCode> {
         }
         return Ok(ExitCode::SUCCESS);
     };
+    report.look_before_down(&store);
     if json {
         let pod = Pod {
             unfinished: report.pod.unfinished,
@@ -460,7 +473,8 @@ pub fn exec(path: Option<&OsStr>, argv: &[String]) -> Result<i32> {
     let resources = up::live(store.resources(&id)?);
     let restored = crate::resume::preflight(&config, &wt, &meta, &resources, |_, _, _| Ok(()))
         .map_err(|error| {
-            if error.is::<crate::resume::DownFirst>() {
+            let error = crate::resume::before_down(error, &store, &id);
+            if error.is::<crate::resume::DownFirst>() || error.is::<crate::mark::OtherHome>() {
                 let hint = Failure::of_up(&error, &wt.root).hint.unwrap_or_default();
                 anyhow::anyhow!("{error:#}\n{hint}")
             } else {
@@ -628,8 +642,9 @@ pub fn gc(json: bool) -> Result<ExitCode> {
             }
             Err(e) => {
                 failed = true;
-                notice(format_args!("pod {id}: {e:#}"));
-                json!({"id": id, "outcome": "failed", "error": gc_failure(Some(&id), &e)})
+                let failure = gc_failure(Some(&id), &e);
+                explain(&e.context(format!("pod {id}")), &failure);
+                json!({"id": id, "outcome": "failed", "error": failure})
             }
         };
         pods.push(result);
@@ -740,9 +755,12 @@ fn teardown_result(
             "fix the cause and run branchpod gc again".to_owned()
         } else {
             let path = up::quote(&meta.worktree);
-            format!("fix the cause and run it again: branchpod down {path}")
+            let caution = crate::report::caution(meta.caution.as_ref());
+            format!("{caution}fix the cause and run it again: branchpod down {path}")
         };
-        notice(format_args!("{hint}"));
+        for line in hint.lines() {
+            notice(format_args!("{line}"));
+        }
         out["outcome"] = json!("left");
         out["hint"] = json!(hint);
         if let Some(e) = &report.state_error {

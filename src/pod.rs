@@ -106,6 +106,9 @@ pub(crate) struct PodMeta {
     /// and `bp gc` do not read the config.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub(crate) plugins: BTreeMap<String, u64>,
+    /// What the user has to think of before `bp down`: `up` passed over the mark of another pod.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) caution: Option<String>,
 }
 
 /// What a pod is in the middle of.
@@ -159,6 +162,13 @@ impl Store {
             Ok(dirs.data_local_dir().to_path_buf())
         })?;
         Ok(Store { home })
+    }
+
+    /// Another home, only to look at.
+    pub(crate) fn of(home: &Path) -> Store {
+        Store {
+            home: home.to_path_buf(),
+        }
     }
 
     #[cfg(test)]
@@ -356,6 +366,7 @@ mod tests {
             mark: None,
             config_hash: None,
             plugins: BTreeMap::new(),
+            caution: None,
         };
         store.write_meta(&meta).unwrap();
 

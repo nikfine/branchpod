@@ -15,7 +15,7 @@ use serde_json::Value;
 
 use crate::files::{self, EntryType};
 use crate::ledger::{Event, Kind, Ledger, ResourceState, Status};
-use crate::mark::Mark;
+use crate::mark::{self, Mark};
 use crate::pod::{PodMeta, Store, Unfinished};
 use crate::supervisor::{self, Request};
 use crate::{commands, control, ports, proc, services};
@@ -79,8 +79,8 @@ enum Mode {
 
 /// Tears down pod `meta`. The caller holds the pod lock.
 ///
-/// Fails only when teardown cannot start (the ledger cannot be read or opened, or access to the
-/// supervisor is denied); everything after that is collected in the report.
+/// Fails only when teardown cannot start (the ledger cannot be read or opened, access to the supervisor
+/// is denied, or it would hit the pod of another home); everything after that is collected in the report.
 pub(crate) fn teardown(store: &Store, meta: &PodMeta) -> Result<Report> {
     run(store, meta, Mode::Down)
 }
@@ -108,18 +108,22 @@ fn run(store: &Store, meta: &PodMeta, mode: Mode) -> Result<Report> {
     }
     let mut steps = Vec::new();
     if !todo.is_empty() {
+        // Before anything is touched. The mark is removed last, so a `bp down` that is repeated finds
+        // the same.
+        let (replaced, _) = mark::before_down(store, meta).map_err(|e| {
+            if e.is::<mark::OtherHome>() {
+                e
+            } else {
+                e.context(mark::Unread)
+            }
+        })?;
+        let replaced = replaced && mode == Mode::Down;
         let mut ledger = Ledger::open(&store.ledger_path(&meta.id))?;
         if mode == Mode::Missing {
             ledger.by_gc();
         }
         // For `bp status` only: failing to say so is no reason not to tear down.
         let _ = store.write_meta(&meta.with(Some(Unfinished::Down)));
-        // The mark is removed last, so a `bp down` that is repeated finds the same.
-        let replaced = mode == Mode::Down
-            && meta
-                .mark
-                .as_ref()
-                .is_some_and(|mark| mark.is_replaced_at(&meta.worktree));
         for i in todo {
             let r = &resources[i];
             let _step =
@@ -174,12 +178,17 @@ fn run(store: &Store, meta: &PodMeta, mode: Mode) -> Result<Report> {
         state_error: None,
     };
     if report.is_clean() {
-        // The mark first: later it would not be known any more.
+        // The mark first: later it would not be known any more. An `up` that did not finish cannot be told
+        // from a `down` that did not: one caution too many does no harm.
+        let unmark = match (&meta.caution, meta.unfinished) {
+            (Some(_), Some(_)) => Mark::leave,
+            _ => Mark::remove,
+        };
         let mark = meta
             .mark
             .as_ref()
             .filter(|m| mode == Mode::Down || !m.inside(&meta.worktree))
-            .map_or(Ok(()), Mark::remove);
+            .map_or(Ok(()), unmark);
         let removed = mark.and_then(|()| store.remove_pod(&meta.id));
         report.state_error = removed.err().map(|e| format!("{e:#}"));
     }
@@ -417,6 +426,7 @@ mod tests {
             mark: None,
             config_hash: None,
             plugins: Default::default(),
+            caution: None,
         };
         store.write_meta(&meta).unwrap();
         Setup {

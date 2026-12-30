@@ -19,7 +19,8 @@ use serde::Serialize;
 
 use crate::ledger::{Kind, ResourceState, Status};
 use crate::logs::read::Snapshot;
-use crate::pod::{PodMeta, Unfinished};
+use crate::mark::{self, OtherHome};
+use crate::pod::{PodMeta, Store, Unfinished};
 use crate::proc::{self, ProcId};
 use crate::supervisor::{self, Exit, ServiceStatus};
 use crate::{down, ports, report, services, up};
@@ -551,6 +552,28 @@ fn last_lines(mut bytes: &[u8], more: bool) -> (Vec<String>, bool, bool) {
 }
 
 impl Report {
+    /// Before the hint is followed: for a pod of an earlier worktree it may be about that of another home.
+    pub(crate) fn look_before_down(&mut self, store: &Store) {
+        let Some(hint) = &mut self.health.hint else {
+            return;
+        };
+        if self.health.state != Health::Degraded {
+            return;
+        }
+        match mark::before_down(store, &self.pod) {
+            Ok((_, Some(caution))) if hint.contains("`branchpod down ") => {
+                *hint = format!("{caution}; {hint}");
+            }
+            Ok(_) => {}
+            Err(e) => {
+                if let Some(other) = e.downcast_ref::<OtherHome>() {
+                    let steps = report::stale(other).unwrap_or_default();
+                    *hint = format!("{other}; {}", steps.replace('\n', "; "));
+                }
+            }
+        }
+    }
+
     /// For people: a line per resource, the summary, and the end of the logs of services that do not
     /// run. `now` is in milliseconds since the Unix epoch.
     pub(crate) fn text(&self, now: u64) -> String {
@@ -681,6 +704,7 @@ mod tests {
             mark: None,
             config_hash: None,
             plugins: Default::default(),
+            caution: None,
         }
     }
 

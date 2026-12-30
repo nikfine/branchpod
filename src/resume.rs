@@ -17,6 +17,7 @@ use anyhow::{Context, Result, anyhow, bail};
 
 use crate::config::{Config, ReadinessSpec};
 use crate::ledger::{Kind, ResourceState, Status};
+use crate::mark;
 use crate::pod::{PodMeta, Store, Unfinished};
 use crate::supervisor::{self, Launcher};
 use crate::up::{self, Item, Journal, Outcome, Report};
@@ -32,6 +33,8 @@ pub(crate) struct DownFirst {
     pub(crate) listing: Option<String>,
     /// All that is wrong is that the config is another one: the pod may well be in use.
     pub(crate) config_changed: bool,
+    /// What to think of before `bp down`, see [`before_down`].
+    pub(crate) caution: Option<String>,
 }
 
 impl fmt::Display for DownFirst {
@@ -69,6 +72,23 @@ pub(crate) fn down_first(reason: impl Into<String>) -> anyhow::Error {
         ..DownFirst::default()
     }
     .into()
+}
+
+/// For an `error` that may advise `bp down` of pod `id`: with what to think of before that. If it would hit
+/// the pod of another home, that is the error instead.
+pub(crate) fn before_down(mut error: anyhow::Error, store: &Store, id: &str) -> anyhow::Error {
+    let Some(refusal) = error.downcast_mut::<DownFirst>() else {
+        return error;
+    };
+    let look = || match store.meta(id)? {
+        Some(meta) => mark::before_down(store, &meta),
+        None => Ok((false, None)),
+    };
+    match look() {
+        Ok((_, caution)) => refusal.caution = caution,
+        Err(e) => return e,
+    }
+    error
 }
 
 /// What to do about a command of the pod.
@@ -155,6 +175,8 @@ pub(crate) fn resume(
         let text = if e.is::<Hangs>() || e.is::<supervisor::Denied>() {
             // `down` would wait for the supervisor, or not be let through either.
             format!("pod {id} is not up again")
+        } else if let Some(caution) = &report.pod.caution {
+            format!("pod {id} is not up again; before you take it down: {caution}")
         } else {
             let path = up::quote(&wt.root);
             format!("pod {id} is not up again (`branchpod down {path}` removes it)")
@@ -288,10 +310,16 @@ fn same_worktree(meta: &PodMeta, wt: &Worktree) -> Result<()> {
         None => Err(down_first(
             "it was created by a version of branchpod that did not mark its worktree",
         )),
-        Some(mark) if mark.is_on(wt)? => Ok(()),
-        Some(_) => Err(down_first(
-            "the worktree does not have the mark of the pod: it is probably a new one at the same path",
-        )),
+        Some(mark) => match mark.is_on(wt)? {
+            Some(true) => Ok(()),
+            Some(false) => Err(down_first(
+                "the worktree has the mark of another pod: one that was made over this one, or in a new \
+                 worktree at the same path",
+            )),
+            None => Err(down_first(
+                "the worktree does not have the mark of the pod: it is probably a new one at the same path",
+            )),
+        },
     }
 }
 
@@ -648,7 +676,11 @@ mod tests {
         meta.mark.as_ref().unwrap().remove().unwrap();
         assert!(matches!(sweep(&r), Left(_)));
         assert_eq!(ledger(&r), before);
-        meta.mark.as_ref().unwrap().write().unwrap();
+        meta.mark
+            .as_ref()
+            .unwrap()
+            .write(&meta.id, &r.store)
+            .unwrap();
         fs::write(r.linked.join(".env"), "edited").unwrap();
         assert!(
             matches!(sweep(&r), Checked(v) if matches!(&v[..], [(name, Ok(()))] if name == "web"))
@@ -1147,7 +1179,11 @@ mod tests {
             r.store
                 .write_meta(&meta.with(Some(Unfinished::Up)))
                 .unwrap();
-            meta.mark.as_ref().unwrap().write().unwrap();
+            meta.mark
+                .as_ref()
+                .unwrap()
+                .write(&meta.id, &r.store)
+                .unwrap();
             run(&r, &config).unwrap();
             run(&r, &config).unwrap();
             down(&r);

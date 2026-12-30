@@ -11,6 +11,31 @@
   and files that moved along are not removed.
 - **Only `clean` shows that a pod was torn down.** `down` also exits with `0` when it finds no pod, see
   [Commands](commands.md).
+- **`down` with another state directory can remove the containers of a pod**, as the pods of a worktree have the same id in
+  each. `up` [refuses](commands.md#a-pod-in-another-home) to make a second pod for a worktree, and `down` to take an old
+  one down where another one is now, but not in every case:
+  - A pod that version 0.4.0 or earlier made over that of another state directory: nothing records the first one any more,
+    so `down` of the second takes its containers along and says `clean`. If the message of the failed `up` was that a name is
+    taken, do not run `down`: look for the pod with your other `BRANCHPOD_HOME` first.
+  - Version 0.4.0 does not look at whose mark it replaces, and its marks do not say where the pod is: `up` only warns. It
+    does not know that warning either: after its `down` the next `up` does not give it.
+  - After `up --replace-mark` the new pod counts as the owner of the names. `up` and `status` warn before they advise `down`,
+    but `down` and `gc` themselves do not ask.
+  - The warning may come once too often: after a `down` of a pod that had it and whose `up` or `down` did not finish, the next
+    `up` warns even if no other pod has left anything. Once a pod is up, its `down` ends that.
+  - A state directory on a drive that is not mounted, if pods were made at its path without the drive: `up` finds that the
+    pod is not there, and only warns.
+  - Two systems, such as containers, that have the same path for different state directories are taken for one.
+  - The mark goes with what git has of the worktree. After `git worktree remove` or `git worktree prune` nothing tells any more
+    that a missing worktree had a pod in another state directory: `gc` then removes the containers with the names it has
+    recorded. So it does if a later worktree at the path got another directory in `.git/worktrees` (such as `wt1`, as another
+    one had taken `wt`) and was then deleted by hand. Run `down` or `gc` with the other state directory first.
+  - A worktree that was removed without `down` and made again has no mark. Containers that a pod in another state directory
+    left are then unknown to `up`: it fails as their name is taken, and advises `down` without a warning, which removes them.
+    Look at them first.
+  - Two `up` at the same moment may both go through where the file system of the repository has no locks, as on some
+    network drives.
+  - Another Docker (`DOCKER_HOST`, `DOCKER_CONTEXT`) with the same state directory is not noticed.
 - **`down` deletes edited copies**, and nothing brings the edits back to the main checkout. Keep lasting changes there.
 - **Directories.** A copied directory is removed with everything that was changed in it or put into it later. A linked
   one *is* the directory of the main checkout: what is written there shows up in every worktree. On Windows a copied

@@ -7,12 +7,12 @@ All commands accept `-v` and `--trace FILE` for [diagnostics](#tracing).
 
 | Command | What it does | Exit codes |
 |---|---|---|
-| `branchpod up [PATH] [--json]` | Creates what the config describes. A pod that is there already is brought up again, see [Up again](#up-again). | `0` the pod is up, `6` admission limit reached, `1` other failure or refusal |
+| `branchpod up [PATH] [--replace-mark] [--json]` | Creates what the config describes. A pod that is there already is brought up again, see [Up again](#up-again). For `--replace-mark` see [A pod in another home](#a-pod-in-another-home). | `0` the pod is up, `6` admission limit reached, `1` other failure or refusal |
 | `branchpod ls [--json]` | Lists [recorded pods](#ls) across all projects in this home. | `0` listed, even if empty or some states are unknown; `1` scan failed |
 | `branchpod events --json` | Prints a line of JSON for [each change](#events) of the pods of all projects in this home, until it is interrupted. Only looks. | `0` nobody reads its output any more; `1` the home cannot be watched |
 | `branchpod usage [PATH] [--json]` | Checks [headroom](#usage) for another pod. | `0` checked, even if full; `1` failed |
 | `branchpod status [PATH] [--json]` | Shows what is recorded for the pod and whether it still runs, see [Status](#status). Only looks. | `0` healthy, or there is no pod; `4` degraded; `5` busy; `1` failed, for example without a path outside a git worktree |
-| `branchpod down [PATH] [--json]` | Tears down everything recorded, in reverse order. | `0` nothing is left, or there is no pod (see below); `3` something is left: fix the cause and run it again; `1` could not run |
+| `branchpod down [PATH] [--json]` | Tears down everything recorded, in reverse order. | `0` nothing is left, or there is no pod (see below); `3` something is left: fix the cause and run it again; `1` could not run, or refused, see [A pod in another home](#a-pod-in-another-home) |
 | `branchpod gc [--json]` | Tears down pods with missing worktrees, collects orphaned services (Linux and macOS) and releases orphaned port registrations across all projects. See [Garbage collection](#garbage-collection). | `0` done, including busy skips; `3` leftovers; `1` check, teardown start or registry sweep failed (takes precedence) |
 | `branchpod exec [PATH] -- PROGRAM [ARG...]` | Runs a foreground program in an existing pod. See [Exec](#exec). | Child exit code; `1` if `branchpod` cannot run it |
 | `branchpod logs [SERVICE [PATH]] [-f] [-n N]` | Prints the output of a service: the last 200 lines, `-n N` or `-n all`. `-f` follows it until the service is gone. The name may be left out, see [Logs without a name](#logs-without-a-name). | `0`; `1` no such pod, service or log, several services and no name, or failed |
@@ -269,7 +269,8 @@ left alone. A missing, inaccessible or redirected parent is an error. Check that
 first: a mount replaced by an accessible directory at the same path cannot be distinguished from deletion.
 A moved worktree also looks gone. `gc` runs commands in the branchpod home, never in a recreated root. File
 resources count as gone. Recorded command arguments are unchanged: make sure your `destroy` is safe even
-if the old path is reused.
+if the old path is reused. If git still has the mark of a pod in [another home](#a-pod-in-another-home) for the
+missing worktree, the pod of this one is `failed` with `other_home`, and nothing of it is removed.
 
 On Linux and macOS, `gc` also checks services in existing worktrees. It stops only recorded services
 whose supervisor has exited. A missing socket does not count. A plain process group needs a matching
@@ -364,6 +365,54 @@ Then run `down` first.
 It also refuses, with `cannot be used as it is`, if the pod has services and their supervisor runs but does not answer.
 The message says what to do: if the supervisor hangs, end its process (on macOS and Linux with `kill -9`, as
 a mere `kill` may not reach it) and run `up` again, which starts another one. Files are not touched by that.
+
+## A pod in another home
+
+The pods of a worktree have the same id in every [state directory](#state), and so the same names of containers. If the
+worktree has a pod in another one, `up` refuses (`other_home`) and creates nothing: a `down` here would remove the
+containers of that pod. This happens if an editor or a hook does not have the `BRANCHPOD_HOME` or `XDG_DATA_HOME` of your
+shell. The message names the other state directory. Either
+
+- use the pod that is there: set `BRANCHPOD_HOME` to that directory and run `up` again, or
+- take it down first, with `BRANCHPOD_HOME` set to that directory. Then `up` with any other one goes through.
+
+**If the hint says that the other pod was, or may have been, made over the pod of the current state directory, save the data
+of your containers before you take the other one down.** The `up` that made the other pod passed over the mark of this one,
+as an older version had written it or its state directory was out of reach. Both pods have the same names on record, so the
+`down` of the other one may remove the containers of this one.
+
+If that directory is there and does not have the pod any more, `up` goes through, with a warning. Everything else `cannot be
+told`, and `up` refuses, too: the directory was deleted or moved, its drive is not mounted, access is denied, the record of
+the pod is damaged, or `up` runs in a container, in WSL or on another system than the one that made the pod.
+
+**`up --replace-mark`** goes on in these cases, and only in these: a pod that is found is refused all the same. Use it only
+if the other pod is gone for good. **Its containers may still be there, and a later `down` then removes them, with their
+data**, as they have the names that the new pod uses. If `up` fails because a name is taken, they are there: look at them
+first. The warning is kept with the pod, and comes before each advice to run `down`. An `up` stops at the first name that is
+taken, so the `down` after it may leave other containers of that pod. The next `up` in any state directory therefore warns
+again, until one gets the pod up.
+
+`down` and `gc` refuse (`other_home`, exit code `1`) as well, before they remove anything, if the pod of the current state
+directory was made for an earlier worktree at the path and the one that is there now has, or may have, its pod in another
+one. The same goes for a pod whose mark was replaced by that of the other one. Leave the pod of the current state directory
+alone. It does no harm to the other one, but it is still there: its ports stay taken, it counts for `max_pods`, and its
+services, if they still run, go on, even from a worktree that is gone. To get rid of it
+
+1. take the other pod down with its own state directory, once you do not need it any more (see above if the hint says that it
+   may remove containers of this one), and
+2. run `down` again with the current one, or `gc` if the worktree is gone. The containers are gone by then, so it removes
+   none.
+
+If the other state directory is gone for good, there is nothing to take down in step 1. Say so instead: with
+`branchpod up --replace-mark`, which then asks for `down`, or, if the worktree is gone, with `git worktree prune` in the
+repository. If the other pod is found after all, `down` still refuses.
+
+With a single state directory nothing is refused. If all of it is gone and the worktree is still there, `up` goes through
+with the same warning: its drive may not be mounted.
+
+Version 0.4.0 and earlier did not record where the pod is, and a damaged `.branchpod-home` does not tell it either. `up`
+then goes through with a warning that the worktree `had the mark of another pod`, and `down` does not refuse. Look for
+that pod in your other state directories first. The next `up` of such a pod, in its own state directory, records it.
 
 ## Access denied
 
@@ -507,6 +556,9 @@ Except for failures listed in `pods`, `service_gc` or `port_gc` by `gc`, a comma
 }
 ```
 
+`down` and `gc` add `error.hint` in two cases: for `other_home`, and if they could not look at the mark of the worktree and
+so removed nothing.
+
 `up` adds `pod`, `resources` and `error.hint` once it knows the worktree. These are the resources that are recorded
 now: they exist, or may exist partially. `null` means that the records cannot be read.
 
@@ -536,6 +588,7 @@ what to do next:
 | `config_invalid` | Correct the configuration. The message names the file. |
 | `limit_reached` | No new pod was created. Free capacity or take an unused pod down after checking what would be deleted. See [Usage](#usage). |
 | `down_first` | `up` refused, and created and destroyed nothing. Run `down`, then `up`. `down` deletes edited copies: look at them first. If the supervisor of the pod hangs, `down` waits for it. |
+| `other_home` | `up`, `down` or `gc` refused, and created and destroyed nothing: the worktree has a pod in another state directory, or may have one. Use that directory, which the message names. Do not run `down` with the current one. See [A pod in another home](#a-pod-in-another-home). |
 | `incomplete` | `up` stopped midway. Fix the cause, then run `down`, then `up`. If `down` says that it cannot finish the pod, see [`left`](#json). |
 | `failed` | Anything else: read the message. Nothing has to be taken down first. If the supervisor of the pod hangs, `hint` names the process to end before `up` is run again. If [access to it was denied](#access-denied), run the same command outside of the sandbox. |
 
@@ -568,10 +621,13 @@ What was created, command output and service logs are kept outside the worktree,
 | macOS | `~/Library/Application Support/branchpod` |
 | Linux | `$XDG_DATA_HOME/branchpod`, by default `~/.local/share/branchpod` |
 
-Besides, `up` writes one small file, `.branchpod`, into the git directory of the worktree (`.git/worktrees/<name>`), to
-tell the worktree from a later one at the same path. `down` removes it.
+Besides, `up` writes two small files into the git directory of the worktree (`.git/worktrees/<name>`): `.branchpod`, to
+tell the worktree from a later one at the same path, and `.branchpod-home`, with the path of the state directory. `down`
+removes them, but leaves `.branchpod` if the next `up` has to warn of
+[a pod in another state directory](#a-pod-in-another-home). It then goes with the next pod or with the worktree.
 
-Every command must see the same state directory. Arguments of commands and services are recorded there as they were run, so do
+Every command must see the same state directory. `up` [refuses](#a-pod-in-another-home) a worktree with a pod in another
+one; the other commands say that there is no pod, or refuse to touch an old one. Arguments of commands and services are recorded there as they were run, so do
 not pass secrets in them.
 
 When `down` removes a pod, it keeps the ledger, the record of what was created and removed, as

@@ -51,6 +51,41 @@ pub(crate) fn file_identity(f: &fs::File) -> io::Result<(u32, u32, u32)> {
     ))
 }
 
+/// Takes the lock of the directory `dir` until the file is dropped; `None` if somebody else has it.
+/// Leaves nothing behind.
+#[cfg(unix)]
+pub(crate) fn try_lock_dir(dir: &Path) -> io::Result<Option<fs::File>> {
+    let file = fs::File::open(dir)?;
+    match file.try_lock() {
+        Ok(()) => Ok(Some(file)),
+        Err(fs::TryLockError::WouldBlock) => Ok(None),
+        Err(fs::TryLockError::Error(e)) => Err(e),
+    }
+}
+
+/// A directory cannot be locked, so this is a file in it that nobody else can open meanwhile. The system
+/// deletes it with the handle, however the process ends.
+#[cfg(windows)]
+pub(crate) fn try_lock_dir(dir: &Path) -> io::Result<Option<fs::File>> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows_sys::Win32::Foundation::GENERIC_WRITE;
+    use windows_sys::Win32::Storage::FileSystem::{DELETE, FILE_FLAG_DELETE_ON_CLOSE};
+
+    let opened = fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .access_mode(GENERIC_WRITE | DELETE)
+        .share_mode(0)
+        .custom_flags(FILE_FLAG_DELETE_ON_CLOSE)
+        .open(dir.join(".branchpod.lock"));
+    match opened {
+        Ok(file) => Ok(Some(file)),
+        // Access is denied, too, while a file that was closed is being deleted.
+        Err(e) if is_transient(&e) => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
 /// A FIFO can block open itself, before the caller even gets to try_lock. Check both the
 /// name and the handle; on Unix also guard against a substitution between the two.
 pub(crate) fn open_regular(path: &Path, options: &mut fs::OpenOptions) -> io::Result<fs::File> {
