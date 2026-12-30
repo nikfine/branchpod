@@ -228,9 +228,17 @@ pub(crate) struct OtherHome {
     /// The worktree that the pod is recorded for, or why it cannot be told whether there is one: the user
     /// may know better.
     pub(crate) found: Result<PathBuf, String>,
-    /// Where this home has a pod of an earlier worktree, if it was about to be taken down.
+    /// What to think of before that pod is taken down: it has, or may have, taken the place of the one of
+    /// this home. Without it, a pod of this home should be of an earlier worktree.
+    pub(crate) caution: Option<&'static str>,
+    /// Where this home has a pod, too, if that was about to be taken down.
     pub(crate) stale: Option<PathBuf>,
 }
+
+const MADE_OVER: &str = "that pod was made over the mark of another pod, perhaps the one of this home: its \
+                         teardown may remove the containers of this one, with their data. Save that first";
+const MAY_BE_OVER: &str = "that pod may have been made over the one of this home: its teardown may then \
+                           remove the containers of this one, with their data. Save that first";
 
 impl fmt::Display for OtherHome {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -251,6 +259,16 @@ impl fmt::Display for OtherHome {
 }
 
 impl std::error::Error for OtherHome {}
+
+/// Around an error that kept a teardown from looking whose mark the worktree has.
+#[derive(Debug)]
+pub(crate) struct Unread;
+
+impl fmt::Display for Unread {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("nothing was removed, as the mark of the worktree could not be looked at")
+    }
+}
 
 /// Whether a pod of `store` can have the worktree with this git directory. Fails with [`OtherHome`] if its
 /// mark is that of a pod in another home, or may be; with `replace` only in the first case.
@@ -276,11 +294,11 @@ pub(crate) fn check(git_dir: &Path, store: &Store, replace: bool) -> Result<Opti
     };
     let own = origin.is_of(store);
     let copied = |meta: &PodMeta| meta.mark.as_ref().is_some_and(|m| m.is_copied_to(&path));
-    let found = match origin.look() {
+    let (found, caution) = match origin.look() {
         Ok(Some(meta)) if own || copied(&meta) => return Ok(None),
         Ok(None) if own => return Ok(None),
-        Ok(Some(meta)) => Ok(meta.worktree),
-        Err(reason) if !own && !replace => Err(reason),
+        Ok(Some(meta)) => (Ok(meta.worktree), meta.caution.map(|_| MADE_OVER)),
+        Err(reason) if !own && !replace => (Err(reason), None),
         Ok(None) | Err(_) => {
             return Ok(Some(format!(
                 "the worktree had the mark of another pod, {} in the branchpod home {}, which was not \
@@ -294,13 +312,14 @@ pub(crate) fn check(git_dir: &Path, store: &Store, replace: bool) -> Result<Opti
         home: origin.home.into(),
         pod: origin.pod,
         found,
+        caution,
         stale: None,
     }
     .into())
 }
 
-/// Before pod `meta` is taken down, or somebody is told to do that. Fails with [`OtherHome`] if it is of an
-/// earlier worktree and there is, or may be, a pod in another home now: its containers have the same names.
+/// Before pod `meta` is taken down, or somebody is told to do that. Fails with [`OtherHome`] if the mark is
+/// not its own and there is, or may be, a pod in another home now: its containers have the same names.
 ///
 /// Returns whether the worktree is another one now (`false` if that is not certain, as for what a `git
 /// worktree remove` that failed halfway left), and what the user has to think of first.
@@ -316,18 +335,25 @@ pub(crate) fn before_down(store: &Store, meta: &PodMeta) -> Result<(bool, Option
         Some(mark) => mark.git_dir(),
         None => return Ok((false, None)),
     };
-    let mut checked = check(&git_dir, store, false);
+    // Its own record first: that of another pod in this home may be damaged.
+    let mark = meta.mark.as_ref();
+    let on = mark.map(|m| m.is_in(&git_dir.join(NAME))).transpose()?;
+    let mut checked = match on {
+        Some(true) => Ok(None),
+        _ => check(&git_dir, store, false),
+    };
     if let Err(Some(other)) = checked.as_mut().map_err(|e| e.downcast_mut::<OtherHome>()) {
         if !there && other.pod != meta.id {
             // By now the git directory is that of a worktree at another path.
             return Ok((false, meta.caution.clone()));
         }
+        if other.found.is_err() || on.is_none() {
+            other.caution.get_or_insert(MAY_BE_OVER);
+        }
         other.stale = Some(meta.worktree.clone());
     }
     let caution = checked?.or_else(|| meta.caution.clone());
-    let mark = meta.mark.as_ref().filter(|_| there);
-    let replaced = mark.is_some_and(|m| m.is_in(&git_dir.join(NAME)).is_ok_and(|on| !on));
-    Ok((replaced, caution))
+    Ok((there && on == Some(false), caution))
 }
 
 /// For `up --replace-mark` where `meta` is the pod of an earlier worktree: `down` has to come first, and

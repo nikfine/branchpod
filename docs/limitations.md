@@ -23,8 +23,13 @@
   - A state directory on a drive that is not mounted, if pods were made at its path without the drive: `up` finds that the
     pod is not there, and only warns.
   - Two systems, such as containers, that have the same path for different state directories are taken for one.
-  - After `git worktree prune` nothing tells any more that a missing worktree had a pod in another state directory: `gc` then
-    removes the containers with the names it has recorded. Run `gc` with the other one first.
+  - The mark goes with what git has of the worktree. After `git worktree remove` or `git worktree prune` nothing tells any more
+    that a missing worktree had a pod in another state directory: `gc` then removes the containers with the names it has
+    recorded. So it does if a later worktree at the path got another directory in `.git/worktrees` (such as `wt1`, as another
+    one had taken `wt`) and was then deleted by hand. Run `down` or `gc` with the other state directory first.
+  - A worktree that was removed without `down` and made again has no mark. Containers that a pod in another state directory
+    left are then unknown to `up`: it fails as their name is taken, and advises `down` without a warning, which removes them.
+    Look at them first.
   - Two `up` at the same moment may both go through where the file system of the repository has no locks, as on some
     network drives.
   - Another Docker (`DOCKER_HOST`, `DOCKER_CONTEXT`) with the same state directory is not noticed.

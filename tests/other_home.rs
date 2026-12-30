@@ -188,6 +188,21 @@ impl Setup {
         self.replace_worktree();
     }
 
+    fn exec(&self, home: &Path) -> (bool, String) {
+        let mut exec = self.bp(home, &["exec"]);
+        let out = exec.args(["--", "git", "--version"]).output().unwrap();
+        (out.status.success(), String::from_utf8(out.stderr).unwrap())
+    }
+
+    /// The result for the only pod.
+    fn gc(&self, home: &Path) -> (i32, Value) {
+        let mut gc = Command::new(env!("CARGO_BIN_EXE_branchpod"));
+        let out = gc.args(["gc", "--json"]).env("BRANCHPOD_HOME", home);
+        let out = out.current_dir(&self.base).output().unwrap();
+        let mut document: Value = serde_json::from_slice(&out.stdout).unwrap();
+        (out.status.code().unwrap(), document["pods"][0].take())
+    }
+
     fn replace_worktree(&self) {
         let path = self.worktree.to_str().unwrap();
         git(&self.home("main"), &["worktree", "remove", "--force", path]);
@@ -236,6 +251,20 @@ fn warns_before_down(hint: &Value, home: &Path) {
     let text = hint.as_str().unwrap();
     let (before, _) = text.split_once("branchpod down").expect(text);
     warns_of(&json!(before), home);
+}
+
+/// `hint` says what taking the other pod down may remove, before it advises that, and does not say of the
+/// pod of this home what nobody knows.
+fn warns_of_the_own_containers(hint: &str, made_over: &str) {
+    let advice = ["take that one down", "that one was taken down"];
+    let advice = advice.iter().find_map(|text| hint.find(text)).expect(hint);
+    let before = &hint[..advice];
+    assert!(before.contains(made_over), "{hint}");
+    assert!(
+        before.contains("remove the containers of this one, with their data"),
+        "{hint}"
+    );
+    assert!(!hint.contains("earlier worktree"), "{hint}");
 }
 
 /// Everything below `dir`.
@@ -616,20 +645,17 @@ fn a_pod_of_an_earlier_worktree_does_not_take_the_containers_of_another_home_alo
     s.created(&a, &["up"]);
     let (containers, pod) = (s.containers(), contents(&pod_dir(&b)));
 
-    for args in [["up"], ["down"]] {
-        s.refused_and_unchanged(&b, &args, &a);
-    }
-    let exec = |home: &Path| {
-        let mut exec = s.bp(home, &["exec"]);
-        let out = exec.args(["--", "git", "--version"]).output().unwrap();
-        (out.status.success(), String::from_utf8(out.stderr).unwrap())
-    };
-    let (ran, text) = exec(&b);
+    let up = s.refused_and_unchanged(&b, &["up"], &a);
+    let down = s.refused_and_unchanged(&b, &["down"], &a);
+    assert!(down.contains("of an earlier worktree"), "{down}");
+    // The other pod has nothing of this one.
+    assert!(!(up + &down).contains("made over"));
+    let (ran, text) = s.exec(&b);
     assert!(!ran && text.contains(a.to_str().unwrap()), "{text}");
     assert!(!text.contains("branchpod down"), "{text}");
     assert!(contents(&pod_dir(&b)) == pod, "something has changed");
     assert_eq!(s.containers(), containers);
-    assert!(exec(&a).0);
+    assert!(s.exec(&a).0);
 
     // As it is told: first the other one, with its home.
     assert_eq!(s.json(&a, &["down"]).1["outcome"], "clean");
@@ -678,14 +704,7 @@ fn a_missing_worktree_is_left_to_the_home_whose_pod_came_last() {
     s.created(&a, &["up"]);
     let containers = s.containers();
     fs::remove_dir_all(&s.worktree).unwrap();
-    let gc = |home: &Path| {
-        let mut gc = Command::new(env!("CARGO_BIN_EXE_branchpod"));
-        let out = gc.args(["gc", "--json"]).env("BRANCHPOD_HOME", home);
-        let out = out.current_dir(&s.base).output().unwrap();
-        let mut document: Value = serde_json::from_slice(&out.stdout).unwrap();
-        (out.status.code().unwrap(), document["pods"][0].take())
-    };
-    let (code, pod) = gc(&b);
+    let (code, pod) = s.gc(&b);
     assert_eq!((code, &pod["outcome"]), (1, &json!("failed")), "{pod:#}");
     let error = &pod["error"];
     assert_eq!(error["code"], "other_home");
@@ -693,10 +712,20 @@ fn a_missing_worktree_is_left_to_the_home_whose_pod_came_last() {
     assert!(hint.contains(a.to_str().unwrap()), "{hint}");
     assert!(!hint.contains("branchpod down"), "{hint}");
     s.refused_and_unchanged(&b, &["down"], &a);
+
+    // Nobody can run `up` there to take the mark away.
+    fs::rename(&a, s.home("away")).unwrap();
+    let down = s.refused_and_unchanged(&b, &["down"], &a);
+    let (_, pod) = s.gc(&b);
+    for hint in [&down, pod["error"]["hint"].as_str().unwrap()] {
+        assert!(hint.contains("`git worktree prune`"), "{hint}");
+        assert!(!hint.contains("--replace-mark"), "{hint}");
+    }
+    fs::rename(s.home("away"), &a).unwrap();
     assert_eq!(s.containers(), containers);
 
     for home in [&a, &b] {
-        let (code, pod) = gc(home);
+        let (code, pod) = s.gc(home);
         assert_eq!((code, &pod["outcome"]), (0, &json!("clean")), "{pod:#}");
     }
     assert!(s.containers().is_empty());
@@ -770,6 +799,136 @@ fn a_down_after_replace_mark_is_never_advised_without_a_caution() {
     s.refused_and_unchanged(&a, &["down"], &b);
 }
 
+/// The first home still has its pod, whose mark the second one has replaced. What the first one advises is
+/// followed: the `down` of the second pod removes the containers of the first, so that has to be said before.
+#[test]
+fn the_home_whose_mark_was_replaced_is_told_what_the_other_down_removes() {
+    let made_over = "was made over the mark of another pod, perhaps the one of this home";
+    let may_be_over = "may have been made over the one of this home";
+    for (way, says) in [
+        ("0.4.0", made_over),
+        ("the drive was away", made_over),
+        ("0.1.0", may_be_over),
+    ] {
+        let s = Setup::new();
+        let (a, b) = (a_home(&s), s.home("home-b"));
+        s.created(&a, &["up"]);
+        let containers = s.containers();
+        let meta = pod_dir(&a).join("pod.json");
+        let change = |key: &str, value: Value| {
+            let mut pod: Value = serde_json::from_slice(&fs::read(&meta).unwrap()).unwrap();
+            pod[key] = value;
+            fs::write(&meta, pod.to_string()).unwrap();
+        };
+        let args: &[&str] = match way {
+            "0.4.0" => {
+                fs::remove_file(s.git_dir().join(".branchpod-home")).unwrap();
+                &["up"]
+            }
+            "0.1.0" => {
+                fs::remove_file(s.git_dir().join(".branchpod-home")).unwrap();
+                fs::remove_file(s.git_dir().join(".branchpod")).unwrap();
+                change("mark", Value::Null);
+                &["up"]
+            }
+            _ => {
+                fs::rename(&a, s.home("away")).unwrap();
+                &["up", "--replace-mark"]
+            }
+        };
+        // The name is taken.
+        let (_, up) = s.json(&b, args);
+        assert_eq!(up["error"]["code"], "incomplete", "{way}: {up:#}");
+        if s.home("away").exists() {
+            fs::rename(s.home("away"), &a).unwrap();
+        }
+        let (code, status) = s.json(&a, &["status"]);
+        assert_eq!((code, &status["health"]["state"]), (0, &json!("healthy")));
+
+        for command in ["up", "down"] {
+            let hint = s.refused_and_unchanged(&a, &[command], &b);
+            warns_of_the_own_containers(&hint, says);
+        }
+        let (ran, text) = s.exec(&a);
+        assert!(!ran);
+        warns_of_the_own_containers(&text, says);
+        change("unfinished", json!("down"));
+        let (code, status) = s.json(&a, &["status"]);
+        assert_eq!(code, 4, "{status:#}");
+        warns_of_the_own_containers(status["health"]["hint"].as_str().unwrap(), says);
+        // The other home is out of reach now, so nobody can tell.
+        fs::rename(&b, s.home("away")).unwrap();
+        let hint = s.refused_and_unchanged(&a, &["down"], &b);
+        warns_of_the_own_containers(&hint, may_be_over);
+        fs::rename(s.home("away"), &b).unwrap();
+        // Without a mark on record there is no place to look at once the worktree is gone.
+        if way != "0.1.0" {
+            fs::rename(&s.worktree, s.home("away")).unwrap();
+            let (code, pod) = s.gc(&a);
+            assert_eq!((code, &pod["error"]["code"]), (1, &json!("other_home")));
+            warns_of_the_own_containers(pod["error"]["hint"].as_str().unwrap(), says);
+            fs::rename(s.home("away"), &s.worktree).unwrap();
+        }
+        assert_eq!(s.containers(), containers, "{way}");
+
+        assert_eq!(s.json(&b, &["down"]).1["outcome"], "clean");
+        assert!(s.containers().is_empty(), "{way}: this is what it is about");
+        assert_eq!(s.json(&a, &["down"]).1["outcome"], "clean");
+        s.takes_over(&a, &["up"], None);
+    }
+}
+
+/// With one home as well: whose containers there are cannot be told.
+#[test]
+fn a_mark_that_cannot_be_read_stops_down_with_a_hint() {
+    let s = Setup::new();
+    let home = a_home(&s);
+    s.created(&home, &["up"]);
+    let (containers, mark) = (s.containers(), s.git_dir().join(".branchpod"));
+    #[cfg(unix)]
+    {
+        fs::rename(&mark, s.home("mark")).unwrap();
+        link(&mark, &mark);
+    }
+    #[cfg(windows)]
+    let held = {
+        use std::os::windows::fs::OpenOptionsExt;
+        let mut options = fs::OpenOptions::new();
+        options.read(true).share_mode(0).open(&mark).unwrap()
+    };
+    let (code, down) = s.json(&home, &["down"]);
+    assert_eq!((code, &down["error"]["code"]), (1, &json!("failed")));
+    let text = |key: &str| down["error"][key].as_str().unwrap();
+    assert!(text("message").starts_with("nothing was removed"));
+    assert!(text("message").contains("cannot read"), "{down:#}");
+    assert!(text("hint").contains("run it again"), "{down:#}");
+    assert_eq!(s.containers(), containers);
+    #[cfg(unix)]
+    fs::rename(s.home("mark"), &mark).unwrap();
+    #[cfg(windows)]
+    drop(held);
+    assert_eq!(s.json(&home, &["down"]).1["outcome"], "clean");
+}
+
+/// Of version 0.4.0. That a record of some other pod cannot be read says nothing about this one.
+#[test]
+fn a_damaged_record_of_another_pod_is_no_reason_for_a_caution() {
+    let s = Setup::new();
+    let home = a_home(&s);
+    s.created(&home, &["up"]);
+    fs::remove_file(s.git_dir().join(".branchpod-home")).unwrap();
+    let other = home.join("pods").join("other-00000000");
+    fs::create_dir(&other).unwrap();
+    fs::write(other.join("pod.json"), "{").unwrap();
+    let config = s.worktree.join("branchpod.toml");
+    let text = fs::read_to_string(&config).unwrap();
+    fs::write(&config, text.replace("41999", "41998")).unwrap();
+    let (_, up) = s.json(&home, &["up"]);
+    assert_eq!(up["error"]["code"], "down_first", "{up:#}");
+    let hint = up["error"]["hint"].as_str().unwrap();
+    assert!(hint.starts_with("take the pod down first"), "{hint}");
+}
+
 /// The pod is whole, and only later something is wrong.
 #[test]
 fn the_caution_stays_with_a_pod_that_is_up() {
@@ -811,6 +970,7 @@ fn replace_mark_makes_way_for_the_down_that_has_to_come_first() {
     s.refused_and_unchanged(&b, &["up"], &a);
     let hint = s.refused_and_unchanged(&b, &["down"], &a);
     assert!(hint.contains("branchpod up --replace-mark "), "{hint}");
+    warns_of_the_own_containers(&hint, "may have been made over the one of this home");
     let (_, up) = s.json(&b, &["up", "--replace-mark"]);
     assert_eq!(up["error"]["code"], "down_first", "{up:#}");
     warns_before_down(&up["error"]["hint"], &a);

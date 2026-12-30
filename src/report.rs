@@ -3,6 +3,7 @@
 //! Public API, described in `docs/commands.md`. Everything here is listed field by field: what `bp`
 //! records for itself must not become public because somebody added it to a record.
 
+use std::fmt;
 use std::path::Path;
 
 use serde::{Serialize, Serializer};
@@ -11,7 +12,7 @@ use serde_json::{Value, json};
 use crate::down::{self, Step};
 use crate::files::EntryType;
 use crate::ledger::{Kind, ResourceState, Status};
-use crate::mark::OtherHome;
+use crate::mark::{self, OtherHome};
 use crate::pod::{PodMeta, Unfinished};
 use crate::proc::ProcId;
 use crate::{commands, config, files, ports, resume, services, supervisor, up, worktree};
@@ -64,7 +65,7 @@ impl Code {
 }
 
 /// What goes before the advice to run `bp down`.
-pub(crate) fn caution(text: Option<&String>) -> String {
+pub(crate) fn caution(text: Option<impl fmt::Display>) -> String {
     text.map(|text| format!("{text}\n")).unwrap_or_default()
 }
 
@@ -95,7 +96,13 @@ impl Failure {
             } else {
                 format!("{error:#}")
             },
-            hint: error.downcast_ref().and_then(stale),
+            hint: if error.is::<mark::Unread>() {
+                let hint = "fix the cause and run it again: without the mark it cannot be told whether the \
+                            containers are those of a pod in another branchpod home";
+                Some(hint.to_owned())
+            } else {
+                error.downcast_ref().and_then(stale)
+            },
         }
     }
 
@@ -125,10 +132,11 @@ impl Failure {
                 let other = error.downcast_ref::<OtherHome>();
                 let home = other.map(|o| up::quote(&o.home)).unwrap_or_default();
                 if other.is_some_and(|other| other.found.is_ok()) {
+                    let caution = caution(other.and_then(|other| other.caution));
                     format!(
                         "to use that pod, set BRANCHPOD_HOME to {home} and run it again\n\
-                         for a pod in this home instead, first take that one down with BRANCHPOD_HOME set \
-                         like that (this deletes edited copies and whatever its commands created)"
+                         {caution}for a pod in this home instead, first take that one down with \
+                         BRANCHPOD_HOME set like that (this deletes edited copies and whatever its commands created)"
                     )
                 } else {
                     format!(
@@ -174,11 +182,18 @@ impl Failure {
 pub(crate) fn stale(other: &OtherHome) -> Option<String> {
     let root = other.stale.as_ref()?;
     let (home, path) = (up::quote(&other.home), up::quote(root));
+    let earlier = match other.caution {
+        // Not certain: 0.4.0 does not keep the caution.
+        None => "it is probably of an earlier worktree, and ",
+        Some(_) => "",
+    };
+    let caution = caution(other.caution);
     // Here as well no `branchpod down` to copy.
     let left = format!(
-        "leave the pod of this home as it is: it is of an earlier worktree, and its teardown could remove \
-         the containers of the other pod\n\
-         once that one was taken down, with BRANCHPOD_HOME set to {home}, the pod of this home can be, too"
+        "leave the pod of this home as it is: {earlier}its teardown could remove the containers of the \
+         other pod\n\
+         {caution}once that one was taken down, with BRANCHPOD_HOME set to {home}, the pod of this home \
+         can be, too"
     );
     Some(if other.found.is_ok() {
         left

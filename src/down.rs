@@ -110,7 +110,13 @@ fn run(store: &Store, meta: &PodMeta, mode: Mode) -> Result<Report> {
     if !todo.is_empty() {
         // Before anything is touched. The mark is removed last, so a `bp down` that is repeated finds
         // the same.
-        let (replaced, _) = mark::before_down(store, meta)?;
+        let (replaced, _) = mark::before_down(store, meta).map_err(|e| {
+            if e.is::<mark::OtherHome>() {
+                e
+            } else {
+                e.context(mark::Unread)
+            }
+        })?;
         let replaced = replaced && mode == Mode::Down;
         let mut ledger = Ledger::open(&store.ledger_path(&meta.id))?;
         if mode == Mode::Missing {

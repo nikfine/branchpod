@@ -376,6 +376,11 @@ shell. The message names the other state directory. Either
 - use the pod that is there: set `BRANCHPOD_HOME` to that directory and run `up` again, or
 - take it down first, with `BRANCHPOD_HOME` set to that directory. Then `up` with any other one goes through.
 
+**If the hint says that the other pod was, or may have been, made over the pod of the current state directory, save the data
+of your containers before you take the other one down.** The `up` that made the other pod passed over the mark of this one,
+as an older version had written it or its state directory was out of reach. Both pods have the same names on record, so the
+`down` of the other one may remove the containers of this one.
+
 If that directory is there and does not have the pod any more, `up` goes through, with a warning. Everything else `cannot be
 told`, and `up` refuses, too: the directory was deleted or moved, its drive is not mounted, access is denied, the record of
 the pod is damaged, or `up` runs in a container, in WSL or on another system than the one that made the pod.
@@ -387,9 +392,12 @@ first. The warning that names the other state directory is kept with the pod, an
 
 `down` and `gc` refuse (`other_home`, exit code `1`) as well, before they remove anything, if the pod of the current state
 directory was made for an earlier worktree at the path and the one that is there now has, or may have, its pod in another
-one. Leave that old record alone: it does no harm. To get rid of it
+one. The same goes for a pod whose mark was replaced by that of the other one. Leave the pod of the current state directory
+alone. It does no harm to the other one, but it is still there: its ports stay taken, it counts for `max_pods`, and its
+services, if they still run, go on, even from a worktree that is gone. To get rid of it
 
-1. take the other pod down with its own state directory, once you do not need it any more, and
+1. take the other pod down with its own state directory, once you do not need it any more (see above if the hint says that it
+   may remove containers of this one), and
 2. run `down` again with the current one, or `gc` if the worktree is gone. The containers are gone by then, so it removes
    none.
 
@@ -545,6 +553,9 @@ Except for failures listed in `pods`, `service_gc` or `port_gc` by `gc`, a comma
   "error": { "code": "not_a_worktree", "message": "/work/nothing is not a directory" }
 }
 ```
+
+`down` and `gc` add `error.hint` in two cases: for `other_home`, and if they could not look at the mark of the worktree and
+so removed nothing.
 
 `up` adds `pod`, `resources` and `error.hint` once it knows the worktree. These are the resources that are recorded
 now: they exist, or may exist partially. `null` means that the records cannot be read.

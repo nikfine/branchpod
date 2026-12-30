@@ -82,6 +82,8 @@ and `[plugin.<name>]` (needs a version after 0.4.0). `warning: plugin ...` on st
 that was told of the result. The result and exit code stand: do not repeat `up` or run `down` for it.
 If `up` or a hint says that the worktree had the mark of another pod, tell the user and do not run `down`: it may remove
 the containers of a pod in another home. If `down` or `gc` answers `other_home`, leave the pod of this home as it is.
+If a hint says that the other pod was, or may have been, made over the one of this home, do not take the other one down
+either before the user has saved the data: that may remove the containers of this one.
 If a file already exists, preserve it and check with the user rather than deleting it. If the same failure recurs,
 stop and report the cause and hint, redacted.
 
