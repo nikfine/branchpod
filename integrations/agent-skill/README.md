@@ -1,7 +1,7 @@
 # Agent skill
 
 [`branchpod/SKILL.md`](branchpod/SKILL.md) teaches a coding agent to use `branchpod` in your project. It needs
-`branchpod` 0.4.0 or newer on `PATH`. The agent learns when to inspect a pod, resume it without teardown,
+`branchpod` 0.5.0 or newer on `PATH`. The agent learns when to inspect a pod, resume it without teardown,
 run a foreground command and ask before deleting data.
 
 ## Install
@@ -24,7 +24,7 @@ agent reads:
 ```markdown
 ## Worktree environment
 
-This project uses `branchpod` 0.4.0 or newer. Read `.agents/skills/branchpod/SKILL.md` before using or changing
+This project uses `branchpod` 0.5.0 or newer. Read `.agents/skills/branchpod/SKILL.md` before using or changing
 a worktree environment, diagnosing a hook, or creating, moving or removing a worktree.
 
 For `status`, `up`, `down` and `gc`, require the hook's visibility of the supervisor process and control channel.

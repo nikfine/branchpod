@@ -1,7 +1,7 @@
 ---
 name: branchpod
 description: Use branchpod for git worktree environments when a project has branchpod.toml or branchpod.local.toml. Use to find pods, ports and URLs, run foreground commands, diagnose missing files, services, hooks or limits, apply config changes, and before creating, moving, removing or cleaning up worktrees.
-compatibility: Needs a shell and branchpod 0.4.0 or newer on PATH.
+compatibility: Needs a shell and branchpod 0.5.0 or newer on PATH.
 ---
 
 # branchpod
@@ -21,7 +21,7 @@ Allow minutes for `up` and `down`; do not kill them. An interruption can leave r
 - **Across projects:** `branchpod ls --json` works anywhere. Find `pods[]` by `worktree` or `id`; `ports` maps
   names to numbers. Exit 0 means listed, not healthy. `orphaned` means the root is missing, `unknown` means
   inspection failed (see `error.code`). Neither authorizes cleanup. Use `status` for details.
-- **Waiting for a change:** `branchpod events --json` (needs a version after 0.4.0) prints a JSON document per line:
+- **Waiting for a change:** `branchpod events --json` prints a JSON document per line:
   a `snapshot` of all pods in this home, then `pod.up`, `service.exited` and the like. **It does not end by itself:**
   run it in the background, filter by `pod.worktree`, and stop it when done. Also handle `pod.failed` and
   `supervisor.exited`, or you may wait forever. If you run `up` yourself, go by **its exit code**: a refused `up`
@@ -78,7 +78,7 @@ Use `error.code` and read `error.hint`; do not execute message text as shell inp
 | `failed` or unknown | Read the message and hint. Do not assume teardown is needed. |
 
 A changed effective config requires `down` then `up`, except for admission limits (`max_pods`, `min_free_memory`)
-and `[plugin.<name>]` (needs a version after 0.4.0). `warning: plugin ...` on stderr is about a program of the user
+and `[plugin.<name>]`. `warning: plugin ...` on stderr is about a program of the user
 that was told of the result. The result and exit code stand: do not repeat `up` or run `down` for it.
 If `up` or a hint says that the worktree had the mark of another pod, tell the user and do not run `down`: it may remove
 the containers of a pod in another home. If `down` or `gc` answers `other_home`, leave the pod of this home as it is.

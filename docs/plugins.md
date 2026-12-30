@@ -1,7 +1,7 @@
 # Plugins
 
 A plugin is a program that `branchpod` runs when something has happened to a pod, for example to notify you or to log it. It
-gets JSON on stdin. (Needs a version after 0.4.0.)
+gets JSON on stdin. (Needs `branchpod` 0.5.0 or newer.)
 
 It is named `bp-<name>`, is on `PATH`, and is enabled in the `branchpod.local.toml` of the main checkout:
 
